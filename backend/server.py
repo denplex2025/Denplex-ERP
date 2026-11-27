@@ -1098,6 +1098,14 @@ class QuoteLine(BaseModel):
     qty: float
     rate: float
     gst_rate: float = 18.0
+    # Both carried on the customer's own drawings, and both optional because a quotation
+    # typed by hand has neither. They are what lets a quotation line be matched back to an
+    # invoice line, which is how quote-to-order conversion gets measured at all.
+    part_no: Optional[str] = ""
+    item_code: Optional[str] = ""
+    # A scope line that is genuinely zero-value — "part of the assembly of item 11368344".
+    # Distinct from a line priced at 0 by mistake, so it must not be inferred from rate==0.
+    priced: bool = True
 
 class ExtraCharge(BaseModel):
     """Document-level additional charge — Freight, Packing & Forwarding, Insurance, Adjustment.
@@ -1137,6 +1145,30 @@ class Quotation(BaseModel):
     status: Literal["draft", "sent", "accepted", "rejected"] = "draft"
     notes: Optional[str] = ""
     created_at: str = Field(default_factory=now_iso)
+
+    # ---- Drive-imported quotations -------------------------------------------------
+    # source "drive" marks a record the sync owns: re-running the sync may update it,
+    # and nothing else should. "" (the default) is a quotation created in the ERP, which
+    # the sync never touches. Same discipline as the bank-reconcile entry tagging.
+    source: Optional[str] = ""
+    drive_file_id: Optional[str] = ""        # the .docx that was parsed
+    drive_pdf_id: Optional[str] = ""         # the .pdf the customer actually received
+    drive_view_url: Optional[str] = ""
+    drive_file_name: Optional[str] = ""
+    drive_modified: Optional[str] = ""       # used to skip unchanged files on re-sync
+    contact_person: Optional[str] = ""
+    scope: Optional[str] = ""                # "Line Brazing Fixtures"
+
+    # What the DOCUMENT claims, kept beside what the lines actually add up to. Storing
+    # both is the point: a quotation whose footer disagrees with its own table is a real
+    # business fact, and overwriting it with the computed figure would destroy the
+    # evidence. `total` above stays the document's own grand total, because that is the
+    # number the customer holds and will raise a PO against.
+    stated_subtotal: Optional[float] = None
+    stated_count: Optional[float] = None
+    computed_subtotal: Optional[float] = None
+    computed_count: Optional[float] = None
+    import_warnings: List[str] = []
 
 class POLine(BaseModel):
     description: str
@@ -8572,7 +8604,16 @@ GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
 GOOGLE_OAUTH_REDIRECT_URI = os.environ.get(
     "GOOGLE_OAUTH_REDIRECT_URI",
     "https://denplex-erp-production.up.railway.app/api/google/oauth/callback")
+# drive.file alone only ever grants access to files THIS app created, so it cannot read
+# the pre-existing "Quotation 26-27" folders that the quotation sync imports. drive.readonly
+# is added for that. Both are requested: readonly cannot write, so dropping drive.file would
+# break the Drive backup and upload paths above.
+# Widening the scope invalidates nothing stored, but an existing refresh_token keeps the
+# scopes it was granted with — so Drive must be re-connected once for the sync to work.
+# _gdrive_has_scope() below turns that into a clear instruction instead of a bare 403.
+GOOGLE_DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 GOOGLE_DRIVE_SCOPE = ("https://www.googleapis.com/auth/drive.file "
+                      + GOOGLE_DRIVE_READONLY_SCOPE + " "
                       "https://www.googleapis.com/auth/userinfo.email")
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
@@ -8679,14 +8720,348 @@ async def google_oauth_callback(code: str = "", state: str = "", error: str = ""
     upd = {"connected": True, "email": email}
     if rt:
         upd["refresh_token"] = rt
+    # Record what Google actually granted. A token minted before drive.readonly was added
+    # keeps the old, narrower scopes, and Drive then returns 404 for files the ERP did not
+    # create — which reads like "folder not found" rather than "insufficient permission".
+    # Storing the grant lets the sync say "reconnect Google Drive" instead.
+    upd["scopes"] = (tok.get("scope") or "").split()
+    upd["connected_at"] = now_iso()
     await db.settings.update_one({"_id": "google_drive"}, {"$set": upd, "$unset": {"oauth_state": ""}}, upsert=True)
     return RedirectResponse(f"{front}/app/settings?gdrive=connected")
 
 @api.post("/google/disconnect")
 async def google_disconnect(user=Depends(require_roles("admin"))):
     await db.settings.update_one({"_id": "google_drive"},
-        {"$unset": {"refresh_token": "", "email": "", "connected": ""}}, upsert=True)
+        {"$unset": {"refresh_token": "", "email": "", "connected": "", "scopes": ""}}, upsert=True)
     return {"ok": True}
+
+
+# ---------------- Quotation sync from Google Drive (read-only) ----------------
+# Reads the existing "Quotation <FY>" folders and turns each quotation document into a
+# Quotation record. Nothing is written back to Drive and nothing in Drive is modified.
+#
+# Two rules this module is built around:
+#
+#   1. The quote number comes from INSIDE the document, never from the filename. In the
+#      real folder "086-2627 Bosch Quotation.docx" carries "Qtn. No. : 083/2627" in its
+#      body, and 083/2627 is already Erhardt + Leimer's number. Keying on the filename
+#      would have hidden that; keying on the body surfaces it as a collision.
+#   2. Only folders listed in settings are ever read. Even though the OAuth grant allows
+#      reading the whole Drive, the sync has no path that reaches any other folder — the
+#      folder ids come from config, never from a filename or document content.
+
+# Single definition lives in quote_parser, which stamps it onto every record it shapes.
+from quote_parser import QUOTE_SOURCE_DRIVE as _QUOTE_SOURCE_DRIVE
+
+
+def _gdrive_scopes(cfg: Dict[str, Any]) -> List[str]:
+    return list(cfg.get("scopes") or [])
+
+
+def _gdrive_can_read_all(cfg: Dict[str, Any]) -> bool:
+    """True when the stored grant includes drive.readonly.
+
+    A refresh token issued before that scope was added still works, but Drive answers 404
+    for any file the ERP did not create — indistinguishable from a wrong folder id. So the
+    check happens up front and the message says what to do.
+    """
+    sc = _gdrive_scopes(cfg)
+    return any(s == GOOGLE_DRIVE_READONLY_SCOPE or s.endswith("/auth/drive") for s in sc)
+
+
+async def _drive_list_folder(folder_id: str) -> List[Dict[str, Any]]:
+    """Every non-trashed file directly inside one folder, following pagination.
+
+    Without the pageToken loop this silently returns only the first 100 files, which for a
+    year with ~90 quotes (each a .docx plus a .pdf) would drop half the folder and look
+    like a successful sync.
+    """
+    token = await _gdrive_access_token()
+    out: List[Dict[str, Any]] = []
+    page = None
+    async with httpx.AsyncClient(timeout=60) as cx:
+        while True:
+            params = {
+                "q": f"'{folder_id}' in parents and trashed=false",
+                "fields": "nextPageToken, files(id,name,mimeType,modifiedTime,size,webViewLink)",
+                "pageSize": 200, "spaces": "drive",
+                "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
+            }
+            if page:
+                params["pageToken"] = page
+            r = await cx.get("https://www.googleapis.com/drive/v3/files", params=params,
+                             headers={"Authorization": f"Bearer {token}"})
+            if r.status_code == 404:
+                raise HTTPException(404, f"Drive folder {folder_id} not found or not readable.")
+            if r.status_code >= 400:
+                raise HTTPException(502, f"Drive list failed: {r.text[:200]}")
+            j = r.json()
+            out.extend(j.get("files", []))
+            page = j.get("nextPageToken")
+            if not page:
+                break
+    return out
+
+
+async def _drive_get_bytes(file_id: str, max_mb: int = 25) -> bytes:
+    token = await _gdrive_access_token()
+    async with httpx.AsyncClient(timeout=120) as cx:
+        r = await cx.get(f"https://www.googleapis.com/drive/v3/files/{file_id}",
+                         params={"alt": "media", "supportsAllDrives": "true"},
+                         headers={"Authorization": f"Bearer {token}"})
+    if r.status_code >= 400:
+        raise HTTPException(502, f"Drive download failed: {r.text[:200]}")
+    if len(r.content) > max_mb * 1024 * 1024:
+        raise HTTPException(413, f"File {file_id} is larger than {max_mb} MB")
+    return r.content
+
+
+class QuoteDriveFolderIn(BaseModel):
+    fy: str                      # "2627"
+    folder_id: str
+    label: Optional[str] = ""    # "Quotation 26-27"
+
+
+class QuoteDriveConfigIn(BaseModel):
+    folders: List[QuoteDriveFolderIn] = []
+
+
+@api.get("/quotations/drive/config")
+async def quote_drive_config(user=Depends(require_roles("admin", "manager"))):
+    cfg = await get_setting("quote_drive")
+    gd = await _gdrive_cfg()
+    return {
+        "folders": cfg.get("folders", []),
+        "last_sync": cfg.get("last_sync", ""),
+        "last_sync_summary": cfg.get("last_sync_summary", {}),
+        "drive_connected": bool(gd.get("refresh_token")),
+        "drive_email": gd.get("email", ""),
+        "can_read_existing_files": _gdrive_can_read_all(gd),
+        "reconnect_required": bool(gd.get("refresh_token")) and not _gdrive_can_read_all(gd),
+    }
+
+
+@api.put("/quotations/drive/config")
+async def set_quote_drive_config(payload: QuoteDriveConfigIn,
+                                 user=Depends(require_roles("admin"))):
+    folders = []
+    for f in payload.folders:
+        fid = (f.folder_id or "").strip()
+        # Accept a pasted Drive URL as well as a bare id — the folder id is what someone
+        # copies out of the address bar, and it arrives wrapped in a URL more often than not.
+        m = re.search(r"/folders/([A-Za-z0-9_-]{10,})", fid)
+        if m:
+            fid = m.group(1)
+        if not fid:
+            continue
+        folders.append({"fy": (f.fy or "").strip(), "folder_id": fid,
+                        "label": (f.label or "").strip()})
+    existing = await get_setting("quote_drive")
+    existing["folders"] = folders
+    await set_setting("quote_drive", existing)
+    return {"folders": folders}
+
+
+@api.post("/quotations/drive/sync")
+async def quote_drive_sync(dry_run: bool = True, force: bool = False,
+                           fy: str = "", user=Depends(require_roles("admin", "manager"))):
+    """Import quotations from the configured Drive folders.
+
+    dry_run defaults to True on purpose: the first thing anyone wants from this is a
+    report of what it found and what looks wrong, not 90 new records.
+    """
+    from quote_parser import (extract_docx, group_quote_files, parse_quote_header,
+                              parse_quote_tables, quote_doc_from_parse)
+
+    gd = await _gdrive_cfg()
+    if not gd.get("refresh_token"):
+        raise HTTPException(400, "Google Drive is not connected. Connect it in Settings first.")
+    if not _gdrive_can_read_all(gd):
+        raise HTTPException(
+            400, "Google Drive needs to be reconnected: the current authorisation predates "
+                 "read access to your existing files, so the quotation folders cannot be "
+                 "opened. Disconnect and reconnect Google Drive in Settings, then retry.")
+
+    cfg = await get_setting("quote_drive")
+    folders = [f for f in cfg.get("folders", []) if not fy or f.get("fy") == fy]
+    if not folders:
+        raise HTTPException(400, "No quotation folders configured. Add a folder id first.")
+
+    # Existing Drive-sourced quotations, keyed by quote number, so a re-sync updates rather
+    # than duplicates. Quotations created inside the ERP are deliberately excluded: the sync
+    # must never overwrite something a person typed.
+    # Keyed on the DRIVE FILE ID, not the quote number. Quote numbers are not unique in this
+    # data -- 083/2627 is on both a Bosch quotation and an Erhardt + Leimer one -- and the
+    # `code` index is not unique either. Keying on the number would make the second document
+    # of a collision overwrite the first and silently lose a real quotation, which is the
+    # exact fault the import is supposed to expose. One Drive document = one record.
+    existing: Dict[str, Dict[str, Any]] = {}
+    async for q in db.quotations.find({"source": _QUOTE_SOURCE_DRIVE},
+                                      {"_id": 0, "id": 1, "code": 1, "drive_modified": 1,
+                                       "drive_file_id": 1}):
+        if q.get("drive_file_id"):
+            existing[q["drive_file_id"]] = q
+
+    # Customer master, indexed on the same normalised key the bank reconciler uses, so
+    # "Bosch Home Comfort Solution Ltd." finds the record however it is punctuated.
+    cust_index: Dict[str, Dict[str, str]] = {}
+    async for c in db.customers.find({}, {"_id": 0, "id": 1, "name": 1}):
+        k = _bank_name_key(c.get("name", ""))
+        if k:
+            cust_index.setdefault(k, {"id": c["id"], "name": c["name"]})
+
+    rows: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    # qtn_no -> the quotes that claim it, for collision reporting.
+    by_qtn: Dict[str, List[Dict[str, Any]]] = {}
+    scanned = []
+
+    for folder in folders:
+        files = await _drive_list_folder(folder["folder_id"])
+        groups = group_quote_files(files)
+        scanned.append({"fy": folder.get("fy", ""), "label": folder.get("label", ""),
+                        "folder_id": folder["folder_id"],
+                        "files": len(files), "quotes": len(groups)})
+
+        for key, grp in sorted(groups.items()):
+            docx = grp.get("docx")
+            if not docx:
+                # PDF-only quote. Reported rather than parsed: PDF text extraction of these
+                # layouts is far less reliable than the .docx, and a wrong figure imported
+                # silently is worse than a row saying "needs attention".
+                skipped.append({"file": (grp.get("pdf") or {}).get("name", key),
+                                "reason": "no .docx to parse (PDF only)"})
+                continue
+
+            prev = None
+            try:
+                data = await _drive_get_bytes(docx["id"])
+                # python-docx is CPU-bound; parsing ~90 documents on the event loop would
+                # stall every other request for the duration.
+                paras, tables = await asyncio.to_thread(extract_docx, data)
+                header = await asyncio.to_thread(parse_quote_header, paras)
+                parsed = await asyncio.to_thread(parse_quote_tables, tables)
+            except HTTPException:
+                raise
+            except Exception as e:
+                skipped.append({"file": docx.get("name", key),
+                                "reason": f"could not parse: {type(e).__name__}: {e}"[:200]})
+                continue
+
+            if not header.get("qtn_no"):
+                skipped.append({"file": docx.get("name", key),
+                                "reason": "no 'Qtn. No.' found in the document body"})
+                continue
+
+            doc = quote_doc_from_parse(header, parsed, grp)
+            qtn = doc["code"]
+            warnings = list(doc["import_warnings"])
+
+            # The filename and the body disagreeing is how the Bosch/E+L collision shows up.
+            if grp.get("docx", {}).get("file_qtn_no") and qtn != grp["docx"]["file_qtn_no"]:
+                warnings.append(
+                    f"filename says {grp['docx']['file_qtn_no']} but the document body "
+                    f"says {qtn}")
+
+            ck = _bank_name_key(doc["customer_name"])
+            hit = cust_index.get(ck)
+            if hit:
+                doc["customer_id"] = hit["id"]
+            else:
+                doc["customer_id"] = ""
+                # Deliberately NOT auto-creating a customer: a master record invented from a
+                # quotation header would pollute the ledger and the GST data behind it.
+                warnings.append(f"no customer master matches '{doc['customer_name']}'")
+
+            doc["import_warnings"] = warnings
+            prev = existing.get(docx["id"])
+            if prev and not force and prev.get("drive_modified") and \
+                    prev["drive_modified"] == doc["drive_modified"]:
+                action = "unchanged"
+            elif prev:
+                action = "update"
+            else:
+                action = "create"
+
+            by_qtn.setdefault(qtn, []).append(
+                {"file": docx.get("name", ""), "customer": doc["customer_name"],
+                 "total": doc["total"], "date": doc["date"]})
+
+            rows.append({"action": action, "qtn_no": qtn, "doc": doc,
+                         "existing_id": (prev or {}).get("id", "")})
+
+    # One quote number used by two different customers — the thing a numbered register is
+    # supposed to prevent, and invisible while the quotes live as loose files.
+    collisions = []
+    for qtn, claims in by_qtn.items():
+        names = {_bank_name_key(c["customer"]) for c in claims if c["customer"]}
+        if len(names) > 1:
+            collisions.append({"qtn_no": qtn, "claims": claims})
+            for r in rows:
+                if r["qtn_no"] == qtn:
+                    others = [c["customer"] for c in claims if c["customer"] != r["doc"]["customer_name"]]
+                    r["doc"]["import_warnings"].append(
+                        f"quote number {qtn} is also used by {', '.join(sorted(set(others)))}")
+
+    summary = {
+        "folders": scanned,
+        "quotes_found": len(rows),
+        "create": sum(1 for r in rows if r["action"] == "create"),
+        "update": sum(1 for r in rows if r["action"] == "update"),
+        "unchanged": sum(1 for r in rows if r["action"] == "unchanged"),
+        "skipped": skipped,
+        "collisions": collisions,
+        "with_warnings": sum(1 for r in rows if r["doc"]["import_warnings"]),
+        "total_quoted_value": round(sum(r["doc"]["total"] for r in rows), 2),
+    }
+
+    if not dry_run:
+        ops = []
+        for r in rows:
+            if r["action"] == "unchanged":
+                continue
+            doc = dict(r["doc"])
+            if r["existing_id"]:
+                doc["id"] = r["existing_id"]
+                ops.append(UpdateOne({"id": r["existing_id"], "source": _QUOTE_SOURCE_DRIVE},
+                                     {"$set": doc}))
+            else:
+                doc["id"] = new_id()
+                doc["created_at"] = now_iso()
+                doc.setdefault("status", "sent")   # it exists as a PDF, so it went out
+                # Upsert on the Drive file id, never on the quote code: two documents
+                # legitimately share 083/2627, and matching on the code would make the
+                # second overwrite the first and lose a quotation outright.
+                ops.append(UpdateOne({"drive_file_id": doc["drive_file_id"],
+                                      "source": _QUOTE_SOURCE_DRIVE},
+                                     {"$set": doc}, upsert=True))
+        if ops:
+            res = await db.quotations.bulk_write(ops, ordered=False)
+            summary["written"] = {"matched": res.matched_count, "modified": res.modified_count,
+                                  "upserted": len(res.upserted_ids or {})}
+        cfg["last_sync"] = now_iso()
+        cfg["last_sync_summary"] = {k: v for k, v in summary.items() if k != "folders"}
+        await set_setting("quote_drive", cfg)
+
+    return {
+        "dry_run": dry_run,
+        **summary,
+        # Trimmed per-quote view for the UI; the full line detail is in the record itself.
+        "rows": [{
+            "action": r["action"], "qtn_no": r["qtn_no"],
+            "date": r["doc"]["date"], "customer_name": r["doc"]["customer_name"],
+            "customer_matched": bool(r["doc"]["customer_id"]),
+            "scope": r["doc"]["scope"],
+            "lines": len(r["doc"]["lines"]),
+            "priced_lines": sum(1 for l in r["doc"]["lines"] if l["priced"]),
+            "total": r["doc"]["total"],
+            "stated_subtotal": r["doc"]["stated_subtotal"],
+            "computed_subtotal": r["doc"]["computed_subtotal"],
+            "file": r["doc"]["drive_file_name"],
+            "view_url": r["doc"]["drive_view_url"],
+            "warnings": r["doc"]["import_warnings"],
+        } for r in sorted(rows, key=lambda x: x["qtn_no"])],
+    }
 
 async def _run_backup():
     import json as _json
@@ -16263,7 +16638,7 @@ _INDEX_PLAN = {
     "items":             [["id"], ["sku"], ["name"]],
     "movements":         [["id"], ["item_id"], ["date"]],
     "stock_adjustments": [["id"], ["item_id"], ["date"]],
-    "quotations":        [["id"], ["code"], ["customer_id"], ["date"]],
+    "quotations":        [["id"], ["code"], ["customer_id"], ["date"], ["drive_file_id"], ["source"]],
     "purchase_orders":   [["id"], ["code"], ["supplier_id"], ["date"]],
     "sale_orders":       [["id"], ["code"], ["date"]],
     "delivery_challans": [["id"], ["code"], ["date"]],
