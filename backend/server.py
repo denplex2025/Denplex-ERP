@@ -12727,7 +12727,6 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
             doc["customer_name"] = party_name
             doc["cgst"] = cgst; doc["sgst"] = sgst; doc["igst"] = igst
             doc["gst_total"] = tax_total
-            doc["status"] = "paid" if cur_bal <= 0.01 else "sent"
             doc["outstanding"] = round(max(cur_bal, 0.0), 2)  # Vyapar's own live balance = ground truth
         else:
             doc["supplier_id"] = _party_id_for("supplier", party_name)
@@ -12740,24 +12739,44 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
             # applied to already-imported bills.
             doc["cgst"] = cgst; doc["sgst"] = sgst; doc["igst"] = igst
             doc["gst_total"] = tax_total
-            # BUG FIX (2026-12-11): this wrote "received"/"open", which are PurchaseOrder statuses
-            # (Literal["draft","sent","received","cancelled"]) — not VendorBill ones
-            # (Literal["unpaid","paid","partial","overdue"]). The purchase-order vocabulary had been
-            # copied onto the bill. Because the importer writes straight to Mongo rather than through
-            # the model, nothing validated it, so the value simply landed: a 2026-12-11 dry run showed
-            # 1,871 bills about to take a status their own model cannot represent. Every UI filter
-            # (unpaid/paid/partial/overdue) would then match none of them and those bills would vanish
-            # from filtered views and from payables ageing.
-            #
-            # "overdue" is deliberately NOT set here: it depends on today's date against due_date, so
-            # baking it in at import time would be stale by the next morning. It belongs in the read path.
-            if cur_bal <= 0.01:
-                doc["status"] = "paid"
-            elif cur_bal < float(total) - 0.01:
-                doc["status"] = "partial"
-            else:
-                doc["status"] = "unpaid"
             doc["outstanding"] = round(max(cur_bal, 0.0), 2)  # Vyapar's own live balance = ground truth
+
+        # --- Status: chosen per COLLECTION, never per party side ----------------------------
+        # BUG (found 2026-12-11): status used to be set inside the two party branches above, so one
+        # rule was applied to eight document types that do not share a status vocabulary.
+        # party_kind == "supplier" routes vendor_bills, purchase_returns AND purchase_orders here;
+        # party_kind == "customer" routes invoices, credit_notes, sale_orders AND quotations.
+        #
+        # The supplier branch wrote "received"/"open" — the PurchaseOrder words — onto every vendor
+        # bill (VendorBill.status is Literal["unpaid","paid","partial","overdue"], and "open" is not
+        # in any model's vocabulary at all). A dry run of the 11-12-2026 backup had 1,871 bills about
+        # to take a status their own model cannot represent, which would have emptied every
+        # unpaid/paid/partial/overdue filter and the payables ageing report. The importer writes
+        # straight to Mongo rather than through the Pydantic model, so nothing validated any of it.
+        #
+        # Vyapar hands us exactly ONE signal here: the live balance. A balance describes a PAYMENT
+        # state. It says nothing about where an order sits in its own lifecycle. So status is set
+        # only for the document types whose status IS a payment state; the order types are left
+        # alone rather than given a lifecycle we were never told about.
+        _settled = cur_bal <= 0.01
+        if collection_name == "invoices":
+            # Literal["draft","sent","paid","overdue"]. "overdue" is deliberately not set: it is
+            # today's date measured against due_date, so baking it in here is stale by morning.
+            doc["status"] = "paid" if _settled else "sent"
+        elif collection_name == "vendor_bills":
+            # Literal["unpaid","paid","partial","overdue"]. Same reasoning on "overdue".
+            doc["status"] = ("paid" if _settled
+                             else "partial" if cur_bal < float(total) - 0.01
+                             else "unpaid")
+        elif collection_name in ("credit_notes", "purchase_returns"):
+            # Literal["draft","issued","settled"]. The document exists in the backup, so it was
+            # issued; it is settled once nothing is outstanding against it.
+            doc["status"] = "settled" if _settled else "issued"
+        # purchase_orders, sale_orders and quotations are deliberately NOT given a status. Their
+        # vocabularies describe the order (received / confirmed / accepted / rejected), we are not
+        # reading Vyapar's native order status, and a money balance cannot stand in for it. A new
+        # document takes its model default; an existing one keeps whatever it already has. Reading
+        # the real order status out of the backup is its own job, not a guess made here.
         # Prepared-but-not-raised sale invoices. Surfaced so the accountant can chase whatever the
         # client still owes us before it can be raised (usually a PO).
         doc["is_raised"] = not is_draft
