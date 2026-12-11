@@ -12740,7 +12740,23 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
             # applied to already-imported bills.
             doc["cgst"] = cgst; doc["sgst"] = sgst; doc["igst"] = igst
             doc["gst_total"] = tax_total
-            doc["status"] = "received" if cur_bal <= 0.01 else "open"
+            # BUG FIX (2026-12-11): this wrote "received"/"open", which are PurchaseOrder statuses
+            # (Literal["draft","sent","received","cancelled"]) — not VendorBill ones
+            # (Literal["unpaid","paid","partial","overdue"]). The purchase-order vocabulary had been
+            # copied onto the bill. Because the importer writes straight to Mongo rather than through
+            # the model, nothing validated it, so the value simply landed: a 2026-12-11 dry run showed
+            # 1,871 bills about to take a status their own model cannot represent. Every UI filter
+            # (unpaid/paid/partial/overdue) would then match none of them and those bills would vanish
+            # from filtered views and from payables ageing.
+            #
+            # "overdue" is deliberately NOT set here: it depends on today's date against due_date, so
+            # baking it in at import time would be stale by the next morning. It belongs in the read path.
+            if cur_bal <= 0.01:
+                doc["status"] = "paid"
+            elif cur_bal < float(total) - 0.01:
+                doc["status"] = "partial"
+            else:
+                doc["status"] = "unpaid"
             doc["outstanding"] = round(max(cur_bal, 0.0), 2)  # Vyapar's own live balance = ground truth
         # Prepared-but-not-raised sale invoices. Surfaced so the accountant can chase whatever the
         # client still owes us before it can be raised (usually a PO).
@@ -13276,7 +13292,15 @@ async def vyapar_backfill_outstanding(payload: _VyaparBackfillIn, user=Depends(r
     for row in rows:
         txn_id = row["txn_id"]; t = row["txn_type"]; cur_bal = row["cur_bal"]
         out = round(max(cur_bal, 0.0), 2)
-        status = ("paid" if cur_bal <= 0.01 else "sent") if t == 1 else ("received" if cur_bal <= 0.01 else "open")
+        # Same BUG FIX as the main importer (2026-12-11): the bill branch wrote "received"/"open",
+        # which are PurchaseOrder statuses, into VendorBill.status — a field whose Literal only allows
+        # unpaid/paid/partial/overdue. Writes here go straight to Mongo, so nothing rejected them.
+        #
+        # Only paid/unpaid are set here, never "partial": deciding partial needs the document's total
+        # to compare against the balance, and this endpoint's query fetches txn_current_balance only.
+        # Rather than guess at which Vyapar column holds the original amount, the main importer — which
+        # already has `total` in hand — is the one place that sets "partial".
+        status = ("paid" if cur_bal <= 0.01 else "sent") if t == 1 else ("paid" if cur_bal <= 0.01 else "unpaid")
         coll = db.invoices if t == 1 else db.vendor_bills
         updates = {"outstanding": out, "status": status}
         if row["po_date"]: updates["po_date"] = row["po_date"]
