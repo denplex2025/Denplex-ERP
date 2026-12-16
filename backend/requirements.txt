@@ -4,6 +4,7 @@ aiohttp-retry==2.9.1
 aiosignal==1.4.0
 annotated-doc==0.0.4
 annotated-types==0.7.0
+anthropic==2.21.0
 anyio==4.13.0
 ast_serialize==0.3.0
 attrs==26.1.0
