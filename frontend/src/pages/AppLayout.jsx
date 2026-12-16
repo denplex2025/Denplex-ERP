@@ -7,7 +7,7 @@ import {
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, Wallet, Sparkles, BookOpen,
-  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight
+  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
@@ -123,6 +123,7 @@ const NAV_GROUPS = [
       { to: "/app/part-library", label: "Parts Library", icon: Library, testid: "nav-part-library" },
       { to: "/app/fixture-concept", label: "AI Fixture Concept", icon: Wrench, testid: "nav-fixture-concept" },
       { to: "/app/cad-viewer", label: "3D CAD Viewer", icon: FileBox, testid: "nav-cad-viewer" },
+      { to: "/app/drawing-to-cad", label: "Drawing → 3D CAD", icon: Wand2, testid: "nav-drawing-to-cad" },
       { to: "/app/machining-quote", label: "Machining Quote", icon: Calculator, testid: "nav-machining-quote" },
       { to: "/app/bom", label: "BOM", icon: Layers, testid: "nav-bom" },
       { to: "/app/work-orders", label: "Work Orders", icon: ClipboardList, testid: "nav-work-orders" },

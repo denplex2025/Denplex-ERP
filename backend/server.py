@@ -382,6 +382,7 @@ MODULE_PATHS = [
     ("/api/part-library", "production"),
     ("/api/fixture", "production"),
     ("/api/cad", "production"),
+    ("/api/drawing-cad", "production"),
     ("/api/machining", "production"),
     ("/api/bom", "production"),
     ("/api/work-orders", "production"),
@@ -14061,6 +14062,293 @@ async def cad_glb(inp: CadGlbIn, user=Depends(require_roles("admin", "manager", 
         raise HTTPException(502, f"CAD service error {rr.status_code}: {rr.text[:200]}")
     data = rr.json()
     return {"mesh_base64": data.get("mesh_base64", ""), "mesh_format": data.get("mesh_format", "stl"), "geometry": data.get("geometry", {})}
+
+# ---------------- Drawing -> 3D CAD (AI reads a 2D drawing, CAD service builds the solid) ----------------
+# Flow: upload a drawing -> Claude writes a part spec (base body + features, every number cited from
+# the drawing) -> a person reviews and corrects the numbers -> the CAD service builds a STEP/STL ->
+# optional AI cross-check of the built model against the drawing. See drawing_cad.py and
+# cad-service/part_builder.py.
+import json as _json_dcad
+import drawing_cad as _dcad
+
+DRAWING_CAD_ROLES = ("admin", "manager", "production", "design", "trial")
+_DCAD_MAX_PDF = 30 * 1024 * 1024        # the AI accepts PDFs up to 32 MB
+_DCAD_MAX_IMAGE = 5 * 1024 * 1024       # and images up to 5 MB each
+_DCAD_MAX_DXF = 20 * 1024 * 1024
+_DCAD_STORE_LIMIT = 7 * 1024 * 1024     # keep a Mongo document well under its 16 MB cap
+_DCAD_LIST_FIELDS = {"_id": 0, "drawing_b64": 0, "dxf_png_b64": 0, "step_b64": 0}
+_DCAD_GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")   # only for the Gemini difficulty level
+
+
+def _dcad_kind(fname: str, ctype: str) -> str:
+    f = (fname or "").lower()
+    c = (ctype or "").lower()
+    if f.endswith(".dxf") or "dxf" in c:
+        return "dxf"
+    if f.endswith(".pdf") or "pdf" in c:
+        return "pdf"
+    if c.startswith("image/") or f.endswith((".png", ".jpg", ".jpeg", ".webp")):
+        return "image"
+    return ""
+
+
+async def _dcad_cad_post(path: str, payload: dict, timeout: float = 300) -> dict:
+    if not CAD_SERVICE_URL:
+        raise HTTPException(503, "The CAD service is not configured. Set CAD_SERVICE_URL in the backend environment.")
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as cx:
+            rr = await cx.post(f"{CAD_SERVICE_URL}{path}", json=payload)
+    except Exception as e:
+        raise HTTPException(502, f"Could not reach the CAD service: {e}")
+    if rr.status_code == 404:
+        raise HTTPException(502, "The CAD service is running an older version without drawing-to-CAD. Redeploy it.")
+    if rr.status_code >= 400:
+        try:
+            detail = rr.json().get("detail")
+        except Exception:
+            detail = rr.text[:300]
+        raise HTTPException(400 if rr.status_code < 500 else 502, f"CAD service: {detail}")
+    return rr.json()
+
+
+async def _dcad_get_job(jid: str) -> dict:
+    job = await db.drawing_cad_jobs.find_one({"id": jid})
+    if not job:
+        raise HTTPException(404, "Drawing job not found")
+    return job
+
+
+@api.post("/drawing-cad/extract")
+async def drawing_cad_extract(file: Optional[UploadFile] = File(None), part_name: str = Form(""),
+                              material: str = Form(""), notes: str = Form(""), level: str = Form("normal"),
+                              base_kind: str = Form("prismatic"), user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    """Read a 2D drawing (PDF, PNG/JPG or DXF) and return a part spec for review. Nothing is built yet.
+
+    level picks how the drawing is read: simple / normal / complex choose the Claude model (cheapest to most
+    careful), gemini reads it with Google's Gemini instead, and free uses no AI at all: a DXF or CAD-exported
+    PDF goes through the CAD service's free reader (outline and holes, by geometry code), anything else
+    starts an empty spec that the person fills in by hand. The drawing, if given, is kept beside it."""
+    level = (level or "normal").strip().lower()
+    free = level == "free"
+    if not free and level not in _dcad.LEVELS:
+        raise HTTPException(400, "Unknown difficulty. Use free, simple, normal, complex or gemini.")
+    if not free:
+        why = _dcad.missing_key_message(level, ANTHROPIC_API_KEY, _DCAD_GEMINI_KEY)
+        if why:
+            raise HTTPException(503, why)
+    raw = (await file.read()) if file is not None else b""
+    filename = (file.filename if file is not None else "") or ""
+    content_type = ((file.content_type if file is not None else "") or "").lower()
+    if not raw and not free:
+        raise HTTPException(400, "Empty file.")
+    kind = _dcad_kind(filename, content_type) if raw else ""
+    if raw and not kind:
+        raise HTTPException(400, "Upload the drawing as PDF, PNG, JPG or DXF.")
+    if raw:
+        limit = {"pdf": _DCAD_MAX_PDF, "image": _DCAD_MAX_IMAGE, "dxf": _DCAD_MAX_DXF}[kind]
+        if len(raw) > limit:
+            raise HTTPException(413, f"File is too large for drawing reading ({len(raw) // (1024 * 1024)} MB, "
+                                     f"limit {limit // (1024 * 1024)} MB). Export a smaller copy.")
+    dxf = {}
+    if kind == "dxf":
+        dxf = await _dcad_cad_post("/dxf-render", {"dxf_base64": base64.b64encode(raw).decode()}, timeout=180)
+    if free:
+        spec, free_read = None, None
+        if kind in ("dxf", "pdf"):
+            try:
+                free_read = await _dcad_cad_post("/drawing-geometry", {
+                    "file_base64": base64.b64encode(raw).decode(), "kind": kind,
+                    "part_name": part_name.strip(), "material": material.strip()}, timeout=180)
+            except HTTPException as e:
+                free_read = {"ok": False, "reason": "service",
+                             "message": f"The free reader could not run ({e.detail}). Type the part in below."}
+            if free_read.get("ok") and free_read.get("spec"):
+                spec = _dcad.clean_spec(free_read["spec"])
+        elif raw:
+            free_read = {"ok": False, "reason": "kind",
+                         "message": "The free reader reads DXF and CAD-exported PDF files, not photos. Type the part in "
+                                    "below, or read it with an AI level."}
+        if spec is None:
+            spec = _dcad.blank_spec(base_kind, part_name.strip(), material.strip())
+        free_read = {k: v for k, v in (free_read or {}).items() if k != "spec"} or None
+        return await _dcad_save_job(spec, None, "free", raw, kind, filename, content_type, part_name, material,
+                                    notes, dxf, user, free_read=free_read)
+    blocks = _dcad.content_blocks_for_drawing(
+        raw, content_type, filename,
+        dxf_png_b64=dxf.get("png_base64"), dxf_dims=dxf.get("dimensions"), dxf_texts=dxf.get("texts"))
+    hints = []
+    if part_name.strip():
+        hints.append(f"Part name given by the user: {part_name.strip()[:120]}")
+    if material.strip():
+        hints.append(f"Material given by the user: {material.strip()[:120]}")
+    if notes.strip():
+        hints.append(f"Note from the user about this drawing: {notes.strip()[:800]}")
+    blocks.append({"type": "text", "text": "Model the part on this drawing. If the sheet shows more than one part, "
+                                           "model the main part and list the others in uncertain."
+                   + ("\n" + "\n".join(hints) if hints else "")})
+    try:
+        spec, usage = await _dcad.ask_ai_json(_dcad.EXTRACT_SYSTEM, blocks, _dcad.SPEC_SCHEMA, 32000, level,
+                                              ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, _DCAD_GEMINI_KEY)
+    except _dcad.DrawingAIError as e:
+        raise HTTPException(e.status, e.message)
+    spec = _dcad.clean_spec(spec)
+    if part_name.strip() and not spec.get("part_name"):
+        spec["part_name"] = part_name.strip()
+    if material.strip() and not spec.get("material"):
+        spec["material"] = material.strip()
+    return await _dcad_save_job(spec, usage, level, raw, kind, filename, content_type, part_name, material,
+                                notes, dxf, user)
+
+
+async def _dcad_save_job(spec, usage, level, raw, kind, filename, content_type, part_name, material, notes, dxf, user,
+                         free_read=None):
+    jid = str(uuid.uuid4())
+    code = await gen_code("DCAD", "drawing_cad")
+    job = {
+        "id": jid, "code": code, "status": "extracted",
+        "filename": filename, "file_kind": kind, "mime": content_type,
+        "file_size": len(raw), "level": level,
+        "part_name": spec.get("part_name") or part_name.strip() or "",
+        "material": spec.get("material") or material.strip() or "",
+        "notes": notes.strip()[:800],
+        "spec_ai": spec, "spec": spec,
+        "dxf_dimensions": dxf.get("dimensions") or [],
+        "ai_runs": [{"kind": "extract", "at": now_iso(), **usage}] if usage else [],
+        "free_read": free_read,
+        "created_by": user.get("id"), "created_by_name": user.get("name") or user.get("email") or "",
+        "created_at": now_iso(), "updated_at": now_iso(),
+    }
+    if raw and kind != "dxf" and len(raw) <= _DCAD_STORE_LIMIT:
+        job["drawing_b64"] = base64.b64encode(raw).decode()
+    if dxf.get("png_base64"):
+        job["dxf_png_b64"] = dxf["png_base64"]
+    await db.drawing_cad_jobs.insert_one(job)
+    out = {k: v for k, v in job.items() if k not in ("_id", "drawing_b64", "dxf_png_b64")}
+    out["has_drawing"] = bool(job.get("drawing_b64") or job.get("dxf_png_b64"))
+    out["dxf_png_base64"] = dxf.get("png_base64")
+    return out
+
+
+class DrawingCadBuildIn(BaseModel):
+    spec: Dict[str, Any]
+    views: int = 4
+
+
+@api.post("/drawing-cad/{jid}/build")
+async def drawing_cad_build(jid: str, inp: DrawingCadBuildIn, user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    """Build the reviewed spec into a solid. Returns STEP + STL (base64), pictures and a per-feature report."""
+    job = await _dcad_get_job(jid)
+    spec = _dcad.clean_spec(inp.spec)
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", spec.get("part_name") or job.get("code") or "part")[:60] or "part"
+    res = await _dcad_cad_post("/build-part", {"spec": spec, "views": max(0, min(inp.views, 4)), "name": name})
+    upd = {"spec": spec, "report": res.get("report") or [], "geometry": res.get("geometry") or {},
+           "status": "built", "built_at": now_iso(), "updated_at": now_iso(),
+           "part_name": spec.get("part_name") or job.get("part_name") or "",
+           "material": spec.get("material") or job.get("material") or ""}
+    step = res.get("step_base64") or ""
+    upd["step_b64"] = step if len(step) <= _DCAD_STORE_LIMIT else ""
+    await db.drawing_cad_jobs.update_one({"id": jid}, {"$set": upd, "$unset": {"check": ""}})
+    return {"id": jid, "report": upd["report"], "geometry": upd["geometry"], "file_name": name,
+            "step_base64": step, "stl_base64": res.get("stl_base64") or "",
+            "views": res.get("views") or [], "view_names": res.get("view_names") or []}
+
+
+class DrawingCadCheckIn(BaseModel):
+    views: List[str] = []
+    view_names: List[str] = []
+    level: str = "normal"
+
+
+@api.post("/drawing-cad/{jid}/check")
+async def drawing_cad_check(jid: str, inp: DrawingCadCheckIn, user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    """Ask the AI to compare pictures of the built model with the drawing and list differences."""
+    check_level = inp.level if inp.level in _dcad.LEVELS else "normal"
+    why = _dcad.missing_key_message(check_level, ANTHROPIC_API_KEY, _DCAD_GEMINI_KEY)
+    if why:
+        raise HTTPException(503, why)
+    job = await _dcad_get_job(jid)
+    if not job.get("built_at"):
+        raise HTTPException(400, "Build the model first.")
+    if not inp.views:
+        raise HTTPException(400, "No pictures of the model were sent. Build it again with pictures turned on.")
+    if job.get("dxf_png_b64"):
+        blocks = _dcad.content_blocks_for_drawing(b"", "image/png", "drawing.png", dxf_png_b64=job["dxf_png_b64"],
+                                                  dxf_dims=job.get("dxf_dimensions"))
+    elif job.get("drawing_b64"):
+        blocks = _dcad.content_blocks_for_drawing(base64.b64decode(job["drawing_b64"]), job.get("mime") or "",
+                                                  job.get("filename") or "")
+    else:
+        if not job.get("file_size"):
+            raise HTTPException(400, "No drawing was uploaded with this part, so there is nothing to check it against.")
+        raise HTTPException(400, "The original drawing was too large to keep, so it can't be checked.")
+    blocks.insert(0, {"type": "text", "text": "The drawing:"})
+    blocks.append({"type": "text", "text": "Pictures of the model built from the spec:"})
+    for i, v in enumerate(inp.views[:4]):
+        label = inp.view_names[i] if i < len(inp.view_names) else f"view {i + 1}"
+        blocks.append({"type": "text", "text": f"{label} view"})
+        blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                   "data": v.split(",")[-1]}})
+    blocks.append({"type": "text", "text": "Spec the model was built from:\n" + _json_dcad.dumps(job.get("spec") or {})
+                   + "\n\nBuild report:\n" + _json_dcad.dumps(job.get("report") or [])
+                   + "\n\nGeometry of the built model:\n" + _json_dcad.dumps(job.get("geometry") or {})})
+    try:
+        result, usage = await _dcad.ask_ai_json(_dcad.CHECK_SYSTEM, blocks, _dcad.CHECK_SCHEMA, 16000, check_level,
+                                                ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, _DCAD_GEMINI_KEY)
+    except _dcad.DrawingAIError as e:
+        raise HTTPException(e.status, e.message)
+    result["checked_at"] = now_iso()
+    await db.drawing_cad_jobs.update_one({"id": jid}, {"$set": {"check": result, "updated_at": now_iso()},
+                                                         "$push": {"ai_runs": {"kind": "check", "at": now_iso(), **usage}}})
+    return {**result, "usage": usage}
+
+
+@api.get("/drawing-cad")
+async def drawing_cad_list(user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    rows = await db.drawing_cad_jobs.find({}, {**_DCAD_LIST_FIELDS, "spec": 0, "spec_ai": 0, "report": 0,
+                                               "dxf_dimensions": 0, "check": 0}).sort("created_at", -1).to_list(100)
+    for r in rows:
+        r["ai_cost_usd"] = round(sum((x.get("cost_usd") or 0) for x in (r.pop("ai_runs", None) or [])), 3)
+    return rows
+
+
+@api.get("/drawing-cad/{jid}")
+async def drawing_cad_get(jid: str, user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    job = await _dcad_get_job(jid)
+    out = {k: v for k, v in job.items() if k not in ("_id", "drawing_b64", "dxf_png_b64", "step_b64")}
+    out["has_drawing"] = bool(job.get("drawing_b64") or job.get("dxf_png_b64"))
+    out["has_step"] = bool(job.get("step_b64"))
+    return out
+
+
+@api.get("/drawing-cad/{jid}/drawing")
+async def drawing_cad_drawing(jid: str, user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    job = await _dcad_get_job(jid)
+    if job.get("dxf_png_b64"):
+        return {"mime": "image/png", "data_base64": job["dxf_png_b64"]}
+    if job.get("drawing_b64"):
+        return {"mime": job.get("mime") or ("application/pdf" if job.get("file_kind") == "pdf" else "image/png"),
+                "data_base64": job["drawing_b64"]}
+    raise HTTPException(404, "The original drawing was not kept for this job.")
+
+
+@api.get("/drawing-cad/{jid}/step")
+async def drawing_cad_step(jid: str, user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    job = await _dcad_get_job(jid)
+    if not job.get("step_b64"):
+        raise HTTPException(404, "No STEP file saved for this job yet. Build it first.")
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", job.get("part_name") or job.get("code") or "part")[:60] or "part"
+    return Response(content=base64.b64decode(job["step_b64"]), media_type="application/step",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.step"'})
+
+
+@api.delete("/drawing-cad/{jid}")
+async def drawing_cad_delete(jid: str, user=Depends(require_roles(*DRAWING_CAD_ROLES))):
+    job = await _dcad_get_job(jid)
+    if user.get("role") not in ("admin", "manager") and job.get("created_by") != user.get("id"):
+        raise HTTPException(403, "Only the person who uploaded it, a manager or an admin can delete this.")
+    await db.drawing_cad_jobs.delete_one({"id": jid})
+    return {"ok": True}
+
 
 # ---------------- Machining quote (STEP upload -> geometry-based cost/time estimate) ----------------
 class MachiningTurningOp(BaseModel):

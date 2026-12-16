@@ -11,6 +11,14 @@ the main Railway service. The ERP calls it over HTTP.
 - `GET /health` → `{ "ok": true }`
 - `POST /analyze` body `{ "step_base64": "<base64 of a .step file>", "views": 3 }`
   → `{ "ok": true, "geometry": {...}, "views": ["<base64 png>", ...] }`
+- `POST /build-part` body `{ "spec": {...}, "views": 4, "name": "part" }`
+  → `{ "ok": true, "report": [...], "geometry": {...}, "step_base64": "...", "stl_base64": "...", "views": [...], "view_names": [...] }`.
+  Builds a parametric solid (CadQuery) from a part spec: a prismatic block, an extruded plate profile
+  or a turned part, plus machined features (holes, tapped holes, counterbores/countersinks, pockets,
+  slots, bosses, cut blocks, chamfers, fillets, grooves, cross holes, flats, keyways, patterns).
+  Used by the ERP's **Drawing → 3D CAD** page. The spec format is documented at the top of `part_builder.py`.
+- `POST /dxf-render` body `{ "dxf_base64": "..." }` → `{ "png_base64": "...", "dimensions": [...], "texts": [...], "units": 4 }`.
+  Renders a DXF drawing to PNG and lists its exact dimension values for the AI reader.
 
 ## Deploy on Railway (recommended — one-time)
 1. In your Railway project, **New → Deploy from GitHub repo** (or "Empty Service").
@@ -33,3 +41,8 @@ the main Railway service. The ERP calls it over HTTP.
   bridge that exports STEP using your existing licence).
 - If `CAD_SERVICE_URL` is not set, the ERP still works — it just falls back to the drawing/photo
   + STL bounding-box flow.
+
+## Drawing → 3D CAD (new)
+After pulling the code that adds `/build-part` and `/dxf-render`, **redeploy this service** so the
+ERP's Drawing → 3D CAD page can build models. If the ERP shows "the CAD service is an older version",
+this redeploy hasn't happened yet.
