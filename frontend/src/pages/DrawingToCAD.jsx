@@ -387,9 +387,9 @@ export default function DrawingToCAD() {
               )}
               {base.kind === "turned" && (
                 <div>
-                  <div className="text-xs text-slate-500 mb-1">Diameters from the left end (axial start) to the right end. Bores, grooves and holes go in the feature list.</div>
+                  <div className="text-xs text-slate-500 mb-1">Diameters from the left end (axial start) to the right end. A radius turns that step into a curve (a domed end). Bores, grooves, flats and holes go in the feature list.</div>
                   <table className="text-xs">
-                    <thead><tr className="text-slate-500"><th className="px-1 text-left">#</th><th className="px-1">Length</th><th className="px-1">Ø start</th><th className="px-1">Ø end</th><th /></tr></thead>
+                    <thead><tr className="text-slate-500"><th className="px-1 text-left">#</th><th className="px-1">Length</th><th className="px-1">Ø start</th><th className="px-1">Ø end</th><th className="px-1" title="Leave empty for a straight step. A radius makes this section a curve, like a domed end.">Radius</th><th /></tr></thead>
                     <tbody>
                       {(base.sections || []).map((r, i) => (
                         <tr key={i}>
@@ -397,6 +397,7 @@ export default function DrawingToCAD() {
                           {["length", "diameter_start", "diameter_end"].map((k) => (
                             <td key={k} className="px-1"><Input type="number" className="h-7 w-24 text-xs" value={r[k] ?? ""} onChange={(e) => setSection(i, k, e.target.value)} /></td>
                           ))}
+                          <td className="px-1"><Input type="number" placeholder="straight" className="h-7 w-20 text-xs" value={r.arc_radius ?? ""} onChange={(e) => setSection(i, "arc_radius", e.target.value)} /></td>
                           <td><button className="text-slate-400 hover:text-red-600" onClick={() => setBase("sections", base.sections.filter((_, j) => j !== i))}><Trash2 className="h-3.5 w-3.5" /></button></td>
                         </tr>
                       ))}
