@@ -467,9 +467,9 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
     if plan.get("faces", 0) > 60 or len(plan.get("lines") or []) > 1500:
         return {"ok": False, "reason": "too_complex",
                 "message": "This drawing looks like a welded frame, a wire mesh or an assembly (the main view has "
-                           f"{plan.get('faces', 0)} separate areas). The free reader only builds one solid block, "
-                           "plate or turned part, so it stopped rather than guess. Type the part in below, or "
-                           "read it with an AI level."}
+                           f"{plan.get('faces', 0)} separate areas). The 3D builder only makes one solid block, "
+                           "plate or turned part, so it can't model this, with or without AI. If an outer block "
+                           "is enough, type its length, width and height below and build that."}
     k = g["to_mm"]
     if kind == "dxf" and span * k > 5000 and span <= 5000:
         # Many files carry a template's metre or foot setting while the part is drawn in mm.

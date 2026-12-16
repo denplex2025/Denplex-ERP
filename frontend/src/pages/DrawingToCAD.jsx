@@ -182,8 +182,25 @@ export default function DrawingToCAD() {
   const setProfileText = (t) => setBase("profile_points", t.split("\n").map((l) => l.split(/[,\s]+/).filter(Boolean).map(Number)).filter((p) => p.length === 2 && p.every(Number.isFinite)));
 
   // ---- 3) build ----
+  const pos = (v) => { const n = numOrNull(v); return n !== null && n > 0; };
+  const missingForBuild = (sp) => {
+    const b = sp?.base || {};
+    if (b.kind === "turned") {
+      const ok = (b.sections || []).some((r) => pos(r.length) && pos(r.diameter_start));
+      return ok ? null : "Type at least one section (length and diameter) before building.";
+    }
+    if (b.kind === "plate_profile") {
+      if ((b.profile_points || []).length < 3) return "Type the outline points (at least 3) before building.";
+      return pos(b.height) ? null : "Type the thickness (height) before building.";
+    }
+    const gaps = [["length", b.length], ["width", b.width], ["height", b.height]].filter(([, v]) => !pos(v)).map(([k]) => k);
+    return gaps.length ? `Type the ${gaps.join(", ").replace(/, ([^,]*)$/, " and $1")} of the block before building.` : null;
+  };
+  const buildGap = spec ? missingForBuild(spec) : null;
+
   const build = async () => {
     if (!job || !spec) return;
+    if (buildGap) { toast.warning(buildGap); return; }
     setBuilding(true); setCheck(null); setApplied({});
     try {
       const clean = { ...spec, base: { ...spec.base, length: numOrNull(spec.base.length), width: numOrNull(spec.base.width), height: numOrNull(spec.base.height) } };
@@ -316,7 +333,7 @@ export default function DrawingToCAD() {
         <div className="space-y-4">
           {/* What the free reader found */}
           {job?.free_read?.message && (
-            <div className={`border rounded-md p-3 text-sm ${job.free_read.ok ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-slate-200 bg-slate-50 text-slate-700"}`} data-testid="dcad-free-read">
+            <div className={`border rounded-md p-3 text-sm ${job.free_read.ok ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-amber-300 bg-amber-50 text-amber-900"}`} data-testid="dcad-free-read">
               {job.free_read.ok ? <CheckCircle2 className="h-4 w-4 inline mr-1 -mt-0.5" /> : <AlertTriangle className="h-4 w-4 inline mr-1 -mt-0.5" />}
               {job.free_read.message}
             </div>
@@ -471,6 +488,7 @@ export default function DrawingToCAD() {
             <Button onClick={build} disabled={building} className="bg-red-600 hover:bg-red-700" data-testid="dcad-build">
               {building ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Building…</> : <><Box className="h-4 w-4 mr-1" /> {built ? "Rebuild model" : "Build 3D model"}</>}
             </Button>
+            {buildGap && !building && <span className="text-sm text-amber-700" data-testid="dcad-build-gap">{buildGap}</span>}
             <Button variant="outline" onClick={runCheck} disabled={!built || checking} data-testid="dcad-check"
               title={free ? "Uses the Normal AI level" : undefined}>
               {checking ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Checking…</> : <><ScanSearch className="h-4 w-4 mr-1" /> AI cross-check with the drawing</>}
