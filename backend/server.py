@@ -14001,6 +14001,7 @@ _DCAD_MAX_IMAGE = 5 * 1024 * 1024       # and images up to 5 MB each
 _DCAD_MAX_DXF = 20 * 1024 * 1024
 _DCAD_STORE_LIMIT = 7 * 1024 * 1024     # keep a Mongo document well under its 16 MB cap
 _DCAD_LIST_FIELDS = {"_id": 0, "drawing_b64": 0, "dxf_png_b64": 0, "step_b64": 0}
+_DCAD_GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")   # only for the Gemini difficulty level
 
 
 def _dcad_kind(fname: str, ctype: str) -> str:
@@ -14047,16 +14048,18 @@ async def drawing_cad_extract(file: Optional[UploadFile] = File(None), part_name
                               base_kind: str = Form("prismatic"), user=Depends(require_roles(*DRAWING_CAD_ROLES))):
     """Read a 2D drawing (PDF, PNG/JPG or DXF) and return a part spec for review. Nothing is built yet.
 
-    level picks how the drawing is read: simple / normal / complex choose the AI model (cheapest to most
-    careful), and free uses no AI at all: it starts an empty spec that the person fills in by hand (the
-    drawing, if given, is kept beside it; a DXF is still rendered and its exact dimensions listed)."""
+    level picks how the drawing is read: simple / normal / complex choose the Claude model (cheapest to most
+    careful), gemini reads it with Google's Gemini instead, and free uses no AI at all: a DXF or CAD-exported
+    PDF goes through the CAD service's free reader (outline and holes, by geometry code), anything else
+    starts an empty spec that the person fills in by hand. The drawing, if given, is kept beside it."""
     level = (level or "normal").strip().lower()
     free = level == "free"
     if not free and level not in _dcad.LEVELS:
-        raise HTTPException(400, "Unknown difficulty. Use free, simple, normal or complex.")
-    if not free and not ANTHROPIC_API_KEY:
-        raise HTTPException(503, "AI drawing reading is not configured. Set ANTHROPIC_API_KEY in the backend "
-                                 "environment, or use the free mode.")
+        raise HTTPException(400, "Unknown difficulty. Use free, simple, normal, complex or gemini.")
+    if not free:
+        why = _dcad.missing_key_message(level, ANTHROPIC_API_KEY, _DCAD_GEMINI_KEY)
+        if why:
+            raise HTTPException(503, why)
     raw = (await file.read()) if file is not None else b""
     filename = (file.filename if file is not None else "") or ""
     content_type = ((file.content_type if file is not None else "") or "").lower()
@@ -14074,9 +14077,26 @@ async def drawing_cad_extract(file: Optional[UploadFile] = File(None), part_name
     if kind == "dxf":
         dxf = await _dcad_cad_post("/dxf-render", {"dxf_base64": base64.b64encode(raw).decode()}, timeout=180)
     if free:
-        spec = _dcad.blank_spec(base_kind, part_name.strip(), material.strip())
+        spec, free_read = None, None
+        if kind in ("dxf", "pdf"):
+            try:
+                free_read = await _dcad_cad_post("/drawing-geometry", {
+                    "file_base64": base64.b64encode(raw).decode(), "kind": kind,
+                    "part_name": part_name.strip(), "material": material.strip()}, timeout=180)
+            except HTTPException as e:
+                free_read = {"ok": False, "reason": "service",
+                             "message": f"The free reader could not run ({e.detail}). Type the part in below."}
+            if free_read.get("ok") and free_read.get("spec"):
+                spec = _dcad.clean_spec(free_read["spec"])
+        elif raw:
+            free_read = {"ok": False, "reason": "kind",
+                         "message": "The free reader reads DXF and CAD-exported PDF files, not photos. Type the part in "
+                                    "below, or read it with an AI level."}
+        if spec is None:
+            spec = _dcad.blank_spec(base_kind, part_name.strip(), material.strip())
+        free_read = {k: v for k, v in (free_read or {}).items() if k != "spec"} or None
         return await _dcad_save_job(spec, None, "free", raw, kind, filename, content_type, part_name, material,
-                                    notes, dxf, user)
+                                    notes, dxf, user, free_read=free_read)
     blocks = _dcad.content_blocks_for_drawing(
         raw, content_type, filename,
         dxf_png_b64=dxf.get("png_base64"), dxf_dims=dxf.get("dimensions"), dxf_texts=dxf.get("texts"))
@@ -14091,8 +14111,8 @@ async def drawing_cad_extract(file: Optional[UploadFile] = File(None), part_name
                                            "model the main part and list the others in uncertain."
                    + ("\n" + "\n".join(hints) if hints else "")})
     try:
-        spec, usage = await _dcad.ask_claude_json(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, _dcad.EXTRACT_SYSTEM,
-                                                  blocks, _dcad.SPEC_SCHEMA, max_tokens=32000, level=level)
+        spec, usage = await _dcad.ask_ai_json(_dcad.EXTRACT_SYSTEM, blocks, _dcad.SPEC_SCHEMA, 32000, level,
+                                              ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, _DCAD_GEMINI_KEY)
     except _dcad.DrawingAIError as e:
         raise HTTPException(e.status, e.message)
     spec = _dcad.clean_spec(spec)
@@ -14104,7 +14124,8 @@ async def drawing_cad_extract(file: Optional[UploadFile] = File(None), part_name
                                 notes, dxf, user)
 
 
-async def _dcad_save_job(spec, usage, level, raw, kind, filename, content_type, part_name, material, notes, dxf, user):
+async def _dcad_save_job(spec, usage, level, raw, kind, filename, content_type, part_name, material, notes, dxf, user,
+                         free_read=None):
     jid = str(uuid.uuid4())
     code = await gen_code("DCAD", "drawing_cad")
     job = {
@@ -14117,6 +14138,7 @@ async def _dcad_save_job(spec, usage, level, raw, kind, filename, content_type, 
         "spec_ai": spec, "spec": spec,
         "dxf_dimensions": dxf.get("dimensions") or [],
         "ai_runs": [{"kind": "extract", "at": now_iso(), **usage}] if usage else [],
+        "free_read": free_read,
         "created_by": user.get("id"), "created_by_name": user.get("name") or user.get("email") or "",
         "created_at": now_iso(), "updated_at": now_iso(),
     }
@@ -14164,8 +14186,10 @@ class DrawingCadCheckIn(BaseModel):
 @api.post("/drawing-cad/{jid}/check")
 async def drawing_cad_check(jid: str, inp: DrawingCadCheckIn, user=Depends(require_roles(*DRAWING_CAD_ROLES))):
     """Ask the AI to compare pictures of the built model with the drawing and list differences."""
-    if not ANTHROPIC_API_KEY:
-        raise HTTPException(503, "AI drawing reading is not configured. Set ANTHROPIC_API_KEY in the backend environment.")
+    check_level = inp.level if inp.level in _dcad.LEVELS else "normal"
+    why = _dcad.missing_key_message(check_level, ANTHROPIC_API_KEY, _DCAD_GEMINI_KEY)
+    if why:
+        raise HTTPException(503, why)
     job = await _dcad_get_job(jid)
     if not job.get("built_at"):
         raise HTTPException(400, "Build the model first.")
@@ -14192,9 +14216,8 @@ async def drawing_cad_check(jid: str, inp: DrawingCadCheckIn, user=Depends(requi
                    + "\n\nBuild report:\n" + _json_dcad.dumps(job.get("report") or [])
                    + "\n\nGeometry of the built model:\n" + _json_dcad.dumps(job.get("geometry") or {})})
     try:
-        result, usage = await _dcad.ask_claude_json(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, _dcad.CHECK_SYSTEM,
-                                                    blocks, _dcad.CHECK_SCHEMA, max_tokens=16000,
-                                                    level=inp.level if inp.level in _dcad.LEVELS else "normal")
+        result, usage = await _dcad.ask_ai_json(_dcad.CHECK_SYSTEM, blocks, _dcad.CHECK_SCHEMA, 16000, check_level,
+                                                ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, _DCAD_GEMINI_KEY)
     except _dcad.DrawingAIError as e:
         raise HTTPException(e.status, e.message)
     result["checked_at"] = now_iso()

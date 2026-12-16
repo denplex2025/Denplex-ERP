@@ -18,7 +18,14 @@ Configuration (backend environment):
     complex -> claude-opus-5-5,   effort high     (crowded or multi-view drawings)
   Each can be changed with DRAWING_CAD_MODEL_SIMPLE / _NORMAL / _COMPLEX and
   DRAWING_CAD_EFFORT_SIMPLE / _NORMAL / _COMPLEX. The older DRAWING_CAD_MODEL and DRAWING_CAD_EFFORT
-  still set the complex level. "free" uses no AI at all: the person types the part in.
+  still set the complex level.
+  gemini  -> Google's gemini-3.8-flash, thinking medium (another AI company's model, read the same way).
+    Needs GEMINI_API_KEY from Google AI Studio; change the model with
+    DRAWING_CAD_MODEL_GEMINI and the thinking level (low / medium / high) with DRAWING_CAD_EFFORT_GEMINI.
+    On Google's free tier Google may use what is sent to improve its products; turn on billing in AI
+    Studio before reading customer drawings with it.
+  "free" uses no AI at all: the CAD service's free reader pulls the outline and holes out of a DXF or a
+  CAD-exported PDF with geometry code, and the person types in the rest.
 """
 import base64
 import json
@@ -35,7 +42,27 @@ LEVELS: Dict[str, Dict[str, str]] = {
     "complex": {"model": os.environ.get("DRAWING_CAD_MODEL_COMPLEX", os.environ.get("DRAWING_CAD_MODEL", "claude-opus-5-5")),
                 "effort": os.environ.get("DRAWING_CAD_EFFORT_COMPLEX", os.environ.get("DRAWING_CAD_EFFORT", "high"))},
 }
+LEVELS["gemini"] = {"provider": "gemini",
+                    "model": os.environ.get("DRAWING_CAD_MODEL_GEMINI", "gemini-3.8-flash"),
+                    "effort": os.environ.get("DRAWING_CAD_EFFORT_GEMINI", "medium")}
 DEFAULT_LEVEL = "normal"
+
+
+def provider_of(level: Optional[str]) -> str:
+    return LEVELS.get((level or DEFAULT_LEVEL).strip().lower(), {}).get("provider", "anthropic")
+
+
+def missing_key_message(level: str, anthropic_key: str, gemini_key: str) -> Optional[str]:
+    """Plain reason the chosen level can't run, or None when its API key is set."""
+    if provider_of(level) == "gemini":
+        if not gemini_key:
+            return ("The Gemini level is not set up yet. Add GEMINI_API_KEY (a key from Google AI Studio) to the "
+                    "backend environment, or pick another difficulty.")
+        return None
+    if not anthropic_key:
+        return ("AI drawing reading is not configured. Set ANTHROPIC_API_KEY in the backend environment, "
+                "or use the free mode.")
+    return None
 # Models that support the server-side refusal fallback ("fallbacks": "default").
 _FALLBACK_MODELS = ("claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2")
 
@@ -51,6 +78,8 @@ PRICE_PER_MTOK = {
     "claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0), "claude-sonnet-5-5": (2.0, 10.0),
     "claude-sonnet-5": (2.0, 10.0), "claude-haiku-5-5": (0.10, 0.50),
     "claude-fable-5-2": (8.0, 40.0), "claude-opus-4-8": (5.0, 25.0), "claude-sonnet-4-5": (3.0, 15.0),
+    # Google's paid price from Jan 1 2027 ($0.75 / $3.75 until Dec 31 2026); thinking counts as output.
+    "gemini-3.8-flash": (1.50, 7.50), "gemini-3.5-flash-lite": (0.30, 2.50), "gemini-3.1-pro-preview": (2.0, 12.0),
 }
 
 FEATURE_TYPES = [
@@ -298,6 +327,136 @@ async def ask_claude_json(api_key: str, base_url: str, system: str, content: Lis
         except Exception:
             raise DrawingAIError(502, "The AI answer could not be read. Try again.")
     return data, info
+
+
+def _gemini_schema(node: Any) -> Any:
+    """Gemini's JSON-schema support takes "anyOf" for nullable fields; turn every {"type": [A, B, ...]} into that."""
+    if isinstance(node, list):
+        return [_gemini_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    node = {k: _gemini_schema(v) for k, v in node.items()}
+    t = node.get("type")
+    if isinstance(t, list):
+        if len(t) == 1:
+            return {**node, "type": t[0]}
+        inner = {k: v for k, v in node.items() if k != "type"}
+        return {"anyOf": [{**inner, "type": x} if x != "null" else {"type": "null"} for x in t]}
+    return node
+
+
+def _gemini_parts(content: List[Dict[str, Any]]):
+    from google.genai import types
+    parts = []
+    for b in content:
+        kind = b.get("type")
+        if kind == "text":
+            parts.append(types.Part.from_text(text=b.get("text") or ""))
+        elif kind in ("image", "document"):
+            src = b.get("source") or {}
+            if src.get("type") == "base64" and src.get("data"):
+                parts.append(types.Part.from_bytes(data=base64.b64decode(src["data"]),
+                                                   mime_type=src.get("media_type") or "application/octet-stream"))
+    return parts
+
+
+async def ask_gemini_json(api_key: str, system: str, content: List[Dict[str, Any]], schema: Dict[str, Any],
+                          max_tokens: int = 32000, level: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The same job as ask_claude_json, with Google's Gemini. Same content blocks in, same (data, info) out."""
+    from google import genai
+    from google.genai import errors, types
+
+    level, cfg_level = level_config(level or "gemini")
+    model = cfg_level["model"]
+    think = (cfg_level.get("effort") or "medium").upper()
+    if think not in ("LOW", "MEDIUM", "HIGH"):
+        think = "MEDIUM"
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=900_000))
+    parts = _gemini_parts(content)
+
+    def _config(with_schema: bool):
+        sys_text = system if with_schema else (
+            system + "\n\nAnswer with ONE JSON object only, no other text, matching this JSON schema:\n" + json.dumps(schema))
+        kw: Dict[str, Any] = {"system_instruction": sys_text, "max_output_tokens": min(max_tokens, 65536),
+                              "response_mime_type": "application/json",
+                              "thinking_config": types.ThinkingConfig(thinking_level=think)}
+        if with_schema:
+            kw["response_json_schema"] = _gemini_schema(schema)
+        return types.GenerateContentConfig(**kw)
+
+    async def _run(with_schema: bool):
+        return await client.aio.models.generate_content(
+            model=model, contents=[types.Content(role="user", parts=parts)], config=_config(with_schema))
+
+    try:
+        try:
+            resp = await _run(True)
+        except errors.ClientError as e:
+            if getattr(e, "code", None) != 400 or "schema" not in str(e).lower():
+                raise
+            resp = await _run(False)
+    except errors.ClientError as e:
+        code = getattr(e, "code", 0) or 0
+        text = str(e)[:300]
+        if code in (401, 403) or "api key" in text.lower():
+            raise DrawingAIError(503, "The Gemini API key was refused. Check GEMINI_API_KEY in the backend settings.")
+        if code == 404:
+            raise DrawingAIError(503, f"The Gemini model {model} was not found. Set DRAWING_CAD_MODEL_GEMINI to an "
+                                      "available model, or pick another difficulty.")
+        if code == 429:
+            raise DrawingAIError(429, "Gemini's usage limit was reached (the free tier allows only a few requests a "
+                                      "minute and a day). Try again later, turn on billing in Google AI Studio, or "
+                                      "pick another difficulty.")
+        raise DrawingAIError(400, f"Gemini rejected the request: {text}")
+    except errors.ServerError as e:
+        raise DrawingAIError(502, f"Gemini service error {getattr(e, 'code', '')}. Try again.")
+    except errors.APIError as e:
+        raise DrawingAIError(502, f"Gemini error: {str(e)[:200]}")
+    except Exception as e:
+        if "timeout" in type(e).__name__.lower() or "connect" in type(e).__name__.lower():
+            raise DrawingAIError(502, "Could not reach Gemini. Try again.")
+        raise
+
+    um = getattr(resp, "usage_metadata", None)
+    inp = getattr(um, "prompt_token_count", None) or 0
+    out = (getattr(um, "candidates_token_count", None) or 0) + (getattr(um, "thoughts_token_count", None) or 0)
+    used_model = getattr(resp, "model_version", None) or model
+    info = {"level": level, "model": model, "input_tokens": inp, "output_tokens": out,
+            "cost_usd": cost_usd(model, {"input_tokens": inp, "output_tokens": out}),
+            "provider": "gemini", "model_version": used_model}
+
+    fb = getattr(resp, "prompt_feedback", None)
+    if fb is not None and getattr(fb, "block_reason", None):
+        raise DrawingAIError(422, "Gemini declined to read this drawing. Try a clearer copy or another difficulty.")
+    cands = getattr(resp, "candidates", None) or []
+    finish = str(getattr(cands[0], "finish_reason", "") or "") if cands else ""
+    if "MAX_TOKENS" in finish:
+        raise DrawingAIError(422, "The drawing has more detail than one pass can describe. Split the sheet "
+                                  "(one part per upload) and try again.")
+    if any(x in finish for x in ("SAFETY", "PROHIBITED", "BLOCKLIST", "SPII", "RECITATION")):
+        raise DrawingAIError(422, "Gemini declined to read this drawing. Try a clearer copy or another difficulty.")
+    text = (getattr(resp, "text", None) or "").strip()
+    if not text:
+        raise DrawingAIError(502, "Gemini returned no answer. Try again.")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        try:
+            data = json.loads(text[start:end + 1])
+        except Exception:
+            raise DrawingAIError(502, "Gemini's answer could not be read. Try again.")
+    return data, info
+
+
+async def ask_ai_json(system: str, content: List[Dict[str, Any]], schema: Dict[str, Any], max_tokens: int,
+                      level: Optional[str], anthropic_key: str = "", anthropic_base_url: str = "",
+                      gemini_key: str = "") -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Read with whichever AI company the difficulty level uses."""
+    if provider_of(level) == "gemini":
+        return await ask_gemini_json(gemini_key, system, content, schema, max_tokens=max_tokens, level=level)
+    return await ask_claude_json(anthropic_key, anthropic_base_url, system, content, schema,
+                                 max_tokens=max_tokens, level=level)
 
 
 def clean_spec(spec: Dict[str, Any]) -> Dict[str, Any]:

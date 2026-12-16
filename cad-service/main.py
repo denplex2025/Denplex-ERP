@@ -503,3 +503,25 @@ def dxf_render(inp: DxfIn):
         plt.close(fig)
     return {"ok": True, "png_base64": png_b64, "dimensions": dims[:400], "texts": texts[:300],
             "units": int(doc.header.get("$INSUNITS", 0))}
+
+
+class DrawingGeometryIn(BaseModel):
+    file_base64: str
+    kind: str                # "dxf" or "pdf"
+    part_name: str = ""
+    material: str = ""
+
+
+@app.post("/drawing-geometry")
+def drawing_geometry(inp: DrawingGeometryIn):
+    """Free reader: the outline and holes of a DXF or CAD-exported PDF, read with geometry code (no AI).
+    Returns a draft part spec for the review screen, or ok=false with a plain reason (e.g. a scanned PDF)."""
+    from drawing_reader import read_drawing
+    raw = base64.b64decode((inp.file_base64 or "").split(",")[-1])
+    if not raw:
+        raise HTTPException(400, "Empty file")
+    try:
+        return read_drawing(raw, (inp.kind or "").lower(), inp.part_name, inp.material)
+    except Exception as e:
+        return {"ok": False, "reason": "error", "message": f"The free reader could not read this file ({str(e)[:200]}). "
+                                                           "Type the part in below, or use an AI level."}

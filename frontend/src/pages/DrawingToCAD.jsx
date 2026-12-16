@@ -18,10 +18,11 @@ const O3DV_SRC = "https://cdn.jsdelivr.net/npm/online-3d-viewer@0.18.0/build/eng
 
 // Difficulty picks how the drawing is read, and so what it costs. Costs are rough per-drawing estimates.
 const LEVELS = [
-  { v: "free", label: "Free: type it in yourself", hint: "No AI, no cost. You enter the size and features; the CAD engine still builds the STEP." },
+  { v: "free", label: "Free (no AI)", hint: "No AI, no cost. A DXF or a PDF exported from CAD is read by code: the outline, holes and thickness are filled in for you. Scanned PDFs and photos can't be read this way, so you type those in." },
   { v: "simple", label: "Simple part (under ₹1)", hint: "Fastest and cheapest AI. Good for clean drawings of simple blocks, plates and pins." },
   { v: "normal", label: "Normal (about ₹6–17)", hint: "Reads most drawings well. The default." },
   { v: "complex", label: "Complex (about ₹13–35)", hint: "Most careful AI. For crowded sheets, many views, sections or tight tolerances." },
+  { v: "gemini", label: "Google Gemini (about ₹4–13)", hint: "Google's Gemini 3.8 Flash reads the drawing instead of Claude. Needs a Gemini API key in the ERP settings. On Google's free tier Google may use the drawings to improve its products, so turn on billing before using it for customer drawings." },
 ];
 const BASE_KINDS = [["prismatic", "Block (prismatic)"], ["plate_profile", "Plate with an outline"], ["turned", "Turned part"]];
 
@@ -153,7 +154,10 @@ export default function DrawingToCAD() {
       setJob(r.data);
       setSpec(r.data.spec);
       const s = r.data.spec || {};
-      if (free) toast.success("Enter the size and features below, then build the model.");
+      const fr = r.data.free_read;
+      if (free && fr?.ok) toast.success(fr.message || "Outline and holes read. Check them, then build the model.");
+      else if (free && fr?.message) toast.warning(fr.message);
+      else if (free) toast.success("Enter the size and features below, then build the model.");
       else if (s.drawing_readable === false) toast.warning("The drawing was hard to read. Check the notes below before building.");
       else toast.success("Drawing read. Check the numbers, then build the model.");
       loadJobs();
@@ -277,7 +281,7 @@ export default function DrawingToCAD() {
           </select>
         </Fld>
         {free
-          ? <Fld label="Part type"><select className="h-9 w-full border rounded-md px-2 text-sm bg-white" value={form.base_kind} onChange={(e) => setForm({ ...form, base_kind: e.target.value })}>
+          ? <Fld label="Part type (if typing it in)"><select className="h-9 w-full border rounded-md px-2 text-sm bg-white" value={form.base_kind} onChange={(e) => setForm({ ...form, base_kind: e.target.value })}>
               {BASE_KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
             </select></Fld>
           : <Fld label="Note for the AI (optional)"><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="e.g. model only the left part" /></Fld>}
@@ -286,7 +290,7 @@ export default function DrawingToCAD() {
             : <><FileUp className="h-4 w-4 mr-1" /> {free ? "Start without AI" : "Read drawing"}</>}
         </Button>
       </div>
-      <p className="text-xs text-slate-500 -mt-2 mb-4">{levelInfo.hint}{free ? " The drawing is optional here; add it to see it beside the model." : ""}
+      <p className="text-xs text-slate-500 -mt-2 mb-4">{levelInfo.hint}{free ? " The drawing is optional." : ""}
         {reading && !free && " Reading takes from under a minute to about three minutes, depending on the difficulty."}</p>
 
       {/* Drawing and model side by side */}
@@ -310,6 +314,13 @@ export default function DrawingToCAD() {
 
       {spec && (
         <div className="space-y-4">
+          {/* What the free reader found */}
+          {job?.free_read?.message && (
+            <div className={`border rounded-md p-3 text-sm ${job.free_read.ok ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-slate-200 bg-slate-50 text-slate-700"}`} data-testid="dcad-free-read">
+              {job.free_read.ok ? <CheckCircle2 className="h-4 w-4 inline mr-1 -mt-0.5" /> : <AlertTriangle className="h-4 w-4 inline mr-1 -mt-0.5" />}
+              {job.free_read.message}
+            </div>
+          )}
           {/* What the AI was unsure about */}
           {((spec.uncertain || []).length > 0 || (spec.assumptions || []).length > 0 || (spec.not_modelled || []).length > 0 || spec.drawing_readable === false) && (
             <div className="border border-amber-200 bg-amber-50 rounded-md p-3 text-sm space-y-2">
