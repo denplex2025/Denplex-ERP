@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, Query, Request, Response, UploadFile, File, Form, BackgroundTasks
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, Query, Request, Response, UploadFile, File, Form, BackgroundTasks, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import StreamingResponse, PlainTextResponse
 from dotenv import load_dotenv
@@ -6885,6 +6885,82 @@ async def version():
         "started_at": _PROCESS_STARTED_AT,
         "environment": os.environ.get("RAILWAY_ENVIRONMENT_NAME", ""),
     }
+
+
+import db_backup  # streaming database export; format and rationale live in that module
+
+# --------------------------------------------------------------------------- #
+# Database backup
+#
+# The Atlas cluster is on the M0 free tier, which takes no snapshots at all —
+# there is no Atlas-side copy of the books and on M0 there never will be. This
+# endpoint is the replacement, and it is deliberately built into the ERP rather
+# than bought from Atlas so it keeps working when Denplex moves to its own
+# servers. Format and the reasoning behind it: db_backup.py.
+#
+# There is no matching restore ENDPOINT, on purpose. A route that can overwrite
+# the live database is a far bigger risk than one that reads it. Restoring goes
+# through restore_backup.py, run by hand, by someone who meant it.
+# --------------------------------------------------------------------------- #
+
+async def _backup_caller(
+    request: Request,
+    x_backup_token: Optional[str] = Header(None, alias="X-Backup-Token"),
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> str:
+    """Who is allowed to pull a full database dump.
+
+    Two ways in: an admin's normal JWT, for pulling one by hand, or a shared
+    BACKUP_TOKEN for the unattended scheduled job, which has no user to log in as.
+
+    Fails CLOSED. If BACKUP_TOKEN is not configured, presenting one is an error
+    rather than a free pass — the dangerous shape of this check would be
+    `if token == os.environ.get("BACKUP_TOKEN", "")`, which an empty env var and
+    an empty header satisfy together, handing the whole database to anyone.
+    Compared with secrets.compare_digest so a wrong token cannot be found one
+    character at a time by timing the responses.
+    """
+    if x_backup_token is not None:
+        configured = os.environ.get("BACKUP_TOKEN") or ""
+        if not configured:
+            raise HTTPException(503, "Backup token auth is not configured on this server.")
+        if not secrets.compare_digest(x_backup_token, configured):
+            raise HTTPException(401, "Invalid backup token.")
+        return "backup-token"
+
+    user = await get_current_user(request, creds)
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Only an admin can export the database.")
+    return user.get("name") or user.get("email") or "admin"
+
+
+@api.get("/admin/backup/export")
+async def backup_export(request: Request, actor: str = Depends(_backup_caller)):
+    """Stream the entire database as gzipped Extended-JSON NDJSON.
+
+    Streamed, not assembled: memory stays flat whatever the database grows to.
+    The audit row is written BEFORE the first byte goes out, so an export that
+    dies halfway still leaves a record that somebody asked for one — this
+    endpoint hands over every invoice, every payment and the contents of
+    `users` and `settings`, and its use should never be invisible.
+    """
+    sha = (os.environ.get("RAILWAY_GIT_COMMIT_SHA")
+           or os.environ.get("SOURCE_COMMIT")
+           or os.environ.get("GIT_COMMIT") or "")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
+    filename = f"denplex-erp-db-{stamp}.ndjson.gz"
+
+    await write_audit(actor, "db_backup_export", "database", None,
+                      {"filename": filename, "commit": sha[:12]}, request)
+
+    return StreamingResponse(
+        db_backup.stream_backup(db, app_commit=sha, database_name=DB_NAME),
+        media_type="application/gzip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Backup-Format": str(db_backup.FORMAT_VERSION),
+        },
+    )
 
 
 @api.get("/webhooks/config")
