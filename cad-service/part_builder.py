@@ -82,10 +82,12 @@ def _turned_sections(base: Dict[str, Any]) -> List[Tuple[float, float, float, fl
         ln = _num(s.get("length"), 0) or 0
         ds = _num(s.get("diameter_start"))
         de = _num(s.get("diameter_end"), ds)
-        if ln <= 0 or not ds or ds <= 0:
+        if ln <= 0 or ds is None or ds < 0:
             continue
-        if not de or de <= 0:
+        if de is None or de < 0:
             de = ds
+        if ds <= 0 and de <= 0:
+            continue   # a section with no size at either end; a pointed or domed end (one end at 0) is kept
         out.append((z, z + ln, ds / 2.0, de / 2.0))
         z += ln
     return out

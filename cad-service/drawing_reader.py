@@ -203,7 +203,19 @@ def _pdf_geometry(raw: bytes) -> Dict[str, Any]:
     if best is None:
         return {"scanned": True}
 
-    # Visible outlines are drawn with the thickest pen; keep that class when the sheet uses several.
+    # Visible outlines are usually drawn with the thickest pen; keep that class when the sheet uses
+    # several. Some sheets draw section hatching with the thickest pen instead, so when another pen
+    # draws a much bigger closed view, that pen is the outline.
+    def split(items):
+        ps, cs = [], []
+        for pts, _w in items:
+            circ = _as_circle(pts)
+            if circ:
+                cs.append(circ)
+            else:
+                ps.append(pts)
+        return ps, cs
+
     widths = Counter(w for _, w in best["items"] if w > 0)
     keep = best["items"]
     if len(widths) >= 2:
@@ -211,13 +223,33 @@ def _pdf_geometry(raw: bytes) -> Dict[str, Any]:
         thick = [it for it in best["items"] if it[1] >= wmax * 0.8]
         if len(thick) >= 4:
             keep = thick
-    paths, circles = [], []
-    for pts, _w in keep:
-        circ = _as_circle(pts)
-        if circ:
-            circles.append(circ)
-        else:
-            paths.append(pts)
+            ptol = math.hypot(*best["size"]) * 1e-4
+
+            def score(items):
+                ps, cs = split(items)
+                vs = _drop_frames(_components(ps, ptol), best["size"], cs, ptol)
+                top = 0.0
+                for v in vs:
+                    a, b, c, d = v["poly"].bounds
+                    w_, h_ = c - a, d - b
+                    if min(w_, h_) <= 0 or max(w_, h_) / min(w_, h_) > 6:
+                        continue   # title-block rows and long table strips
+                    top = max(top, v["poly"].area)
+                for cx, cy, r in cs:
+                    top = max(top, math.pi * r * r)
+                return top
+
+            base_score = score(thick)
+            best_w, best_s = None, base_score
+            for w in sorted(widths, reverse=True):
+                if w >= wmax * 0.8 or widths[w] < 4:
+                    continue
+                s_ = score([it for it in best["items"] if it[1] == w])
+                if s_ > 2 * base_score and s_ > best_s:
+                    best_w, best_s = w, s_
+            if best_w is not None:
+                keep = [it for it in best["items"] if it[1] == best_w]
+    paths, circles = split(keep)
 
     pt_to_mm = 25.4 / 72.0
     notes, sure = [], False
@@ -273,7 +305,16 @@ def _as_circle(pts) -> Optional[Tuple[float, float, float]]:
 
 def _components(paths, tol):
     """Group paths that touch (within tol) into views."""
-    lines = [LineString(p) for p in paths if len(p) >= 2 and LineString(p).length > 0]
+    # Snap to a fine grid first: CAD exports often leave 1e-13 gaps at corners, and polygonize needs
+    # line ends that meet exactly.
+    grid = max(tol / 4.0, 1e-9)
+    lines = []
+    for p in paths:
+        q = [(round(x / grid) * grid, round(y / grid) * grid) for x, y in p]
+        if len(q) >= 2:
+            ln = LineString(q)
+            if ln.length > 0:
+                lines.append(ln)
     if not lines:
         return []
     blobs = unary_union([ln.buffer(tol) for ln in lines])
@@ -296,7 +337,7 @@ def _components(paths, tol):
         if isinstance(filled, MultiPolygon):
             filled = max(filled.geoms, key=lambda q: q.area)
         out.append({"lines": g, "poly": Polygon(filled.exterior), "length": sum(x.length for x in g),
-                    "faces": len(faces)})
+                    "faces": len(faces), "face_polys": faces})
     return out
 
 
@@ -378,16 +419,41 @@ def _turned_from(plan, circles, k, tol):
         ds, de = dia(a + e), dia(b - e)
         if ds <= 0 or de <= 0:
             continue
+        # sampled just inside the section; carry the straight line out to its ends
+        span_in = (b - a) - 2 * e
+        if span_in > 0:
+            slope = (de - ds) / span_in
+            ds, de = max(ds - slope * e, 0.0), max(de + slope * e, 0.0)
         if secs and abs(secs[-1]["de"] - ds) <= tol * 5 and abs(ds - de) <= tol * 5 and abs(secs[-1]["ds"] - secs[-1]["de"]) <= tol * 5:
             secs[-1]["len"] += b - a
             continue
         secs.append({"len": b - a, "ds": ds, "de": de})
     if not secs:
         return None
+    # Bores: an empty area inside the side view (a section) that sits on the axis, opens at an end face
+    # and is narrower than the part there.
+    axis = (miny + maxy) / 2 if along_x else (minx + maxx) / 2
+    found_bores = []
+    for f in plan.get("face_polys") or []:
+        fa, fb, fc, fd = f.bounds
+        f_lo, f_hi, f_w0, f_w1 = (fa, fc, fb, fd) if along_x else (fb, fd, fa, fc)
+        width = f_w1 - f_w0
+        if width <= 0 or f.area / ((f_hi - f_lo) * width) < 0.9:
+            continue
+        if abs((f_w0 + f_w1) / 2 - axis) > max(tol * 10, 0.02 * D):
+            continue
+        at_lo, at_hi = abs(f_lo - lo) <= tol * 5, abs(f_hi - hi) <= tol * 5
+        if not (at_lo or at_hi):
+            continue
+        mid = (f_lo + f_hi) / 2
+        if width >= 0.95 * dia(mid):
+            continue
+        found_bores.append({"from_start": at_lo, "through": at_lo and at_hi,
+                            "diameter": round(width * k, 3), "depth": round((f_hi - f_lo) * k, 3)})
     sections = [{"length": round(q["len"] * k, 3), "diameter_start": round(q["ds"] * k, 3),
                  "diameter_end": round(q["de"] * k, 3)} for q in secs]
     bores = sorted({round(2 * c[2] * k, 3) for c in group if c[2] < big[2] - tol * 5})
-    return sections, bores, along_x
+    return sections, bores, along_x, found_bores
 
 
 def _simplify(poly: Polygon, tol: float) -> List[Tuple[float, float]]:
@@ -456,6 +522,19 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
                 "message": "No closed outline was found. The part may be drawn with gaps or on a layer the "
                            "reader skips; type it in below or use an AI level."}
 
+    # An end view drawn as many short straight lines is a closed round view, not a circle object.
+    for v in views:
+        a, b, c, d = v["poly"].bounds
+        w_, h_ = c - a, d - b
+        if w_ <= 0 or abs(w_ - h_) / w_ > 0.03:
+            continue
+        r = (w_ + h_) / 4
+        if abs(v["poly"].area / (math.pi * r * r) - 1) <= 0.03:
+            cx, cy = (a + c) / 2, (b + d) / 2
+            if not any(math.hypot(cx - q[0], cy - q[1]) < tol * 5 and abs(r - q[2]) < tol * 5 for q in circles):
+                circles = circles + [(cx, cy, r)]
+                v["round"] = True
+
     def circles_in(v):
         poly = v["poly"]
         return [c for c in circles if poly.contains(Point(c[0], c[1])) and c[2] < 0.49 * math.sqrt(poly.area)]
@@ -518,13 +597,45 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
 
     turned = _turned_from(plan, circles, k, tol)
     if turned:
-        sections, bores, _ax = turned
+        sections, bores, _ax, side_bores = turned
+        # Tidy the scale: when the biggest diameter or the length is within 0.5% of a printed size,
+        # use that size exactly and correct everything else by the same ratio.
+        raw_d = max(max(q["diameter_start"], q["diameter_end"]) for q in sections)
+        raw_l = sum(q["length"] for q in sections)
+        fix = 1.0
+        for v in (raw_d, raw_l):
+            hit = [n for n in nums if v > 0 and abs(n - v) <= 0.005 * n]
+            if hit:
+                fix = min(hit, key=lambda n: abs(n - v)) / v
+                break
+        for q in sections:
+            for key in ("length", "diameter_start", "diameter_end"):
+                q[key] = round(q[key] * fix, 2)
+        for b in side_bores:
+            b["diameter"] = round(b["diameter"] * fix, 2)
+            b["depth"] = round(b["depth"] * fix, 2)
         total = round(sum(q["length"] for q in sections), 3)
+        threads = [m.group(0).upper().replace(" ", "") for m in
+                   re.finditer(r"\bM\s?(\d+(?:[.,]\d+)?)(?:\s*[xX]\s*(\d+(?:[.,]\d+)?))?",
+                               " ".join(g.get("texts") or []))]
+        feats_t = []
+        for i, b in enumerate(side_bores):
+            f = {"id": f"B{i + 1}", "type": "bore", "face": "axial_start" if b["from_start"] else "axial_end",
+                 "x": 0, "y": 0, "diameter": b["diameter"], "through": b["through"],
+                 "depth": None if b["through"] else b["depth"], "confidence": "medium",
+                 "source": "empty area on the axis of the side view (free reader)"}
+            for t in threads:
+                nom = float(re.match(r"M(\d+(?:[.,]\d+)?)", t).group(1).replace(",", "."))
+                if b["diameter"] < nom <= 1.3 * b["diameter"]:
+                    f["thread"] = t
+                    f["note"] = f"{t} thread on the drawing; the model shows the tap-drill bore."
+                    break
+            feats_t.append(f)
         dmax = max(max(q["diameter_start"], q["diameter_end"]) for q in sections)
         base = {"kind": "turned", "length": None, "width": None, "height": None, "profile_points": [],
                 "sections": sections, "confidence": "medium",
                 "source": "side view profile with a round end view (free reader)"}
-        if bores:
+        if bores and not feats_t:
             notes_unclear.append("The end view has smaller circles (" + ", ".join(f"Ø{b:g}" for b in bores)
                                  + "): a bore, a thread or a step seen end-on. Add a hole below if it is a bore.")
         if nums and kind == "pdf" and not _near(dmax, nums) and not _near(total, nums):
@@ -533,14 +644,17 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
         notes_unclear.append("Grooves, threads, chamfer sizes and tolerances are not read by the free reader. "
                              "Add them below.")
         spec = {"part_name": part_name or None, "drawing_number": None, "material": material or None,
-                "projection": None, "units": "mm", "drawing_readable": True, "base": base, "features": [],
+                "projection": None, "units": "mm", "drawing_readable": True, "base": base, "features": feats_t,
                 "tolerances": [], "assumptions": assumptions, "uncertain": notes_unclear, "not_modelled": []}
-        found = {"outline": "turned", "holes": 0, "length": total, "diameter": dmax,
+        found = {"outline": "turned", "holes": len(feats_t), "length": total, "diameter": dmax,
                  "sections": len(sections), "views": len(views)}
         if kind == "pdf":
             found["page"] = g.get("pdf_page")
+        bore_txt = "".join(f", with a Ø{b['diameter']:g} bore " + ("right through" if b["through"] else
+                                                                     f"{b['depth']:g} deep")
+                           for b in side_bores)
         msg = (f"Found a turned part {total:g} mm long, up to Ø{dmax:g}, in {len(sections)} "
-               f"section{'s' if len(sections) != 1 else ''}."
+               f"section{'s' if len(sections) != 1 else ''}{bore_txt}."
                + (" The sheet scale is unknown, so sizes may be wrong." if scale_unknown else "")
                + " Check the numbers below before building.")
         return {"ok": True, "spec": spec, "found": found, "message": msg}
