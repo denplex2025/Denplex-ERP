@@ -93,6 +93,55 @@ def _turned_sections(base: Dict[str, Any]) -> List[Tuple[float, float, float, fl
     return out
 
 
+def _turned_arcs(base: Dict[str, Any]) -> List[Any]:
+    """Per kept section (same order as _turned_sections): (radius, bulge) or None."""
+    out = []
+    for s in base.get("sections") or []:
+        ln = _num(s.get("length"), 0) or 0
+        ds = _num(s.get("diameter_start"))
+        de = _num(s.get("diameter_end"), ds)
+        if ln <= 0 or ds is None or ds < 0:
+            continue
+        if de is None or de < 0:
+            de = ds
+        if ds <= 0 and de <= 0:
+            continue
+        r = _num(s.get("arc_radius"))
+        out.append((r, (s.get("arc_bulge") or "out").lower()) if r and r > 0 else None)
+    return out
+
+
+def _arc_mid(a, b, arc, total):
+    """Middle point of the arc of the given radius from a to b, (radius, z) coordinates. 'out' puts the
+    centre on the inside of the part, so the arc bulges outward (a domed end, a convex radius)."""
+    if not arc:
+        return None
+    r, bulge = arc
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    c = math.hypot(dx, dy)
+    if c <= 1e-9 or r < c / 2 - 1e-9:
+        return None
+    h = math.sqrt(max(r * r - (c / 2) ** 2, 0.0))
+    mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+    nx, ny = -dy / c, dx / c
+    q = (0.0, total / 2.0)
+    side_q = dx * (q[1] - a[1]) - dy * (q[0] - a[0])
+    cands = [(mx + nx * h, my + ny * h), (mx - nx * h, my - ny * h)]
+    want_same = bulge != "in"
+    for cx, cy in cands:
+        side_c = dx * (cy - a[1]) - dy * (cx - a[0])
+        if (side_c * side_q >= 0) == want_same:
+            ux, uy = mx - cx, my - cy
+            u = math.hypot(ux, uy)
+            if u <= 1e-12:           # half circle: go perpendicular to the chord, away from the centre side
+                ux, uy = (-nx, -ny) if (nx * (q[0] - mx) + ny * (q[1] - my)) > 0 else (nx, ny)
+                if not want_same:
+                    ux, uy = -ux, -uy
+                u = 1.0
+            return (cx + r * ux / u, cy + r * uy / u)
+    return None
+
+
 def radius_at(sections, z: float) -> float:
     for z0, z1, r0, r1 in sections:
         if z0 - 1e-6 <= z <= z1 + 1e-6:
@@ -111,18 +160,31 @@ def build_base(spec: Dict[str, Any]):
         if not secs:
             raise ValueError("Turned part needs at least one section with a length and a diameter.")
         total = secs[-1][1]
-        pts = [(0.0, 0.0)]
-        for z0, z1, r0, r1 in secs:
-            pts.append((r0, z0))
-            pts.append((r1, z1))
-        pts.append((0.0, total))
-        # drop consecutive duplicates (a section that starts at the same radius the last one ended)
-        clean = []
-        for p in pts:
-            if not clean or abs(clean[-1][0] - p[0]) > 1e-9 or abs(clean[-1][1] - p[1]) > 1e-9:
-                clean.append(p)
+        arcs = _turned_arcs(base)
+        # profile in (radius, z): each section is a line, or an arc when it carries arc_radius
+        segs = []      # ("line", end) or ("arc", mid, end)
+        cur = (0.0, 0.0)
+
+        def go(p):
+            nonlocal cur
+            if abs(cur[0] - p[0]) > 1e-9 or abs(cur[1] - p[1]) > 1e-9:
+                segs.append(("line", p))
+                cur = p
+
+        for i, (z0, z1, r0, r1) in enumerate(secs):
+            go((r0, z0))
+            mid = _arc_mid((r0, z0), (r1, z1), arcs[i], total) if i < len(arcs) else None
+            if mid:
+                segs.append(("arc", mid, (r1, z1)))
+                cur = (r1, z1)
+            else:
+                go((r1, z1))
+        go((0.0, total))
         # XZ workplane: local x = global X (radius), local y = global Z (axis)
-        wp = cq.Workplane("XZ").polyline(clean).close().revolve(360, (0, 0, 0), (0, 1, 0))
+        w = cq.Workplane("XZ").moveTo(0.0, 0.0)
+        for sg in segs:
+            w = w.lineTo(*sg[1]) if sg[0] == "line" else w.threePointArc(sg[1], sg[2])
+        wp = w.close().revolve(360, (0, 0, 0), (0, 1, 0))
         rmax = max(max(r0, r1) for _, _, r0, r1 in secs)
         return wp, {"kind": "turned", "L": 2 * rmax, "W": 2 * rmax, "H": total, "total": total,
                     "sections": secs, "rmax": rmax}
