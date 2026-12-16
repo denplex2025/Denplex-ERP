@@ -196,7 +196,8 @@ def _pdf_geometry(raw: bytes) -> Dict[str, Any]:
             words = page.extract_words() or []
             texts = [w["text"] for w in words]
             full = page.extract_text() or ""
-            cand = {"items": items, "texts": texts, "full_text": full, "page": pno + 1}
+            cand = {"items": items, "texts": texts, "full_text": full, "page": pno + 1,
+                    "size": (float(page.width), float(page.height))}
             if best is None or len(items) > len(best["items"]):
                 best = cand
     if best is None:
@@ -227,7 +228,8 @@ def _pdf_geometry(raw: bytes) -> Dict[str, Any]:
         notes.append(f"Sheet scale {m.group(1)}:{m.group(2)} read from the title block.")
         sure = True
     return {"paths": paths, "circles": circles, "texts": best["texts"], "to_mm": pt_to_mm * (k or 1.0),
-            "scale_notes": notes, "scale_sure": sure, "pdf_page": best["page"], "pdf_scale_known": k is not None}
+            "scale_notes": notes, "scale_sure": sure, "pdf_page": best["page"], "pdf_scale_known": k is not None,
+            "page_size": best["size"]}
 
 
 def _cubic(p0, p1, p2, p3, n: int = 8):
@@ -293,12 +295,36 @@ def _components(paths, tol):
         filled = unary_union([Polygon(f.exterior) for f in faces])
         if isinstance(filled, MultiPolygon):
             filled = max(filled.geoms, key=lambda q: q.area)
-        out.append({"lines": g, "poly": Polygon(filled.exterior), "length": sum(x.length for x in g)})
+        out.append({"lines": g, "poly": Polygon(filled.exterior), "length": sum(x.length for x in g),
+                    "faces": len(faces)})
     return out
 
 
-def _drop_frames(views):
-    """Remove the sheet border / title block: a view that encloses two or more other views."""
+def _axis_aligned(lines, tol) -> bool:
+    for ln in lines:
+        cs = list(ln.coords)
+        for (x0, y0), (x1, y1) in zip(cs, cs[1:]):
+            if abs(x0 - x1) > tol and abs(y0 - y1) > tol:
+                return False
+    return True
+
+
+def _drop_frames(views, extent=None, circles=(), tol=1e-3):
+    """Remove the sheet border, its title block and tables.
+
+    A frame is a view that encloses two or more other views, or (on a PDF) a near-rectangle almost the
+    size of the page that encloses another view (the border often has the same pen as the part).
+    A table is a grid of straight horizontal and vertical lines with many cells and no circles."""
+    def rectish(v):
+        a, b, c, d = v["poly"].bounds
+        return (c - a) * (d - b) > 0 and v["poly"].area / ((c - a) * (d - b)) > 0.97
+
+    def sheet_sized(v):
+        if not extent:
+            return False
+        a, b, c, d = v["poly"].bounds
+        return (c - a) >= 0.85 * extent[0] and (d - b) >= 0.85 * extent[1]
+
     changed = True
     while changed and len(views) > 1:
         changed = False
@@ -307,14 +333,61 @@ def _drop_frames(views):
             top_inside = [w for w in inside
                           if not any(u is not w and u in inside and u["poly"].contains(w["poly"].representative_point())
                                      for u in inside)]
-            if len(top_inside) >= 2:
+            if len(top_inside) >= 2 or (rectish(v) and sheet_sized(v) and inside):
                 views = [w for w in views if w is not v]
                 changed = True
                 break
+    views = [v for v in views
+             if not (v.get("faces", 0) >= 8 and _axis_aligned(v["lines"], tol * 5)
+                     and not any(v["poly"].contains(Point(c[0], c[1])) for c in circles))] or views
     # Views nested inside another view (an internal loop drawn apart from the outline) belong to it.
     return [v for v in views
             if not any(w is not v and w["poly"].area > v["poly"].area and w["poly"].contains(v["poly"])
                        for w in views)]
+
+
+def _turned_from(plan, circles, k, tol):
+    """A round part: the side view's height matches the biggest of a set of concentric circles drawn
+    apart from it (the end view). Returns (sections, bore_diameters, along_x) or None."""
+    minx, miny, maxx, maxy = plan["poly"].bounds
+    outside = [c for c in circles if not plan["poly"].buffer(tol * 5).contains(Point(c[0], c[1]))]
+    if not outside:
+        return None
+    big = max(outside, key=lambda c: c[2])
+    group = [c for c in outside if math.hypot(c[0] - big[0], c[1] - big[1]) <= max(tol * 5, 0.01 * big[2])]
+    D = 2 * big[2]
+    W, L = maxy - miny, maxx - minx
+    along_x = abs(W - D) <= max(tol * 5, 0.02 * D)
+    if not along_x and abs(L - D) > max(tol * 5, 0.02 * D):
+        return None
+    poly = plan["poly"]
+    lo, hi = (minx, maxx) if along_x else (miny, maxy)
+    cuts = sorted({round(x if along_x else y, 6) for x, y in poly.exterior.coords} | {lo, hi})
+    cuts = [c for c in cuts if lo <= c <= hi]
+
+    def dia(at):
+        ln = LineString([(at, miny - 1), (at, maxy + 1)] if along_x else [(minx - 1, at), (maxx + 1, at)])
+        cut = poly.intersection(ln)
+        return cut.length if not cut.is_empty else 0.0
+
+    secs = []
+    for a, b in zip(cuts, cuts[1:]):
+        if b - a <= tol * 2:
+            continue
+        e = min((b - a) * 0.02, tol * 5)
+        ds, de = dia(a + e), dia(b - e)
+        if ds <= 0 or de <= 0:
+            continue
+        if secs and abs(secs[-1]["de"] - ds) <= tol * 5 and abs(ds - de) <= tol * 5 and abs(secs[-1]["ds"] - secs[-1]["de"]) <= tol * 5:
+            secs[-1]["len"] += b - a
+            continue
+        secs.append({"len": b - a, "ds": ds, "de": de})
+    if not secs:
+        return None
+    sections = [{"length": round(q["len"] * k, 3), "diameter_start": round(q["ds"] * k, 3),
+                 "diameter_end": round(q["de"] * k, 3)} for q in secs]
+    bores = sorted({round(2 * c[2] * k, 3) for c in group if c[2] < big[2] - tol * 5})
+    return sections, bores, along_x
 
 
 def _simplify(poly: Polygon, tol: float) -> List[Tuple[float, float]]:
@@ -372,7 +445,8 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
     span = _bbox_diag(allpts) if len(allpts) >= 2 else 1.0
     tol = max(span * 1e-4, 1e-3)
 
-    views = _drop_frames(_components(paths, tol))
+    extent = g.get("page_size") if kind == "pdf" else None
+    views = _drop_frames(_components(paths, tol), extent, circles, tol)
     if not views and circles:
         # A round part drawn only as circles: the biggest circle is the outline.
         cx, cy, r = max(circles, key=lambda c: c[2])
@@ -386,7 +460,16 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
         poly = v["poly"]
         return [c for c in circles if poly.contains(Point(c[0], c[1])) and c[2] < 0.49 * math.sqrt(poly.area)]
 
-    plan = max(views, key=lambda v: (len(circles_in(v)), v["poly"].area))
+    # The top view is the biggest view. Another view at least 60% as big wins only with more circles.
+    biggest = max(views, key=lambda v: v["poly"].area)
+    rivals = [v for v in views if v["poly"].area >= 0.6 * biggest["poly"].area]
+    plan = max(rivals, key=lambda v: (len(circles_in(v)), v["poly"].area))
+    if plan.get("faces", 0) > 60 or len(plan.get("lines") or []) > 1500:
+        return {"ok": False, "reason": "too_complex",
+                "message": "This drawing looks like a welded frame, a wire mesh or an assembly (the main view has "
+                           f"{plan.get('faces', 0)} separate areas). The free reader only builds one solid block, "
+                           "plate or turned part, so it stopped rather than guess. Type the part in below, or "
+                           "read it with an AI level."}
     k = g["to_mm"]
     if kind == "dxf" and span * k > 5000 and span <= 5000:
         # Many files carry a template's metre or foot setting while the part is drawn in mm.
@@ -394,6 +477,7 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
         g.setdefault("scale_notes", []).append("The DXF says its units are metres or feet, which would make the part "
                                                "several metres long, so millimetres were used instead.")
     notes_unclear: List[str] = []
+    scale_unknown = False
     assumptions: List[str] = list(g.get("scale_notes") or [])
 
     # PDF without a scale note: match the outline's size to the numbers printed on the sheet.
@@ -408,11 +492,19 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
                 picked = (s, hits)
                 if hits == 2:
                     break
+        if not (picked and picked[1] == 2) and Lp > 0 and Wp > 0:
+            # Fitted-to-page prints: any ratio that turns both sides into printed sizes.
+            for n in sorted(set(nums), reverse=True):
+                s2 = n / Lp
+                if 0.02 <= s2 <= 50 and _near(Wp * s2, nums, rel=0.01):
+                    picked = (s2, 2)
+                    break
         if picked and picked[1] == 2:
             k *= picked[0]
             assumptions.append(f"The sheet has no scale note; the outline matches the printed sizes at scale "
-                               f"{'1:' + format(picked[0], 'g') if picked[0] >= 1 else format(1 / picked[0], 'g') + ':1'}.")
+                               f"{'1:' + format(round(picked[0], 3), 'g') if picked[0] >= 1 else format(round(1 / picked[0], 3), 'g') + ':1'}.")
         else:
+            scale_unknown = True
             notes_unclear.append("The sheet scale is unknown, so sizes assume the PDF is printed full size (1:1). "
                                  "Check the length and width against the drawing.")
 
@@ -423,6 +515,35 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
     ox, oy = minx, miny
     pts = [(mm(x - ox), mm(y - oy)) for x, y in _simplify(poly, tol * 5)]
     L, W = mm(maxx - minx), mm(maxy - miny)
+
+    turned = _turned_from(plan, circles, k, tol)
+    if turned:
+        sections, bores, _ax = turned
+        total = round(sum(q["length"] for q in sections), 3)
+        dmax = max(max(q["diameter_start"], q["diameter_end"]) for q in sections)
+        base = {"kind": "turned", "length": None, "width": None, "height": None, "profile_points": [],
+                "sections": sections, "confidence": "medium",
+                "source": "side view profile with a round end view (free reader)"}
+        if bores:
+            notes_unclear.append("The end view has smaller circles (" + ", ".join(f"Ø{b:g}" for b in bores)
+                                 + "): a bore, a thread or a step seen end-on. Add a hole below if it is a bore.")
+        if nums and kind == "pdf" and not _near(dmax, nums) and not _near(total, nums):
+            notes_unclear.append(f"The length {total:g} and diameter {dmax:g} mm do not match sizes printed on the "
+                                 "sheet. Check them.")
+        notes_unclear.append("Grooves, threads, chamfer sizes and tolerances are not read by the free reader. "
+                             "Add them below.")
+        spec = {"part_name": part_name or None, "drawing_number": None, "material": material or None,
+                "projection": None, "units": "mm", "drawing_readable": True, "base": base, "features": [],
+                "tolerances": [], "assumptions": assumptions, "uncertain": notes_unclear, "not_modelled": []}
+        found = {"outline": "turned", "holes": 0, "length": total, "diameter": dmax,
+                 "sections": len(sections), "views": len(views)}
+        if kind == "pdf":
+            found["page"] = g.get("pdf_page")
+        msg = (f"Found a turned part {total:g} mm long, up to Ø{dmax:g}, in {len(sections)} "
+               f"section{'s' if len(sections) != 1 else ''}."
+               + (" The sheet scale is unknown, so sizes may be wrong." if scale_unknown else "")
+               + " Check the numbers below before building.")
+        return {"ok": True, "spec": spec, "found": found, "message": msg}
 
     # Holes: concentric circles become one hole; the bigger circle is noted.
     inner = sorted(circles_in(plan), key=lambda c: c[2])
@@ -478,7 +599,7 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
     if not rect and len(pts) > 40:
         assumptions.append(f"Curved edges were turned into {len(pts)} short straight segments.")
     if len(views) > 1:
-        assumptions.append(f"Found {len(views)} views; the one with the most circles was taken as the top view.")
+        assumptions.append(f"Found {len(views)} views; the biggest one was taken as the top view.")
     if feats:
         assumptions.append("Holes are set as through holes. Change depth for blind holes.")
     if nums and kind == "pdf":
@@ -496,5 +617,7 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
     if kind == "pdf":
         found["page"] = g.get("pdf_page")
     msg = (f"Found a {L:g} x {W:g} mm outline and {len(feats)} hole{'s' if len(feats) != 1 else ''}"
-           + (f", {thickness:g} mm thick" if thickness else "") + ". Check the numbers below before building.")
+           + (f", {thickness:g} mm thick" if thickness else "") + "."
+           + (" The sheet scale is unknown, so sizes may be wrong." if scale_unknown else "")
+           + " Check the numbers below before building.")
     return {"ok": True, "spec": spec, "found": found, "message": msg}
