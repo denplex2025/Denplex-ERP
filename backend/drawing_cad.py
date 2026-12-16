@@ -12,21 +12,44 @@ with pictures of the built model and lists differences for the person to accept 
 Configuration (backend environment):
   ANTHROPIC_API_KEY     required (already used by other AI features in the ERP)
   ANTHROPIC_BASE_URL    optional, default https://api.anthropic.com
-  DRAWING_CAD_MODEL     optional, default claude-opus-5-5
-  DRAWING_CAD_EFFORT    optional, default high (low / medium / high / xhigh / max)
+  Difficulty levels (picked per drawing on the page) choose the model and how hard it thinks:
+    simple  -> claude-haiku-5-5,  effort medium   (clean, simple parts; cheapest)
+    normal  -> claude-sonnet-5-5, effort medium   (most drawings; the default)
+    complex -> claude-opus-5-5,   effort high     (crowded or multi-view drawings)
+  Each can be changed with DRAWING_CAD_MODEL_SIMPLE / _NORMAL / _COMPLEX and
+  DRAWING_CAD_EFFORT_SIMPLE / _NORMAL / _COMPLEX. The older DRAWING_CAD_MODEL and DRAWING_CAD_EFFORT
+  still set the complex level. "free" uses no AI at all: the person types the part in.
 """
 import base64
 import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
-DRAWING_CAD_MODEL = os.environ.get("DRAWING_CAD_MODEL", "claude-opus-5-5")
-DRAWING_CAD_EFFORT = os.environ.get("DRAWING_CAD_EFFORT", "high")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+LEVELS: Dict[str, Dict[str, str]] = {
+    "simple": {"model": os.environ.get("DRAWING_CAD_MODEL_SIMPLE", "claude-haiku-5-5"),
+               "effort": os.environ.get("DRAWING_CAD_EFFORT_SIMPLE", "medium")},
+    "normal": {"model": os.environ.get("DRAWING_CAD_MODEL_NORMAL", "claude-sonnet-5-5"),
+               "effort": os.environ.get("DRAWING_CAD_EFFORT_NORMAL", "medium")},
+    "complex": {"model": os.environ.get("DRAWING_CAD_MODEL_COMPLEX", os.environ.get("DRAWING_CAD_MODEL", "claude-opus-5-5")),
+                "effort": os.environ.get("DRAWING_CAD_EFFORT_COMPLEX", os.environ.get("DRAWING_CAD_EFFORT", "high"))},
+}
+DEFAULT_LEVEL = "normal"
+# Models that support the server-side refusal fallback ("fallbacks": "default").
+_FALLBACK_MODELS = ("claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2")
+
+
+def level_config(level: Optional[str]) -> Tuple[str, Dict[str, str]]:
+    lv = (level or DEFAULT_LEVEL).strip().lower()
+    if lv not in LEVELS:
+        lv = DEFAULT_LEVEL
+    return lv, LEVELS[lv]
 
 # Published per-million-token prices (USD) used only for the cost shown on screen.
 PRICE_PER_MTOK = {
     "claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0), "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-sonnet-5": (2.0, 10.0), "claude-haiku-5-5": (0.10, 0.50),
     "claude-fable-5-2": (8.0, 40.0), "claude-opus-4-8": (5.0, 25.0), "claude-sonnet-4-5": (3.0, 15.0),
 }
 
@@ -196,16 +219,22 @@ class DrawingAIError(Exception):
 
 
 async def ask_claude_json(api_key: str, base_url: str, system: str, content: List[Dict[str, Any]],
-                          schema: Dict[str, Any], max_tokens: int = 32000) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """One Claude call that must answer in `schema`. Returns (data, usage_info)."""
+                          schema: Dict[str, Any], max_tokens: int = 32000,
+                          level: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """One Claude call that must answer in `schema`, at the given difficulty level. Returns (data, usage_info)."""
     import anthropic
 
     client = anthropic.AsyncAnthropic(api_key=api_key, base_url=base_url or None,
                                       max_retries=2, timeout=900.0)
-    model = DRAWING_CAD_MODEL
+    level, cfg_level = level_config(level)
+    model = cfg_level["model"]
+    effort = cfg_level["effort"]
     output_config: Dict[str, Any] = {"format": {"type": "json_schema", "schema": schema}}
-    if DRAWING_CAD_EFFORT and not any(old in model for old in ("-4-5", "-4-1", "-4-0", "claude-3")):
-        output_config["effort"] = DRAWING_CAD_EFFORT
+    if effort and not any(old in model for old in ("-4-5", "-4-1", "-4-0", "claude-3")):
+        output_config["effort"] = effort
+    fallback_kw: Dict[str, Any] = {}
+    if model in _FALLBACK_MODELS:
+        fallback_kw = {"betas": [FALLBACK_BETA], "fallbacks": "default"}
 
     async def _run(cfg: Dict[str, Any], sys_text: str):
         async with client.beta.messages.stream(
@@ -214,8 +243,7 @@ async def ask_claude_json(api_key: str, base_url: str, system: str, content: Lis
             system=sys_text,
             messages=[{"role": "user", "content": content}],
             output_config=cfg,
-            betas=[FALLBACK_BETA],
-            fallbacks="default",
+            **fallback_kw,
         ) as stream:
             return await stream.get_final_message()
 
@@ -235,9 +263,9 @@ async def ask_claude_json(api_key: str, base_url: str, system: str, content: Lis
     except anthropic.AuthenticationError:
         raise DrawingAIError(503, "The Anthropic API key was refused. Check ANTHROPIC_API_KEY in the backend settings.")
     except anthropic.PermissionDeniedError:
-        raise DrawingAIError(503, f"This API key cannot use the model {model}. Set DRAWING_CAD_MODEL to one it can use.")
+        raise DrawingAIError(503, f"This API key cannot use the model {model}. Pick another difficulty, or set DRAWING_CAD_MODEL_" + level.upper() + " to a model it can use.")
     except anthropic.NotFoundError:
-        raise DrawingAIError(503, f"The model {model} was not found. Set DRAWING_CAD_MODEL to an available model.")
+        raise DrawingAIError(503, f"The model {model} was not found. Pick another difficulty, or set DRAWING_CAD_MODEL_" + level.upper() + " to an available model.")
     except anthropic.RateLimitError:
         raise DrawingAIError(429, "The AI service is busy or the account's usage limit was reached. Try again in a minute.")
     except anthropic.BadRequestError as e:
@@ -249,7 +277,7 @@ async def ask_claude_json(api_key: str, base_url: str, system: str, content: Lis
 
     usage = msg.usage.model_dump() if getattr(msg, "usage", None) else {}
     used_model = getattr(msg, "model", None) or model
-    info = {"model": used_model, "input_tokens": usage.get("input_tokens"),
+    info = {"level": level, "model": used_model, "input_tokens": usage.get("input_tokens"),
             "output_tokens": usage.get("output_tokens"),
             "cost_usd": cost_usd(used_model, usage) or cost_usd(model, usage)}
 
@@ -297,3 +325,15 @@ def clean_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         feats.append(f)
     spec["features"] = feats
     return spec
+
+
+def blank_spec(base_kind: str = "prismatic", part_name: str = "", material: str = "") -> Dict[str, Any]:
+    """An empty spec for the free mode, where the person types the part in by hand (no AI)."""
+    kind = base_kind if base_kind in ("prismatic", "plate_profile", "turned") else "prismatic"
+    base: Dict[str, Any] = {"kind": kind, "length": None, "width": None, "height": None,
+                            "profile_points": [], "sections": [], "confidence": "high", "source": "typed by hand"}
+    if kind == "turned":
+        base["sections"] = [{"length": None, "diameter_start": None, "diameter_end": None}]
+    return {"part_name": part_name or None, "drawing_number": None, "material": material or None,
+            "projection": None, "units": "mm", "drawing_readable": True, "base": base, "features": [],
+            "tolerances": [], "assumptions": [], "uncertain": [], "not_modelled": []}

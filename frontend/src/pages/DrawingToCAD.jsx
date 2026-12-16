@@ -16,6 +16,15 @@ import { toast } from "sonner";
 
 const O3DV_SRC = "https://cdn.jsdelivr.net/npm/online-3d-viewer@0.18.0/build/engine/o3dv.min.js";
 
+// Difficulty picks how the drawing is read, and so what it costs. Costs are rough per-drawing estimates.
+const LEVELS = [
+  { v: "free", label: "Free: type it in yourself", hint: "No AI, no cost. You enter the size and features; the CAD engine still builds the STEP." },
+  { v: "simple", label: "Simple part (under ₹1)", hint: "Fastest and cheapest AI. Good for clean drawings of simple blocks, plates and pins." },
+  { v: "normal", label: "Normal (about ₹6–17)", hint: "Reads most drawings well. The default." },
+  { v: "complex", label: "Complex (about ₹13–35)", hint: "Most careful AI. For crowded sheets, many views, sections or tight tolerances." },
+];
+const BASE_KINDS = [["prismatic", "Block (prismatic)"], ["plate_profile", "Plate with an outline"], ["turned", "Turned part"]];
+
 const FEATURE_TYPES = ["hole", "bore", "pocket", "slot", "boss", "cut_block", "chamfer", "fillet",
   "groove", "cross_hole", "flat", "keyway", "thread", "note", "surface_finish"];
 const FACES = ["", "top", "bottom", "front", "back", "left", "right", "axial_start", "axial_end"];
@@ -68,7 +77,9 @@ const StatusIcon = ({ s, msg }) => {
 
 export default function DrawingToCAD() {
   const [ovReady, setOvReady] = useState(!!window.OV);
-  const [form, setForm] = useState({ part_name: "", material: "", notes: "" });
+  const [form, setForm] = useState({ part_name: "", material: "", notes: "", level: "normal", base_kind: "prismatic" });
+  const free = form.level === "free";
+  const levelInfo = LEVELS.find((l) => l.v === form.level) || LEVELS[2];
   const [reading, setReading] = useState(false);
   const [building, setBuilding] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -124,23 +135,26 @@ export default function DrawingToCAD() {
   // ---- 1) read the drawing ----
   const read = async () => {
     const file = fileRef.current?.files?.[0];
-    if (!file) { toast.error("Pick a drawing first (PDF, PNG, JPG or DXF)."); return; }
+    if (!file && !free) { toast.error("Pick a drawing first (PDF, PNG, JPG or DXF)."); return; }
     setReading(true); resetResult(); setSpec(null); setJob(null);
-    const isDxf = file.name.toLowerCase().endsWith(".dxf");
-    if (!isDxf) showDrawing(await fileToB64(file), file.type || (file.name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/png"));
+    const isDxf = !!file && file.name.toLowerCase().endsWith(".dxf");
+    if (file && !isDxf) showDrawing(await fileToB64(file), file.type || (file.name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/png"));
     else showDrawing(null);
     try {
       const fd = new FormData();
-      fd.append("file", file);
+      if (file) fd.append("file", file);
       fd.append("part_name", form.part_name);
       fd.append("material", form.material);
       fd.append("notes", form.notes);
+      fd.append("level", form.level);
+      fd.append("base_kind", form.base_kind);
       const r = await api.post("/drawing-cad/extract", fd, { silent: true });
       if (r.data?.dxf_png_base64) showDrawing(r.data.dxf_png_base64, "image/png");
       setJob(r.data);
       setSpec(r.data.spec);
       const s = r.data.spec || {};
-      if (s.drawing_readable === false) toast.warning("The drawing was hard to read. Check the notes below before building.");
+      if (free) toast.success("Enter the size and features below, then build the model.");
+      else if (s.drawing_readable === false) toast.warning("The drawing was hard to read. Check the notes below before building.");
       else toast.success("Drawing read. Check the numbers, then build the model.");
       loadJobs();
     } catch (e) {
@@ -186,7 +200,8 @@ export default function DrawingToCAD() {
     if (!built?.views?.length) { toast.error("Build the model first."); return; }
     setChecking(true);
     try {
-      const r = await api.post(`/drawing-cad/${job.id}/check`, { views: built.views, view_names: built.view_names }, { silent: true });
+      const lv = free ? "normal" : form.level;
+      const r = await api.post(`/drawing-cad/${job.id}/check`, { views: built.views, view_names: built.view_names, level: lv }, { silent: true });
       setCheck(r.data); setApplied({});
       toast.success(r.data.matches_drawing ? "The model matches the drawing." : `${(r.data.issues || []).length} difference(s) found.`);
     } catch (e) {
@@ -213,6 +228,7 @@ export default function DrawingToCAD() {
     try {
       const r = await api.get(`/drawing-cad/${id}`);
       setJob(r.data); setSpec(r.data.spec || r.data.spec_ai);
+      if (r.data.level) setForm((f) => ({ ...f, level: r.data.level }));
       if (r.data.check) setCheck(r.data.check);
       showDrawing(null);
       if (r.data.has_drawing) {
@@ -248,18 +264,30 @@ export default function DrawingToCAD() {
       </p>
 
       {/* Upload */}
-      <div className="grid md:grid-cols-[1.3fr_1fr_1fr_1.6fr_auto] gap-3 items-end mb-4 bg-slate-50 border border-slate-200 rounded-md p-3">
+      <div className="grid md:grid-cols-[1.3fr_1fr_1fr_1.2fr_1.4fr_auto] gap-3 items-end mb-4 bg-slate-50 border border-slate-200 rounded-md p-3">
         <Fld label="Drawing (PDF, PNG, JPG, DXF)">
           <input ref={fileRef} type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.dxf" disabled={reading} className="text-xs block w-full" data-testid="dcad-file" />
         </Fld>
         <Fld label="Part name (optional)"><Input value={form.part_name} onChange={(e) => setForm({ ...form, part_name: e.target.value })} /></Fld>
         <Fld label="Material (optional)"><Input value={form.material} onChange={(e) => setForm({ ...form, material: e.target.value })} placeholder="EN8, Al 6061…" /></Fld>
-        <Fld label="Note for the AI (optional)"><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="e.g. model only the left part" /></Fld>
+        <Fld label="Difficulty">
+          <select className="h-9 w-full border rounded-md px-2 text-sm bg-white" value={form.level} disabled={reading}
+            onChange={(e) => setForm({ ...form, level: e.target.value })} data-testid="dcad-level">
+            {LEVELS.map((l) => <option key={l.v} value={l.v}>{l.label}</option>)}
+          </select>
+        </Fld>
+        {free
+          ? <Fld label="Part type"><select className="h-9 w-full border rounded-md px-2 text-sm bg-white" value={form.base_kind} onChange={(e) => setForm({ ...form, base_kind: e.target.value })}>
+              {BASE_KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select></Fld>
+          : <Fld label="Note for the AI (optional)"><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="e.g. model only the left part" /></Fld>}
         <Button onClick={read} disabled={reading} className="bg-red-600 hover:bg-red-700" data-testid="dcad-read">
-          {reading ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Reading…</> : <><FileUp className="h-4 w-4 mr-1" /> Read drawing</>}
+          {reading ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> {free ? "Starting…" : "Reading…"}</>
+            : <><FileUp className="h-4 w-4 mr-1" /> {free ? "Start without AI" : "Read drawing"}</>}
         </Button>
       </div>
-      {reading && <p className="text-xs text-slate-500 -mt-2 mb-4">Reading a drawing carefully takes one to three minutes.</p>}
+      <p className="text-xs text-slate-500 -mt-2 mb-4">{levelInfo.hint}{free ? " The drawing is optional here; add it to see it beside the model." : ""}
+        {reading && !free && " Reading takes from under a minute to about three minutes, depending on the difficulty."}</p>
 
       {/* Drawing and model side by side */}
       {(drawing || spec) && (
@@ -432,7 +460,8 @@ export default function DrawingToCAD() {
             <Button onClick={build} disabled={building} className="bg-red-600 hover:bg-red-700" data-testid="dcad-build">
               {building ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Building…</> : <><Box className="h-4 w-4 mr-1" /> {built ? "Rebuild model" : "Build 3D model"}</>}
             </Button>
-            <Button variant="outline" onClick={runCheck} disabled={!built || checking} data-testid="dcad-check">
+            <Button variant="outline" onClick={runCheck} disabled={!built || checking} data-testid="dcad-check"
+              title={free ? "Uses the Normal AI level" : undefined}>
               {checking ? <><Loader2 className="h-4 w-4 mr-1 animate-spin" /> Checking…</> : <><ScanSearch className="h-4 w-4 mr-1" /> AI cross-check with the drawing</>}
             </Button>
             {built?.step_base64 && <Button variant="outline" onClick={() => download(built.step_base64, `${fileName}.step`, "application/step")}><Download className="h-4 w-4 mr-1" /> STEP</Button>}
