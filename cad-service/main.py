@@ -21,13 +21,20 @@ class AnalyzeIn(BaseModel):
     views: int = 3
 
 
-def _render_views(wp, n, tmp):
-    """Shared iso/top/right SVG->PNG rendering, used by /analyze and /fixture-build."""
+# Default view set for /analyze and /fixture-build. Drawing-to-CAD adds a front view (looking at
+# the part from -Y, Z up) so its renders line up with a standard first-angle drawing layout.
+VIEW_PLAN = [((1, 1, 1), (0, 0, 1), "iso"), ((0, 0, 1), (0, 1, 0), "top"), ((1, 0, 0), (0, 0, 1), "right")]
+VIEW_PLAN_DRAWING = [((1, -1, 1), (0, 0, 1), "iso"), ((0, -1, 0), (0, 0, 1), "front"),
+                     ((0, 0, 1), (0, 1, 0), "top"), ((1, 0, 0), (0, 0, 1), "right")]
+
+
+def _render_views(wp, n, tmp, plan=None):
+    """Shared SVG->PNG rendering, used by /analyze, /fixture-build and /build-part."""
     import cairosvg
     from cadquery import exporters
     views = []
-    plan = [((1, 1, 1), "iso"), ((0, 0, 1), "top"), ((1, 0, 0), "right")]
-    for d, name in plan[:max(0, min(int(n or 0), 3))]:
+    plan = plan or VIEW_PLAN
+    for d, _up, name in plan[:max(0, min(int(n or 0), len(plan)))]:
         svgp = os.path.join(tmp, f"{name}.svg")
         try:
             exporters.export(wp, svgp, exportType="SVG",
@@ -45,7 +52,7 @@ def _render_views(wp, n, tmp):
     return views
 
 
-def _render_views_shaded(wp, n, tmp):
+def _render_views_shaded(wp, n, tmp, plan=None):
     """Real shaded offscreen render via VTK (grey solid faces + dark edges, white background) —
     much closer to a SolidWorks/Fusion 'shaded with edges' view than the plain wireframe SVG export.
     Needs the container's virtual display (see Dockerfile: xvfb-run wraps the whole process) because
@@ -107,9 +114,9 @@ def _render_views_shaded(wp, n, tmp):
     cam = renderer.GetActiveCamera()
     cam.ParallelProjectionOn()
 
-    plan = [((1, 1, 1), (0, 0, 1), "iso"), ((0, 0, 1), (0, 1, 0), "top"), ((1, 0, 0), (0, 0, 1), "right")]
+    plan = plan or VIEW_PLAN
     views = []
-    for direction, up, _name in plan[:max(0, min(int(n or 0), 3))]:
+    for direction, up, _name in plan[:max(0, min(int(n or 0), len(plan)))]:
         renderer.ResetCamera()
         bounds = actor.GetBounds()
         cx = (bounds[0] + bounds[1]) / 2.0
@@ -140,16 +147,16 @@ def _render_views_shaded(wp, n, tmp):
     return views
 
 
-def _render_views_best(wp, n, tmp):
+def _render_views_best(wp, n, tmp, plan=None):
     """Try the shaded VTK render first; silently fall back to the wireframe SVG render if VTK/xvfb
     isn't available or errors for any reason, so a rendering problem never breaks the whole request."""
     try:
-        views = _render_views_shaded(wp, n, tmp)
+        views = _render_views_shaded(wp, n, tmp, plan)
         if views:
             return views
     except Exception:
         pass
-    return _render_views(wp, n, tmp)
+    return _render_views(wp, n, tmp, plan)
 
 
 # ---------------- Fixture concept -> real parametric CAD (Phase C) ----------------
@@ -386,3 +393,113 @@ def analyze(inp: AnalyzeIn):
 
     return {"ok": True, "geometry": geom, "views": views, "view_count": len(views),
             "mesh_base64": mesh_b64, "mesh_format": mesh_fmt}
+
+
+# ---------------- Drawing-to-CAD (2D drawing -> reviewed part spec -> STEP/STL) ----------------
+# The ERP's AI reads a 2D drawing into a "part spec" (base body + machining features, see
+# part_builder.py for the format and coordinate system). A person reviews and corrects that spec
+# in the ERP, then the ERP posts it here to build the real solid.
+
+class BuildPartIn(BaseModel):
+    spec: dict
+    views: int = 4           # 0 = no renders (faster); up to 4 = iso, front, top, right
+    name: str = "part"
+
+
+@app.post("/build-part")
+def build_part_endpoint(inp: BuildPartIn):
+    from part_builder import build_part, geometry_summary, export_files
+    try:
+        wp, report, frame = build_part(inp.spec or {})
+    except Exception as e:
+        raise HTTPException(400, f"Could not build the base body: {e}")
+    try:
+        geom = geometry_summary(wp, inp.spec or {}, frame)
+    except Exception as e:
+        geom = {"warning": f"geometry partial: {e}"}
+    safe = "".join(ch for ch in (inp.name or "part") if ch.isalnum() or ch in "-_") or "part"
+    try:
+        files = export_files(wp, safe)
+    except Exception as e:
+        raise HTTPException(500, f"Part built but export failed: {e}")
+    views = []
+    if inp.views:
+        try:
+            views = _render_views_best(wp, inp.views, files["tmp"], VIEW_PLAN_DRAWING)
+        except Exception:
+            views = []
+    return {"ok": True, "report": report, "geometry": geom,
+            "step_base64": files["step_base64"], "stl_base64": files["stl_base64"],
+            "views": views, "view_names": [p[2] for p in VIEW_PLAN_DRAWING[:len(views)]]}
+
+
+class DxfIn(BaseModel):
+    dxf_base64: str
+
+
+@app.post("/dxf-render")
+def dxf_render(inp: DxfIn):
+    """Render a DXF drawing to a PNG the vision model can read, and pull out the exact dimension
+    values and text the file carries (a DXF stores each dimension's true measurement, which is
+    more reliable than reading digits off a picture)."""
+    import io
+    import ezdxf
+    from ezdxf import recover
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from ezdxf.addons.drawing import RenderContext, Frontend
+    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+
+    raw = base64.b64decode((inp.dxf_base64 or "").split(",")[-1])
+    if not raw:
+        raise HTTPException(400, "Empty DXF payload")
+    tmp = tempfile.mkdtemp()
+    p = os.path.join(tmp, "drawing.dxf")
+    with open(p, "wb") as fh:
+        fh.write(raw)
+    try:
+        doc, _auditor = recover.readfile(p)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read DXF: {e}")
+    msp = doc.modelspace()
+
+    dims, texts = [], []
+    for e in msp:
+        t = e.dxftype()
+        try:
+            if t == "DIMENSION":
+                meas = None
+                try:
+                    meas = e.get_measurement()
+                    if hasattr(meas, "magnitude"):
+                        meas = None   # angular/ordinate vectors: keep the override text only
+                except Exception:
+                    meas = None
+                dims.append({"measurement": round(float(meas), 4) if isinstance(meas, (int, float)) else None,
+                             "text": (e.dxf.get("text") or "").strip(), "dimtype": int(e.dimtype) & 7})
+            elif t in ("TEXT", "MTEXT"):
+                txt = e.plain_text() if t == "MTEXT" else e.dxf.text
+                txt = (txt or "").strip()
+                if txt:
+                    texts.append(txt[:200])
+        except Exception:
+            continue
+
+    fig = plt.figure(figsize=(16, 11.3), dpi=150)
+    ax = fig.add_axes([0, 0, 1, 1])
+    try:
+        from ezdxf.addons.drawing.config import Configuration, BackgroundPolicy, ColorPolicy
+        cfg = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.BLACK)
+        ctx = RenderContext(doc)
+        Frontend(ctx, MatplotlibBackend(ax), config=cfg).draw_layout(msp, finalize=True)
+        ax.set_facecolor("white")
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor="white", dpi=150)
+        png_b64 = base64.b64encode(buf.getvalue()).decode()
+    except Exception as e:
+        raise HTTPException(500, f"Could not render DXF: {e}")
+    finally:
+        plt.close(fig)
+    return {"ok": True, "png_base64": png_b64, "dimensions": dims[:400], "texts": texts[:300],
+            "units": int(doc.header.get("$INSUNITS", 0))}
