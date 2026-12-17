@@ -108,6 +108,42 @@ OAUTH_SCOPES = [
 ]
 
 
+# Where each permission is switched on in the Meta app dashboard (Use cases, Customize). Facebook
+# answers "Invalid Scopes" at sign-in for any permission the app hasn't added, and then signs the
+# user in without it, so after connecting we read back what was granted and list what's missing.
+PERMISSION_HOME = {
+    "pages_show_list": "Manage everything on your Page",
+    "pages_read_engagement": "Manage everything on your Page",
+    "read_insights": "Manage everything on your Page",
+    "pages_manage_metadata": "Manage everything on your Page",
+    "business_management": "Manage everything on your Page",
+    "instagram_basic": "Manage messaging & content on Instagram (API setup with Facebook Login)",
+    "instagram_manage_insights": "Manage messaging & content on Instagram (API setup with Facebook Login)",
+    "instagram_manage_comments": "Manage messaging & content on Instagram (API setup with Facebook Login)",
+    "leads_retrieval": "Capture & manage ad leads with Marketing API",
+}
+
+PERMISSION_PURPOSE = {
+    "pages_show_list": "find the Page",
+    "pages_read_engagement": "read Page posts and followers",
+    "read_insights": "Page reach and views",
+    "pages_manage_metadata": "live comments and ad leads from the Page",
+    "business_management": "Pages owned by the business portfolio",
+    "instagram_basic": "find the Instagram account and its posts",
+    "instagram_manage_insights": "Instagram reach and views",
+    "instagram_manage_comments": "live Instagram comments",
+    "leads_retrieval": "turn Lead Ads into ERP leads",
+}
+
+
+def missing_permissions(perm_rows: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """From GET /me/permissions rows ({permission, status}), the ones the ERP asks for that
+    weren't granted, each with where to add it in the Meta app and what it's for."""
+    granted = {r.get("permission") for r in (perm_rows or []) if r.get("status") == "granted"}
+    return [{"permission": p, "use_case": PERMISSION_HOME.get(p, ""), "for": PERMISSION_PURPOSE.get(p, "")}
+            for p in OAUTH_SCOPES if p not in granted]
+
+
 def oauth_dialog_url(app_id: str, redirect_uri: str, state: str, config_id: str = "") -> str:
     """Facebook's sign-in dialog. A Business-type app uses a Facebook Login for Business
     configuration (config_id) in place of a scope list."""
