@@ -1,4 +1,4 @@
-import { Link, NavLink, Outlet, useNavigate } from "react-router-dom";
+import { Link, Outlet, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "sonner";
@@ -7,13 +7,14 @@ import {
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, Wallet, Sparkles, BookOpen,
-  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2
+  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
 import GlobalSpinner from "@/components/erp/GlobalSpinner";
 import FloatingActions from "@/components/erp/FloatingActions";
 import Aria from "@/components/erp/Aria";
+import SidebarNav from "@/components/erp/SidebarNav";
 import { ReceiptIcon, hydrateCurrency } from "@/lib/currency";
 import { hydrateTheme } from "@/lib/theme";
 
@@ -251,6 +252,49 @@ export default function AppLayout() {
     };
   }, [dragging]);
 
+  // Below Tailwind's lg breakpoint the sidebar is a slide-in drawer, always full width: an icon
+  // rail chosen on a desktop would be no use on a phone.
+  const [isDesktop, setIsDesktop] = useState(() => (typeof window === "undefined" ? true : window.matchMedia("(min-width: 1024px)").matches));
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const h = (e) => { setIsDesktop(e.matches); if (e.matches) setOpen(false); };
+    mq.addEventListener ? mq.addEventListener("change", h) : mq.addListener(h);
+    return () => { mq.removeEventListener ? mq.removeEventListener("change", h) : mq.removeListener(h); };
+  }, []);
+  const showRail = isDesktop && rail;
+
+  // Keyboard: "/" finds a page, Ctrl+B (Cmd+B on a Mac) folds the sidebar to icons and back,
+  // Esc closes the phone drawer. "/" is ignored while typing so it can still be typed in a field.
+  const filterRef = useRef(null);
+  useEffect(() => {
+    const typing = (el) => el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+    const onKey = (e) => {
+      if (e.key === "Escape" && open) { setOpen(false); return; }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "b" || e.key === "B")) {
+        if (!isDesktop || typing(document.activeElement)) return;
+        e.preventDefault();
+        setRailW((w) => (w < RAIL_SNAP ? RAIL_DEFAULT : RAIL_MIN));
+        return;
+      }
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !typing(document.activeElement)) {
+        e.preventDefault();
+        if (!isDesktop) setOpen(true);
+        else if (railW < RAIL_SNAP) setRailW(RAIL_DEFAULT);
+        setTimeout(() => filterRef.current?.focus(), 180);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, isDesktop, railW]);
+
+  // Stop the page behind the drawer scrolling under your thumb.
+  useEffect(() => {
+    if (!open || isDesktop) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = prev; };
+  }, [open, isDesktop]);
+
   // --- Density -----------------------------------------------------------------------------
   // "Fit first, scroll last." Pages read these variables instead of hard-coding sizes, so as the
   // content area narrows the padding and gaps give way BEFORE the text does, and the text stops
@@ -314,57 +358,46 @@ export default function AppLayout() {
 
   return (
     <div className="min-h-screen flex bg-slate-50" data-testid="app-shell">
+      {/* Phone/tablet: dim the page behind the drawer; a tap on it closes the drawer. */}
+      <div
+        onClick={() => setOpen(false)}
+        aria-hidden="true"
+        data-testid="sidebar-backdrop"
+        className={`lg:hidden fixed inset-0 z-30 bg-slate-900/40 transition-opacity duration-200 ${open ? "opacity-100" : "opacity-0 pointer-events-none"}`}
+      />
       <aside
-        style={{ width: railW }}
-        className={`rail ${open ? "block" : "hidden"} lg:block fixed lg:sticky top-0 z-40 h-screen flex-shrink-0 ${dragging ? "" : "transition-[width] duration-150"}`}
-        data-rail={rail ? "icons" : "full"}
+        style={{ width: isDesktop ? railW : "min(18rem, 85vw)" }}
+        className={`rail fixed lg:sticky top-0 left-0 z-40 h-screen flex-shrink-0 flex flex-col shadow-xl lg:shadow-none transition-transform duration-200 ease-out lg:translate-x-0 ${open ? "translate-x-0" : "-translate-x-full"} ${dragging ? "" : "lg:transition-[width]"}`}
+        data-rail={showRail ? "icons" : "full"}
+        aria-label="Sidebar"
       >
-        <div className={`rail-edge h-16 flex items-center border-b ${rail ? "justify-center px-0" : "px-5"}`}>
-          <Link to="/app" className="flex items-center gap-2.5 min-w-0" title="Denplex ERP">
+        <div className={`rail-edge h-16 shrink-0 flex items-center border-b ${showRail ? "justify-center px-0" : "px-5"}`}>
+          <Link to="/app" onClick={() => setOpen(false)} className="flex items-center gap-2.5 min-w-0" title="Denplex ERP">
             <img src="/denplex-logo.png" alt="Denplex" className="h-8 w-8 object-contain shrink-0 bg-white rounded-sm p-0.5" />
-            {!rail && <span className="font-display font-bold tracking-tight text-white truncate">DENPLEX ERP</span>}
+            {!showRail && <span className="font-display font-bold tracking-tight text-white truncate">DENPLEX ERP</span>}
           </Link>
+          {!isDesktop && (
+            <button onClick={() => setOpen(false)} aria-label="Close menu" data-testid="mobile-menu-close" className="rail-item ml-auto h-8 w-8 flex items-center justify-center rounded-sm">
+              <X className="h-5 w-5" />
+            </button>
+          )}
         </div>
-        <nav className={`overflow-y-auto overflow-x-hidden h-[calc(100vh-4rem-5rem)] ${rail ? "p-2" : "p-3"}`}>
-          {visibleGroups.map((group, gi) => (
-            <div key={group.head || `group-${gi}`} className={gi > 0 ? "mt-4" : ""}>
-              {group.head && (
-                rail
-                  // In rail mode a heading would just be clipped text, so it becomes a divider —
-                  // the grouping is still legible, without pretending the label fits.
-                  ? <div className="rail-divider mx-2 mb-1" />
-                  : <div className="rail-head px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider truncate">{group.head}</div>
-              )}
-              <div className="space-y-0.5">
-                {group.items.map((n) => (
-                  <NavLink
-                    key={n.to}
-                    to={n.to}
-                    end={n.end}
-                    onClick={() => setOpen(false)}
-                    data-testid={n.testid}
-                    title={n.label}
-                    className={({ isActive }) =>
-                      `rail-item ${isActive ? "is-active" : ""} flex items-center gap-2.5 py-2 text-sm rounded-sm transition-colors duration-150 ${rail ? "justify-center px-0" : "px-3"}`
-                    }
-                  >
-                    <n.icon className={`${rail ? "h-5 w-5" : "h-[18px] w-[18px]"} shrink-0`} strokeWidth={2.1} />
-                    {!rail && <span className="truncate">{n.label}</span>}
-                  </NavLink>
-                ))}
-              </div>
-            </div>
-          ))}
-        </nav>
-        <div className={`rail-foot absolute bottom-0 left-0 right-0 ${rail ? "p-2" : "p-3"}`}>
+        <SidebarNav
+          groups={visibleGroups}
+          rail={showRail}
+          onNavigate={() => setOpen(false)}
+          onExpand={() => setRailW(RAIL_DEFAULT)}
+          filterRef={filterRef}
+        />
+        <div className={`rail-foot shrink-0 ${showRail ? "p-2" : "p-3"}`}>
           <Link
             to="/app/profile"
             onClick={() => setOpen(false)}
-            className={`rail-item block rounded-sm ${rail ? "px-0 py-2 text-center" : "px-2 py-1"}`}
+            className={`rail-item block rounded-sm ${showRail ? "px-0 py-2 text-center" : "px-2 py-1"}`}
             data-testid="nav-profile"
             title={`${user.name} · ${user.role}`}
           >
-            {rail ? (
+            {showRail ? (
               <div className="mx-auto h-7 w-7 rounded-full text-xs font-semibold flex items-center justify-center" style={{ background: "var(--erp-rail-bg-dark)", color: "#fff" }}>
                 {String(user.name || "?").trim().charAt(0).toUpperCase()}
               </div>
@@ -379,11 +412,11 @@ export default function AppLayout() {
           <Button
             variant="ghost"
             onClick={handleLogout}
-            className={`rail-item w-full rounded-sm mt-2 ${rail ? "justify-center px-0" : "justify-start"}`}
+            className={`rail-item w-full rounded-sm mt-2 ${showRail ? "justify-center px-0" : "justify-start"}`}
             data-testid="logout-button"
             title="Sign out"
           >
-            <LogOut className="h-4 w-4 shrink-0" />{!rail && <span className="ml-2">Sign out</span>}
+            <LogOut className="h-4 w-4 shrink-0" />{!showRail && <span className="ml-2">Sign out</span>}
           </Button>
         </div>
 
@@ -405,9 +438,10 @@ export default function AppLayout() {
         </div>
         <button
           onClick={() => setRailW(rail ? RAIL_DEFAULT : RAIL_MIN)}
-          title={rail ? "Expand sidebar" : "Collapse sidebar"}
+          title={rail ? "Expand sidebar (Ctrl+B)" : "Collapse to icons (Ctrl+B)"}
+          aria-label={rail ? "Expand sidebar" : "Collapse sidebar"}
           data-testid="sidebar-toggle"
-          className="rail-btn hidden lg:flex absolute top-[68px] -right-3 z-50 h-6 w-6 items-center justify-center rounded-full shadow"
+          className="rail-btn hidden lg:flex absolute top-5 -right-3 z-50 h-6 w-6 items-center justify-center rounded-full shadow"
         >
           {rail ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
         </button>
