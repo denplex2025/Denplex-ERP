@@ -8,6 +8,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { PageHeader, Card } from "@/components/erp/Primitives";
+import MetaSettings from "@/components/erp/MetaSettings";
 import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database } from "lucide-react";
 import { toast } from "sonner";
 import { CURRENCIES, money, getCurrency, setCurrency } from "@/lib/currency";
@@ -91,6 +92,13 @@ export default function Settings() {
     const params = new URLSearchParams(window.location.search);
     if (params.get("gdrive") === "connected") { toast.success("Google Drive connected"); refreshGd(); window.history.replaceState({}, "", "/app/settings"); setTab("gdrive"); }
     else if (params.get("gdrive") === "error") { toast.error("Google Drive connection failed — please try again"); window.history.replaceState({}, "", "/app/settings"); setTab("gdrive"); }
+    const meta = params.get("meta");
+    if (meta) {
+      if (meta === "connected") toast.success("Facebook and Instagram connected");
+      else if (meta === "cancelled") toast.message("Facebook sign-in was cancelled");
+      else toast.error(params.get("reason") ? `Facebook didn't connect: ${params.get("reason")}` : "Facebook didn't connect. Try again.");
+      window.history.replaceState({}, "", "/app/settings"); setTab("meta");
+    } else if (params.get("tab") === "meta") { setTab("meta"); }
   }, []);
 
   const gdConnect = async () => {
@@ -156,6 +164,7 @@ export default function Settings() {
           <TabsTrigger value="company" className="rounded-sm" data-testid="tab-company">Company</TabsTrigger>
           <TabsTrigger value="marketing" className="rounded-sm" data-testid="tab-marketing">Marketing Site</TabsTrigger>
           <TabsTrigger value="gdrive" className="rounded-sm" data-testid="tab-gdrive">Google Drive</TabsTrigger>
+          <TabsTrigger value="meta" className="rounded-sm" data-testid="tab-meta">Facebook & Instagram</TabsTrigger>
           <TabsTrigger value="template" className="rounded-sm" data-testid="tab-template">Invoice Template</TabsTrigger>
           <TabsTrigger value="email" className="rounded-sm" data-testid="tab-email">Email Accounts</TabsTrigger>
           <TabsTrigger value="system-email" className="rounded-sm" data-testid="tab-system-email">System Email</TabsTrigger>
@@ -438,6 +447,10 @@ export default function Settings() {
               <p className="text-xs text-slate-500 mt-2">Accepts JSON: {`{ name, company, phone, email, product, message, city, state, external_id }`}</p>
             </div>
           </Card>
+        </TabsContent>
+
+        <TabsContent value="meta">
+          <MetaSettings />
         </TabsContent>
 
         <TabsContent value="gdrive">

@@ -150,3 +150,31 @@ def test_snapshot_survives_a_retired_metric(monkeypatch):
 def test_sample_dashboard_is_labelled():
     d = mm.sample_dashboard(28, NOW)
     assert d["sample"] is True and len(d["facebook"]["series"]) == 28
+
+
+def test_oauth_dialog_url_scopes_or_config():
+    u = mm.oauth_dialog_url("123", "https://erp.example/api/marketing/meta/oauth/callback", "st8")
+    assert u.startswith("https://www.facebook.com/v")
+    assert "client_id=123" in u and "state=st8" in u and "scope=pages_show_list" in u
+    u2 = mm.oauth_dialog_url("123", "https://erp.example/cb", "st8", config_id="999")
+    assert "config_id=999" in u2 and "scope=" not in u2
+
+
+def test_resolve_ids_uses_stored_page_token():
+    class G:
+        def __init__(self):
+            self.calls = []
+
+        async def get(self, url, params=None):
+            self.calls.append((url, dict(params or {})))
+            class R:
+                status_code = 200
+                def json(self_inner):
+                    return {"name": "Denplex", "instagram_business_account": {"id": "17841"}}
+            return R()
+
+    g = G()
+    env = {"token": "", "page_token": "PT", "page_id": "55", "ig_user_id": "", "version": "v23.0"}
+    ids = asyncio.run(mm.resolve_ids(g, env))
+    assert ids == {"page_id": "55", "page_token": "PT", "page_name": "Denplex", "ig_user_id": "17841"}
+    assert g.calls[0][1]["access_token"] == "PT" and "me/accounts" not in g.calls[0][0]

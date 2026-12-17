@@ -8009,6 +8009,218 @@ _MKT_CACHE_KEY = "marketing_meta_cache"
 _mkt_lock = asyncio.Lock()
 MKT_REFRESH_SECONDS = int(os.environ.get("META_REFRESH_SECONDS", "900") or 900)
 
+# Facebook Page and Instagram connection, set by an admin in Settings, Facebook and Instagram.
+# Stored in db.settings _id "meta_marketing". Secrets are kept encrypted (same Fernet key as the
+# mailbox passwords) and never sent back to the browser:
+#   app_id, login_config_id              the Meta app the ERP signs in through (not secret)
+#   app_secret_encrypted                 optional; the WhatsApp webhook's App Secret is used if empty
+#   user_token_encrypted, user_token_expires_at   long-lived user token from Connect with Facebook
+#   page_id, page_name, page_token_encrypted       the chosen Page and its own token (doesn't expire)
+#   ig_user_id, ig_username, pages[]     linked Instagram account; Pages the user could pick from
+#   system_token_encrypted               a pasted System User token, the other way to connect
+# The META_ACCESS_TOKEN / META_FB_PAGE_ID variables still work and are used only when nothing is
+# connected here.
+_META_SETTINGS_KEY = "meta_marketing"
+
+
+def _meta_redirect_uri() -> str:
+    explicit = os.environ.get("META_OAUTH_REDIRECT_URI", "").strip()
+    if explicit:
+        return explicit
+    base = GOOGLE_OAUTH_REDIRECT_URI.split("/api/", 1)[0]
+    return f"{base}/api/marketing/meta/oauth/callback"
+
+
+async def _meta_app_secret(cfg: Dict[str, Any]) -> str:
+    if cfg.get("app_secret_encrypted"):
+        return _dec(cfg["app_secret_encrypted"])
+    return ((await get_setting("webhooks") or {}).get("meta") or {}).get("app_secret", "") or ""
+
+
+async def _meta_env() -> Dict[str, str]:
+    env = _mm.meta_env()
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    page_token = _dec(cfg["page_token_encrypted"]) if cfg.get("page_token_encrypted") else ""
+    user_token = _dec(cfg["user_token_encrypted"]) if cfg.get("user_token_encrypted") else ""
+    system_token = _dec(cfg["system_token_encrypted"]) if cfg.get("system_token_encrypted") else ""
+    if page_token or user_token or system_token:
+        env.update({
+            "token": system_token or user_token,
+            "page_token": page_token,
+            "page_id": cfg.get("page_id", "") or env["page_id"],
+            "ig_user_id": cfg.get("ig_user_id", "") or env["ig_user_id"],
+            "source": "settings",
+        })
+    elif env["token"]:
+        env["source"] = "railway"
+    return env
+
+
+def _meta_connected(env: Dict[str, str]) -> bool:
+    return bool(env.get("token") or (env.get("page_token") and env.get("page_id")))
+
+
+async def _meta_pick_page(cl: "httpx.AsyncClient", token: str, page_id: str = "") -> Dict[str, Any]:
+    """Pages the token can see, and the one chosen (page_id, or the only/first one)."""
+    acc = await _mm.graph_get(cl, "me/accounts", token, fields="id,name,access_token,instagram_business_account", limit=50)
+    rows = acc.get("data") or []
+    if not rows:
+        raise _mm.GraphError("No Facebook Page came back. Choose the Denplex Page when Facebook asks which Pages to share.")
+    chosen = next((r for r in rows if str(r.get("id")) == str(page_id)), None) or rows[0]
+    ig_id = str(((chosen.get("instagram_business_account") or {}).get("id")) or "")
+    ig_username = ""
+    if ig_id:
+        try:
+            ig = await _mm.graph_get(cl, ig_id, chosen.get("access_token") or token, fields="username")
+            ig_username = ig.get("username", "")
+        except _mm.GraphError:
+            pass
+    return {
+        "pages": [{"id": str(r.get("id")), "name": r.get("name", "")} for r in rows],
+        "page_id": str(chosen.get("id")), "page_name": chosen.get("name", ""),
+        "page_token_encrypted": _enc(chosen.get("access_token") or token),
+        "ig_user_id": ig_id, "ig_username": ig_username,
+    }
+
+
+async def _meta_after_connect(user_name: str, how: str):
+    """Fresh numbers next time the dashboard opens, Page events switched on, and an audit line."""
+    await db.settings.delete_one({"_id": _MKT_CACHE_KEY})
+    env = await _meta_env()
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            await _mm.graph_post(cl, f'{env["page_id"]}/subscribed_apps', env["page_token"],
+                                 subscribed_fields=",".join(_mm.PAGE_WEBHOOK_FIELDS))
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {"$set": {"subscribe_error": ""}})
+    except Exception as e:
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {"$set": {"subscribe_error": str(e)[:300]}})
+    await write_audit(user_name, "meta_connect", "settings", env.get("page_id", ""), {"how": how})
+
+
+class MetaSettingsIn(BaseModel):
+    app_id: Optional[str] = None
+    login_config_id: Optional[str] = None
+    app_secret: Optional[str] = ""      # write-only; blank keeps what is saved
+    system_token: Optional[str] = ""    # write-only; blank keeps what is saved
+    page_id: Optional[str] = None       # switch to another Page the saved token can see
+
+
+@api.get("/settings/meta")
+async def get_meta_settings(user=Depends(require_roles("admin"))):
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    env = await _meta_env()
+    wh_secret = bool(((await get_setting("webhooks") or {}).get("meta") or {}).get("app_secret"))
+    return {
+        "app_id": cfg.get("app_id", ""), "login_config_id": cfg.get("login_config_id", ""),
+        "app_secret_set": bool(cfg.get("app_secret_encrypted")), "webhook_app_secret_set": wh_secret,
+        "redirect_uri": _meta_redirect_uri(),
+        "connected": _meta_connected(env), "source": env.get("source", ""),
+        "how": cfg.get("how", ""), "page": {"id": cfg.get("page_id", ""), "name": cfg.get("page_name", "")} if cfg.get("page_id") else None,
+        "instagram": {"id": cfg.get("ig_user_id", ""), "username": cfg.get("ig_username", "")} if cfg.get("ig_user_id") else None,
+        "pages": cfg.get("pages", []), "user_token_expires_at": cfg.get("user_token_expires_at", ""),
+        "connected_at": cfg.get("connected_at", ""), "connected_by": cfg.get("connected_by", ""),
+        "subscribe_error": cfg.get("subscribe_error", ""),
+    }
+
+
+@api.put("/settings/meta")
+async def put_meta_settings(body: MetaSettingsIn, user=Depends(require_roles("admin"))):
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    upd: Dict[str, Any] = {}
+    if body.app_id is not None:
+        upd["app_id"] = body.app_id.strip()
+    if body.login_config_id is not None:
+        upd["login_config_id"] = body.login_config_id.strip()
+    if (body.app_secret or "").strip():
+        upd["app_secret_encrypted"] = _enc(body.app_secret.strip())
+    token = (body.system_token or "").strip()
+    new_page = (body.page_id or "").strip()
+    if token or (new_page and new_page != cfg.get("page_id")):
+        if token:
+            use = token
+        elif cfg.get("system_token_encrypted"):
+            use = _dec(cfg["system_token_encrypted"])
+        elif cfg.get("user_token_encrypted"):
+            use = _dec(cfg["user_token_encrypted"])
+        else:
+            raise HTTPException(400, "Connect with Facebook first, then pick the Page")
+        try:
+            async with httpx.AsyncClient(timeout=20) as cl:
+                picked = await _meta_pick_page(cl, use, new_page)
+        except _mm.GraphError as e:
+            raise HTTPException(400, f"Meta didn't accept that: {e}")
+        upd.update(picked)
+        if token:
+            upd.update({"system_token_encrypted": _enc(token), "how": "system_user",
+                        "user_token_encrypted": "", "user_token_expires_at": ""})
+        upd.update({"connected_at": now_iso(), "connected_by": user["name"]})
+    if upd:
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {"$set": upd}, upsert=True)
+    if "page_token_encrypted" in upd:
+        await _meta_after_connect(user["name"], "system_user" if token else "page_change")
+    return await get_meta_settings(user)
+
+
+@api.get("/settings/meta/oauth/start")
+async def meta_oauth_start(user=Depends(require_roles("admin"))):
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    if not cfg.get("app_id"):
+        raise HTTPException(400, "Enter the Meta App ID first")
+    if not await _meta_app_secret(cfg):
+        raise HTTPException(400, "Enter the Meta App Secret first")
+    state = secrets.token_urlsafe(16)
+    await db.settings.update_one({"_id": _META_SETTINGS_KEY},
+                                 {"$set": {"oauth_state": state, "oauth_by": user["name"]}}, upsert=True)
+    return {"auth_url": _mm.oauth_dialog_url(cfg["app_id"], _meta_redirect_uri(), state, cfg.get("login_config_id", ""))}
+
+
+@api.get("/marketing/meta/oauth/callback")
+async def meta_oauth_callback(code: str = "", state: str = "", error: str = "", error_reason: str = ""):
+    from fastapi.responses import RedirectResponse
+    from urllib.parse import quote
+    back = f"{QR_BASE_URL}/app/settings?tab=meta&meta="
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    if error or not code:
+        return RedirectResponse(back + ("cancelled" if error_reason == "user_denied" else "error"))
+    if not state or state != cfg.get("oauth_state"):
+        return RedirectResponse(back + "error")
+    secret = await _meta_app_secret(cfg)
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            short = await _mm.oauth_token(cl, client_id=cfg.get("app_id", ""), client_secret=secret,
+                                          redirect_uri=_meta_redirect_uri(), code=code)
+            long = await _mm.oauth_token(cl, grant_type="fb_exchange_token", client_id=cfg.get("app_id", ""),
+                                         client_secret=secret, fb_exchange_token=short.get("access_token", ""))
+            user_token = long.get("access_token") or short.get("access_token") or ""
+            picked = await _meta_pick_page(cl, user_token, cfg.get("page_id", ""))
+    except _mm.GraphError as e:
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY},
+                                     {"$set": {"last_error": str(e)[:300]}, "$unset": {"oauth_state": ""}})
+        return RedirectResponse(back + "error&reason=" + quote(str(e)[:160]))
+    expires = ""
+    if long.get("expires_in"):
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=int(long["expires_in"]))).isoformat()
+    who = cfg.get("oauth_by", "")
+    await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {
+        "$set": {**picked, "user_token_encrypted": _enc(user_token), "user_token_expires_at": expires,
+                 "system_token_encrypted": "", "how": "facebook_login",
+                 "connected_at": now_iso(), "connected_by": who, "last_error": ""},
+        "$unset": {"oauth_state": "", "oauth_by": ""}}, upsert=True)
+    await _meta_after_connect(who or "admin", "facebook_login")
+    return RedirectResponse(back + "connected")
+
+
+@api.post("/settings/meta/disconnect")
+async def meta_disconnect(user=Depends(require_roles("admin"))):
+    keep = ("app_id", "login_config_id", "app_secret_encrypted")
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    await db.settings.replace_one({"_id": _META_SETTINGS_KEY},
+                                  {"_id": _META_SETTINGS_KEY, **{k: cfg[k] for k in keep if k in cfg}}, upsert=True)
+    await db.settings.delete_one({"_id": _MKT_CACHE_KEY})
+    await write_audit(user["name"], "meta_disconnect", "settings", cfg.get("page_id", ""), {})
+    return {"ok": True}
+
+
 
 async def _record_marketing_events(body: Any):
     """Store marketing events from one Meta webhook delivery. Runs after the webhook has been
@@ -8032,9 +8244,9 @@ async def _record_marketing_events(body: Any):
 async def _import_meta_lead(ev: Dict[str, Any]):
     """A Lead Ad form was filled: read the answers from the Graph API and add a NEW lead to Sales →
     Leads (source meta_ads). Without a token only the event is kept; the lead can't be read."""
-    env = _mm.meta_env()
+    env = await _meta_env()
     lead_id = (ev.get("extra") or {}).get("leadgen_id") or ""
-    if not env["token"] or not lead_id:
+    if not _meta_connected(env) or not lead_id:
         return
     if await db.leads.find_one({"meta_leadgen_id": lead_id}, {"_id": 1}):
         return
@@ -8057,8 +8269,9 @@ async def _import_meta_lead(ev: Dict[str, Any]):
 
 
 async def _marketing_snapshot(days: int, force: bool) -> Dict[str, Any]:
-    """Cached Graph API numbers. Returns {} when no token is set."""
-    if not _mm.meta_env()["token"]:
+    """Cached Graph API numbers. Returns {} when Meta isn't connected."""
+    env = await _meta_env()
+    if not _meta_connected(env):
         return {}
     cache = await get_setting(_MKT_CACHE_KEY)
     fresh = False
@@ -8073,7 +8286,7 @@ async def _marketing_snapshot(days: int, force: bool) -> Dict[str, Any]:
     async with _mkt_lock:
         cache = await get_setting(_MKT_CACHE_KEY)  # another request may have refreshed it
         try:
-            snap = await _mm.fetch_snapshot(days)
+            snap = await _mm.fetch_snapshot(days, env=env)
             snap["error"] = ""
             await db.settings.update_one({"_id": _MKT_CACHE_KEY}, {"$set": snap}, upsert=True)
             return snap
@@ -8094,7 +8307,7 @@ async def marketing_dashboard(days: int = 28, refresh: bool = False, user=Depend
     now = datetime.now(timezone.utc)
     since = (now - timedelta(days=days)).isoformat()
     events = await db.marketing_events.find({"at": {"$gte": since}}, {"_id": 0}).to_list(50000)
-    token_set = bool(_mm.meta_env()["token"])
+    token_set = _meta_connected(await _meta_env())
     if not token_set and not events:
         # Nothing connected yet: show the layout with clearly labelled sample numbers.
         return _mm.sample_dashboard(days, now)
@@ -8134,10 +8347,10 @@ async def marketing_dashboard(days: int = 28, refresh: bool = False, user=Depend
 
 @api.get("/marketing/meta/status")
 async def marketing_meta_status(user=Depends(require_roles("admin", "manager", "marketing"))):
-    env = _mm.meta_env()
+    env = await _meta_env()
     meta_cfg = (await get_setting("webhooks") or {}).get("meta") or {}
     out: Dict[str, Any] = {
-        "token_set": bool(env["token"]), "graph_version": env["version"],
+        "token_set": _meta_connected(env), "graph_version": env["version"], "source": env.get("source", ""),
         "page": None, "instagram": None, "page_subscribed_fields": [],
         "whatsapp": {"waba_id": meta_cfg.get("waba_id", ""), "webhook_enabled": meta_cfg.get("enabled", True),
                      "app_secret_set": bool(meta_cfg.get("app_secret"))},
@@ -8147,7 +8360,7 @@ async def marketing_meta_status(user=Depends(require_roles("admin", "manager", "
     for ch in ("whatsapp", "facebook", "instagram"):
         last = await db.marketing_events.find({"channel": ch}, {"_id": 0, "at": 1}).sort("at", -1).to_list(1)
         out["last_event"][ch] = last[0]["at"] if last else ""
-    if env["token"]:
+    if _meta_connected(env):
         try:
             async with httpx.AsyncClient(timeout=20) as cl:
                 ids = await _mm.resolve_ids(cl, env)
@@ -8167,9 +8380,9 @@ async def marketing_meta_status(user=Depends(require_roles("admin", "manager", "
 async def marketing_subscribe_page(user=Depends(require_roles("admin", "manager"))):
     """Ask Meta to send this Page's comments, mentions and Lead Ads to the ERP's webhook. The app's
     callback URL for the Page product must already be set in the Meta app dashboard."""
-    env = _mm.meta_env()
-    if not env["token"]:
-        raise HTTPException(400, "Meta is not connected yet (META_ACCESS_TOKEN is not set on the server)")
+    env = await _meta_env()
+    if not _meta_connected(env):
+        raise HTTPException(400, "Meta is not connected yet. An admin can connect it in Settings, Facebook and Instagram.")
     try:
         async with httpx.AsyncClient(timeout=20) as cl:
             ids = await _mm.resolve_ids(cl, env)
