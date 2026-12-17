@@ -27,6 +27,8 @@ import Users from "@/pages/Users";
 import Accounting from "@/pages/Accounting";
 import HR from "@/pages/HR";
 import Marketing from "@/pages/Marketing";
+import MarketingDashboard from "@/pages/MarketingDashboard";
+import MarketingConnections from "@/pages/MarketingConnections";
 import Settings from "@/pages/Settings";
 import Profile from "@/pages/Profile";
 import AuditLog from "@/pages/AuditLog";
@@ -136,7 +138,9 @@ function App() {
               <Route path="documents" element={<Documents />} />
               <Route path="accounting" element={<Accounting />} />
               <Route path="hr" element={<HR />} />
-              <Route path="marketing" element={<Marketing />} />
+              <Route path="marketing" element={<MarketingDashboard />} />
+              <Route path="marketing/content" element={<Marketing />} />
+              <Route path="marketing/connections" element={<MarketingConnections />} />
               <Route path="settings" element={<Settings />} />
               <Route path="audit" element={<AuditLog />} />
               <Route path="trial-requests" element={<TrialRequests />} />

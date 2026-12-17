@@ -12,7 +12,7 @@ const fields = [
   { name: "phone", label: "Phone (with country code)" },
   { name: "email", label: "Email" },
   { name: "source", label: "Source", type: "select", options: [
-      {value:"manual",label:"Manual"},{value:"b2b",label:"B2B Site"},{value:"website",label:"Website"},{value:"referral",label:"Referral"}] },
+      {value:"manual",label:"Manual"},{value:"b2b",label:"B2B Site"},{value:"website",label:"Website"},{value:"referral",label:"Referral"},{value:"meta_ads",label:"Facebook / Instagram ad"}] },
   { name: "status", label: "Status", type: "select", options: [
       {value:"new",label:"New"},{value:"contacted",label:"Contacted"},{value:"qualified",label:"Qualified"},
       {value:"converted",label:"Converted"},{value:"lost",label:"Lost"}] },

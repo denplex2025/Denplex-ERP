@@ -7,7 +7,7 @@ import { Link } from "react-router-dom";
 // Written 2026-09-25 to unblock publishing the "Denplex ERP" Meta app (1779469933313102), which
 // receives WhatsApp webhooks for WABA 3147719758764391 (+91 70410 65333).
 
-const UPDATED = "25 September 2026";
+const UPDATED = "18 December 2026";
 
 const Section = ({ title, children }) => (
   <section className="mt-10">
@@ -82,14 +82,20 @@ const Privacy = () => (
             text, the sender or recipient phone number, the WhatsApp message ID and its timestamp.
           </li>
           <li>
-            <strong>Why.</strong> Solely to turn a purchase instruction sent from our own number
-            into a draft purchase order inside the ERP, and to keep a record of what was ordered
-            from a supplier. A draft is always reviewed by a person before it becomes a real order.
+            <strong>Why.</strong> To turn a purchase instruction sent from our own number into a
+            draft purchase order inside the ERP, and to keep a record of what was ordered from a
+            supplier. A draft is always reviewed by a person before it becomes a real order.
           </li>
           <li>
-            <strong>What we do not do.</strong> We do not use WhatsApp data for marketing or
-            profiling, we do not sell or share it, and we do not use it to train any machine
-            learning model.
+            <strong>Enquiry counts.</strong> To show our own staff how many chats reach the number
+            and whether our replies were delivered and read, the ERP also keeps, for each message,
+            its time, its direction, the sender's WhatsApp profile name and the last four digits of
+            the number. It does not keep the message text for this purpose.
+          </li>
+          <li>
+            <strong>What we do not do.</strong> We do not build profiles of people from WhatsApp
+            data, we do not send them advertising based on it, we do not sell or share it, and we do
+            not use it to train any machine learning model.
           </li>
           <li>
             <strong>Automated processing.</strong> Message text may be passed to an AI provider
@@ -97,6 +103,20 @@ const Privacy = () => (
             return a result and is contractually barred from using it for its own purposes.
           </li>
         </ul>
+      </Section>
+
+      <Section title="Facebook Page and Instagram">
+        <p>
+          Denplex ERP reads our own Facebook Page and Instagram professional account through the
+          same Meta application: follower counts, how many people our posts reached, our recent
+          posts with their like and comment counts, comments and mentions on our posts, and the
+          answers people give in our Facebook or Instagram lead forms.
+        </p>
+        <p>
+          We use this only to see how our own posts perform and to follow up enquiries. Lead form
+          answers become a sales lead in the ERP, because the person asked us to contact them. We do
+          not collect data about people who have not interacted with our Page or account.
+        </p>
       </Section>
 
       <Section title="Why we are allowed to hold it">

@@ -7,7 +7,7 @@ import {
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, Wallet, Sparkles, BookOpen,
-  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X
+  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
@@ -166,11 +166,16 @@ const NAV_GROUPS = [
     ],
   },
   {
+    // Marketing is its own department (Dec 2026): its own "marketing" role, separate from Sales.
+    // Sales is everything from a lead to the payment; Marketing is the social channels and the
+    // content plan, and the Lead Ads it brings in land in Sales → Leads.
     head: "Marketing",
     moduleKey: "marketing",
-    roles: ["manager", "sales"],
+    roles: ["manager", "marketing"],
     items: [
-      { to: "/app/marketing", label: "Marketing", icon: Megaphone, testid: "nav-marketing" },
+      { to: "/app/marketing", label: "Marketing Dashboard", icon: BarChart3, end: true, testid: "nav-marketing" },
+      { to: "/app/marketing/content", label: "Content Plan", icon: Megaphone, testid: "nav-marketing-content" },
+      { to: "/app/marketing/connections", label: "Meta Connections", icon: Plug, testid: "nav-marketing-connections" },
     ],
   },
   {

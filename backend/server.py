@@ -302,7 +302,7 @@ async def audit_writes_mw(request: Request, call_next):
         logger.warning("audit writes mw failed: %s", e)
     return response
 
-ROLES = ["admin", "manager", "production", "qc", "accountant", "ca", "sales", "design", "employee", "trial"]
+ROLES = ["admin", "manager", "production", "qc", "accountant", "ca", "sales", "marketing", "design", "employee", "trial"]
 
 # ---------------- helpers ----------------
 def now_iso() -> str:
@@ -410,6 +410,7 @@ MODULE_PATHS = [
     ("/api/iso-documents", "quality"),
     # marketing
     ("/api/campaigns", "marketing"),
+    ("/api/marketing", "marketing"),
     # hr
     ("/api/employees", "hr"),
     ("/api/attendance", "hr"),
@@ -457,7 +458,9 @@ MODULE_DEFAULT_ROLES = {
     "production":     {"manager", "production", "design", "accountant", "qc", "trial", "employee"},
     "procurement":    {"manager", "accountant", "ca", "production", "trial"},
     "quality":        {"manager", "qc", "production", "trial", "employee"},
-    "marketing":      {"manager", "sales", "trial"},
+    # Marketing has its own role since Dec 2026; sales no longer gets it by default (an admin can
+    # still switch it on per person in Users & Permissions).
+    "marketing":      {"manager", "marketing", "trial"},
     "hr":             {"manager", "trial"},
     "administration": set(),   # admin only; its own routes carry the exceptions
 }
@@ -762,7 +765,7 @@ class RegisterIn(BaseModel):
     name: str
     email: EmailStr
     password: str
-    role: Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "design", "employee", "trial"] = "employee"
+    role: Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "marketing", "design", "employee", "trial"] = "employee"
     unit: Optional[str] = "Unit 1"
 
 class TrialRequestIn(BaseModel):
@@ -2620,7 +2623,7 @@ class UserUpdateIn(BaseModel):
     that module even if the role wouldn't normally get it, False hides it even if the role would."""
     name: Optional[str] = None
     email: Optional[EmailStr] = None
-    role: Optional[Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "design", "employee", "trial"]] = None
+    role: Optional[Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "marketing", "design", "employee", "trial"]] = None
     unit: Optional[str] = None
     module_access: Optional[Dict[str, bool]] = None
 
@@ -7705,6 +7708,8 @@ async def receive_webhook(source: str, token: str, request: Request, background_
         await db.webhook_events.insert_one(dict(ev))
         if sig_ok:
             background_tasks.add_task(_process_meta_background, ev["id"], body)
+            # Same delivery also feeds the Marketing dashboard (counts, comments, Lead Ads).
+            background_tasks.add_task(_record_marketing_events, body)
         # Always 2xx. Meta retries on non-2xx and disables a webhook that keeps failing, so a
         # signature-format mismatch or a cold start must never surface as an error.
         return {"ok": True, "received": True, "result": ev["result"]}
@@ -7973,7 +7978,7 @@ async def del_att(aid: str, user=Depends(require_roles("admin", "manager"))):
 
 # ---------------- P1: Marketing / Social Campaigns ----------------
 @api.post("/campaigns")
-async def create_camp(c: Campaign, user=Depends(require_roles("admin", "manager", "sales", "trial"))):
+async def create_camp(c: Campaign, user=Depends(require_roles("admin", "manager", "sales", "marketing", "trial"))):
     doc = c.model_dump()
     await db.campaigns.insert_one(doc)
     return serialize(doc)
@@ -7983,15 +7988,198 @@ async def list_camp(user=Depends(get_current_user)):
     return await list_collection(db.campaigns)
 
 @api.put("/campaigns/{cid}")
-async def upd_camp(cid: str, c: Campaign, user=Depends(require_roles("admin", "manager", "sales"))):
+async def upd_camp(cid: str, c: Campaign, user=Depends(require_roles("admin", "manager", "sales", "marketing"))):
     data = c.model_dump(); data.pop("id", None); data.pop("created_at", None)
     await db.campaigns.update_one({"id": cid}, {"$set": data})
     return {"ok": True}
 
 @api.delete("/campaigns/{cid}")
-async def del_camp(cid: str, user=Depends(require_roles("admin", "manager", "sales"))):
+async def del_camp(cid: str, user=Depends(require_roles("admin", "manager", "sales", "marketing"))):
     await db.campaigns.delete_one({"id": cid})
     return {"ok": True}
+
+# ---------------- Marketing: live Meta data (Facebook Page, Instagram, WhatsApp) ----------------
+# Pure Graph API / webhook parsing lives in meta_marketing.py. Here: storage, cache and routes.
+# Events (WhatsApp messages, comments, mentions, Lead Ads) arrive by webhook within seconds and are
+# stored in db.marketing_events. Follower and reach numbers are not pushed by Meta, so they are read
+# from the Graph API and cached in settings for META_REFRESH_SECONDS (default 15 minutes).
+import meta_marketing as _mm
+
+_MKT_CACHE_KEY = "marketing_meta_cache"
+_mkt_lock = asyncio.Lock()
+MKT_REFRESH_SECONDS = int(os.environ.get("META_REFRESH_SECONDS", "900") or 900)
+
+
+async def _record_marketing_events(body: Any):
+    """Store marketing events from one Meta webhook delivery. Runs after the webhook has been
+    acknowledged, so a failure here never makes Meta retry or disable the webhook."""
+    try:
+        rows = _mm.normalize_webhook(body)
+    except Exception as e:  # a payload shape we don't know must not break the PO capture
+        logging.warning("marketing webhook parse failed: %s", e)
+        return
+    for r in rows:
+        key = f'{r["channel"]}:{r["kind"]}:{r.get("ref") or new_id()}'
+        doc = {**r, "id": key, "received_at": now_iso()}
+        try:
+            res = await db.marketing_events.update_one({"id": key}, {"$setOnInsert": doc}, upsert=True)
+            if r["kind"] == "lead" and res.upserted_id is not None:
+                await _import_meta_lead(r)
+        except Exception as e:
+            logging.warning("marketing event %s not stored: %s", key, e)
+
+
+async def _import_meta_lead(ev: Dict[str, Any]):
+    """A Lead Ad form was filled: read the answers from the Graph API and add a NEW lead to Sales →
+    Leads (source meta_ads). Without a token only the event is kept; the lead can't be read."""
+    env = _mm.meta_env()
+    lead_id = (ev.get("extra") or {}).get("leadgen_id") or ""
+    if not env["token"] or not lead_id:
+        return
+    if await db.leads.find_one({"meta_leadgen_id": lead_id}, {"_id": 1}):
+        return
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            ids = await _mm.resolve_ids(cl, env)
+            lead = await _mm.graph_get(cl, lead_id, ids["page_token"],
+                                       fields="field_data,created_time,ad_name,campaign_name,form_id")
+    except _mm.GraphError as e:
+        await db.marketing_events.update_one({"id": f"facebook:lead:{lead_id}"}, {"$set": {"import_error": str(e)}})
+        logging.warning("Meta lead %s could not be read: %s", lead_id, e)
+        return
+    f = _mm.lead_fields(lead)
+    doc = Lead(name=f["name"], company=f["company"], phone=f["phone"], email=f["email"],
+               source="meta_ads", requirement=f["requirement"], notes=f["notes"]).model_dump()
+    doc["meta_leadgen_id"] = lead_id
+    await db.leads.insert_one(doc)
+    await db.marketing_events.update_one({"id": f"facebook:lead:{lead_id}"},
+                                         {"$set": {"who": f["name"], "lead_id": doc["id"]}})
+
+
+async def _marketing_snapshot(days: int, force: bool) -> Dict[str, Any]:
+    """Cached Graph API numbers. Returns {} when no token is set."""
+    if not _mm.meta_env()["token"]:
+        return {}
+    cache = await get_setting(_MKT_CACHE_KEY)
+    fresh = False
+    if cache.get("fetched_at") and cache.get("days") == days:
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(cache["fetched_at"])).total_seconds()
+            fresh = age < MKT_REFRESH_SECONDS
+        except ValueError:
+            pass
+    if fresh and not force:
+        return cache
+    async with _mkt_lock:
+        cache = await get_setting(_MKT_CACHE_KEY)  # another request may have refreshed it
+        try:
+            snap = await _mm.fetch_snapshot(days)
+            snap["error"] = ""
+            await db.settings.update_one({"_id": _MKT_CACHE_KEY}, {"$set": snap}, upsert=True)
+            return snap
+        except _mm.GraphError as e:
+            # Keep showing the last good numbers, with the reason they are not current.
+            await db.settings.update_one({"_id": _MKT_CACHE_KEY}, {"$set": {"error": str(e), "error_at": now_iso()}}, upsert=True)
+            cache["error"] = str(e)
+            return cache
+        except Exception as e:
+            logging.warning("Meta snapshot failed: %s", e)
+            cache["error"] = "Could not reach Meta just now"
+            return cache
+
+
+@api.get("/marketing/dashboard")
+async def marketing_dashboard(days: int = 28, refresh: bool = False, user=Depends(get_current_user)):
+    days = max(7, min(int(days or 28), 30))
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(days=days)).isoformat()
+    events = await db.marketing_events.find({"at": {"$gte": since}}, {"_id": 0}).to_list(50000)
+    token_set = bool(_mm.meta_env()["token"])
+    if not token_set and not events:
+        # Nothing connected yet: show the layout with clearly labelled sample numbers.
+        return _mm.sample_dashboard(days, now)
+
+    snap = await _marketing_snapshot(days, force=bool(refresh) and user.get("role") in ("admin", "manager", "marketing"))
+    supplier_keys = {k for k in (_aisensy_norm_phone(s.get("phone")) for s in
+                     await db.suppliers.find({}, {"_id": 0, "phone": 1}).to_list(5000)) if k}
+    wa = _mm.whatsapp_summary(events, min(days, 7), now, supplier_keys)
+    wa["connected"] = any(e.get("channel") == "whatsapp" for e in events)
+
+    feed = [e for e in events if e.get("kind") not in ("wa_status", "wa_out")]
+    feed.sort(key=lambda e: e.get("at") or "", reverse=True)
+    activity = [{k: e.get(k) for k in ("channel", "kind", "at", "who", "detail", "extra", "lead_id")} for e in feed[:30]]
+    for a in activity:  # never send more of a WhatsApp number than its last four digits
+        if a.get("extra"):
+            a["extra"] = {k: v for k, v in a["extra"].items() if k in ("phone_tail", "status")}
+
+    meta_leads = await db.leads.find({"source": "meta_ads", "created_at": {"$gte": since}},
+                                     {"_id": 0, "id": 1, "name": 1, "company": 1, "status": 1, "created_at": 1}
+                                     ).sort("created_at", -1).to_list(500)
+    return {
+        "sample": False,
+        "token_set": token_set,
+        "facebook": snap.get("facebook") or {"connected": False},
+        "instagram": snap.get("instagram") or {"connected": False},
+        "whatsapp": wa,
+        "activity": activity,
+        "comments": sum(1 for e in events if e.get("kind") == "comment"),
+        "leads": {"meta_ads": len(meta_leads), "recent": meta_leads[:5]},
+        "error": snap.get("error", ""),
+        "days": days,
+        "fetched_at": snap.get("fetched_at") or "",
+        "refresh_seconds": MKT_REFRESH_SECONDS,
+        "server_time": now.isoformat(),
+    }
+
+
+@api.get("/marketing/meta/status")
+async def marketing_meta_status(user=Depends(require_roles("admin", "manager", "marketing"))):
+    env = _mm.meta_env()
+    meta_cfg = (await get_setting("webhooks") or {}).get("meta") or {}
+    out: Dict[str, Any] = {
+        "token_set": bool(env["token"]), "graph_version": env["version"],
+        "page": None, "instagram": None, "page_subscribed_fields": [],
+        "whatsapp": {"waba_id": meta_cfg.get("waba_id", ""), "webhook_enabled": meta_cfg.get("enabled", True),
+                     "app_secret_set": bool(meta_cfg.get("app_secret"))},
+        "webhook_url_set": bool(meta_cfg.get("secret")),
+        "last_event": {}, "error": "",
+    }
+    for ch in ("whatsapp", "facebook", "instagram"):
+        last = await db.marketing_events.find({"channel": ch}, {"_id": 0, "at": 1}).sort("at", -1).to_list(1)
+        out["last_event"][ch] = last[0]["at"] if last else ""
+    if env["token"]:
+        try:
+            async with httpx.AsyncClient(timeout=20) as cl:
+                ids = await _mm.resolve_ids(cl, env)
+                out["page"] = {"id": ids["page_id"], "name": ids["page_name"]}
+                if ids["ig_user_id"]:
+                    ig = await _mm.graph_get(cl, ids["ig_user_id"], ids["page_token"], fields="username")
+                    out["instagram"] = {"id": ids["ig_user_id"], "username": ig.get("username", "")}
+                subs = await _mm.graph_get(cl, f'{ids["page_id"]}/subscribed_apps', ids["page_token"])
+                for app_row in (subs.get("data") or []):
+                    out["page_subscribed_fields"].extend(app_row.get("subscribed_fields") or [])
+        except _mm.GraphError as e:
+            out["error"] = str(e)
+    return out
+
+
+@api.post("/marketing/meta/subscribe-page")
+async def marketing_subscribe_page(user=Depends(require_roles("admin", "manager"))):
+    """Ask Meta to send this Page's comments, mentions and Lead Ads to the ERP's webhook. The app's
+    callback URL for the Page product must already be set in the Meta app dashboard."""
+    env = _mm.meta_env()
+    if not env["token"]:
+        raise HTTPException(400, "Meta is not connected yet (META_ACCESS_TOKEN is not set on the server)")
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            ids = await _mm.resolve_ids(cl, env)
+            await _mm.graph_post(cl, f'{ids["page_id"]}/subscribed_apps', ids["page_token"],
+                                 subscribed_fields=",".join(_mm.PAGE_WEBHOOK_FIELDS))
+    except _mm.GraphError as e:
+        raise HTTPException(400, f"Meta refused: {e}")
+    await write_audit(user["name"], "meta_page_subscribe", "settings", ids["page_id"],
+                      {"fields": _mm.PAGE_WEBHOOK_FIELDS})
+    return {"ok": True, "page_id": ids["page_id"], "fields": _mm.PAGE_WEBHOOK_FIELDS}
 
 # ---------------- P1: Document Revisions (ISO 9001 etc.) ----------------
 @api.post("/documents/{did}/revisions")
@@ -17067,6 +17255,7 @@ async def party_statement_csv(pid: str, date_from: str = "", date_to: str = "", 
 # date sorting. Index creation is idempotent, so this is safe to re-run on every boot, and the
 # whole thing is wrapped so a single bad index can never stop the app from starting.
 _INDEX_PLAN = {
+    "marketing_events":  [["id"], ["channel", "at"], ["at"]],
     "customers":         [["id"], ["name"]],
     "suppliers":         [["id"], ["name"]],
     "invoices":          [["id"], ["code"], ["customer_id"], ["customer_name"], ["date"], ["status"]],
