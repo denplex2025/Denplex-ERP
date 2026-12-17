@@ -448,8 +448,24 @@ def _turned_from(plan, circles, k, tol):
         mid = (f_lo + f_hi) / 2
         if width >= 0.95 * dia(mid):
             continue
+        b_lo, b_hi = f_lo, f_hi
+        grew = True
+        while grew and not (at_lo and at_hi):
+            grew = False
+            for g2 in plan.get("face_polys") or []:
+                ga, gb, gc, gd = g2.bounds
+                g_lo, g_hi, g_w0, g_w1 = (ga, gc, gb, gd) if along_x else (gb, gd, ga, gc)
+                gw = g_w1 - g_w0
+                if gw <= 0 or abs(gw - width) > 0.05 * width or g2.area / ((g_hi - g_lo) * gw) < 0.9:
+                    continue
+                if abs((g_w0 + g_w1) / 2 - axis) > max(tol * 10, 0.02 * D):
+                    continue
+                if at_hi and abs(g_hi - b_lo) <= tol * 2 and g_lo < b_lo - tol:
+                    b_lo, grew = g_lo, True
+                elif at_lo and abs(g_lo - b_hi) <= tol * 2 and g_hi > b_hi + tol:
+                    b_hi, grew = g_hi, True
         found_bores.append({"from_start": at_lo, "through": at_lo and at_hi,
-                            "diameter": round(width * k, 3), "depth": round((f_hi - f_lo) * k, 3)})
+                            "diameter": round(width * k, 3), "depth": round((b_hi - b_lo) * k, 3)})
     sections = [{"length": round(q["len"] * k, 3), "diameter_start": round(q["ds"] * k, 3),
                  "diameter_end": round(q["de"] * k, 3)} for q in secs]
     bores = sorted({round(2 * c[2] * k, 3) for c in group if c[2] < big[2] - tol * 5})
@@ -489,6 +505,133 @@ def _numbers(texts) -> List[float]:
 
 def _near(v, vals, rel=0.006, ab=0.06) -> bool:
     return any(abs(v - x) <= max(ab, rel * x) for x in vals)
+
+
+def _fit_circle(pts):
+    """Least-squares circle through (x, y) points: (cx, cy, r, worst_error)."""
+    n = len(pts)
+    sx = sum(x for x, _ in pts); sy = sum(y for _, y in pts)
+    sxx = sum(x * x for x, _ in pts); syy = sum(y * y for _, y in pts); sxy = sum(x * y for x, y in pts)
+    sz = [x * x + y * y for x, y in pts]
+    b1 = sum(2 * x * z for (x, _), z in zip(pts, sz)) / 2; b2 = sum(2 * y * z for (_, y), z in zip(pts, sz)) / 2
+    b3 = sum(sz)
+    # normal equations for [2x 2y 1] . [cx cy c] = x^2 + y^2
+    a = [[4 * sxx, 4 * sxy, 2 * sx], [4 * sxy, 4 * syy, 2 * sy], [2 * sx, 2 * sy, n]]
+    rhs = [2 * b1, 2 * b2, b3]
+    try:
+        m = [row[:] + [v] for row, v in zip(a, rhs)]
+        for i in range(3):
+            piv = max(range(i, 3), key=lambda r_: abs(m[r_][i]))
+            m[i], m[piv] = m[piv], m[i]
+            if abs(m[i][i]) < 1e-12:
+                return None
+            for j in range(3):
+                if j != i:
+                    f = m[j][i] / m[i][i]
+                    m[j] = [u - f * w for u, w in zip(m[j], m[i])]
+        cx, cy, c = (m[i][3] / m[i][i] for i in range(3))
+    except (ZeroDivisionError, OverflowError):
+        return None
+    r2 = c + cx * cx + cy * cy
+    if r2 <= 0:
+        return None
+    r = math.sqrt(r2)
+    return cx, cy, r, max(abs(math.hypot(x - cx, y - cy) - r) for x, y in pts)
+
+
+def _arcs_in_sections(sections, radius_notes, total):
+    """Runs of 3 or more short tapered sections that lie on one circle are a drawn radius (a domed end or
+    a blend) that the PDF stored as short straight pieces. Join each run into one section with
+    arc_radius; snap the radius to an R-size printed on the sheet when one is within 2%."""
+    pts, z = [], 0.0
+    for q in sections:
+        pts.append((q["diameter_start"] / 2, z))
+        z += q["length"]
+        pts.append((q["diameter_end"] / 2, z))
+    out, i, n = [], 0, len(sections)
+    while i < n:
+        best = None
+        if sections[i]["diameter_start"] != sections[i]["diameter_end"]:
+            j = i + 2
+            while j < n and sections[j]["diameter_start"] != sections[j]["diameter_end"]:
+                cand = [pts[2 * i]] + [pts[2 * t + 1] for t in range(i, j + 1)]
+                fit = _fit_circle(cand)
+                if not fit or fit[3] > max(0.01, 0.002 * fit[2]) or fit[2] > 20 * max(total, 1):
+                    break
+                best = (j, fit)
+                j += 1
+        if best:
+            j, (cx, cy, r, _err) = best
+            snap = [v for v in radius_notes if abs(v - r) <= 0.02 * v]
+            if snap:
+                r = min(snap, key=lambda v: abs(v - r))
+            a, b = pts[2 * i], pts[2 * j + 1]
+            # which side of the chord the centre lies on, seen against a point inside the part
+            qx, qy = 0.0, total / 2
+            side_c = (b[0] - a[0]) * (cy - a[1]) - (b[1] - a[1]) * (cx - a[0])
+            side_q = (b[0] - a[0]) * (qy - a[1]) - (b[1] - a[1]) * (qx - a[0])
+            out.append({"length": round(sum(sections[t]["length"] for t in range(i, j + 1)), 3),
+                        "diameter_start": sections[i]["diameter_start"],
+                        "diameter_end": sections[j]["diameter_end"],
+                        "arc_radius": round(r, 3), "arc_bulge": "out" if side_c * side_q >= 0 else "in"})
+            i = j + 1
+        else:
+            out.append(sections[i])
+            i += 1
+    return out
+
+
+def _apply_chamfer_note(sections, size):
+    """A chamfer note (45 x c) sets the length of a 45-degree end chamfer; the straight section next to
+    it takes up the difference so the overall length stays as drawn. Returns True when applied."""
+    done = False
+    for end in (0, -1):
+        if len(sections) < 2:
+            break
+        q = sections[end]
+        nb = sections[1] if end == 0 else sections[-2]
+        if q.get("arc_radius") or nb["diameter_start"] != nb["diameter_end"]:
+            continue
+        dr = abs(q["diameter_start"] - q["diameter_end"]) / 2
+        if q["length"] <= 0 or not 0.7 <= dr / q["length"] <= 1.4:
+            continue
+        big = max(q["diameter_start"], q["diameter_end"])
+        if size >= big / 2 or size >= q["length"] + nb["length"]:
+            continue
+        diff = size - q["length"]
+        nb["length"] = round(nb["length"] - diff, 3)
+        q["length"] = round(size, 3)
+        small = round(big - 2 * size, 3)
+        if q["diameter_start"] >= q["diameter_end"]:
+            q["diameter_end"] = small
+        else:
+            q["diameter_start"] = small
+        done = True
+    return done
+
+
+def _flat_from_notes(texts, nums, dmax):
+    """A note 'W x L' where W is the chord a flat of a printed depth t leaves on the round
+    (W = 2*sqrt(R^2 - (R - t)^2)) is a spanner flat W wide, L long and t deep. Vertical notes come
+    out of the PDF reversed, so each note is also read backwards. Returns (depth, length, note) or None."""
+    r = dmax / 2
+    best = None
+    for raw in texts:
+        for cand in (raw, raw[::-1]):
+            m = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)", cand.strip())
+            if not m:
+                continue
+            w, ln = (float(v.replace(",", ".")) for v in m.groups())
+            if not 0 < w < dmax or ln <= 0:
+                continue
+            for t in set(nums):
+                if not 0 < t < r:
+                    continue
+                chord = 2 * math.sqrt(r * r - (r - t) ** 2)
+                err = abs(chord - w) / w
+                if err <= 0.015 and (best is None or err < best[0]):
+                    best = (err, t, ln, cand.strip())
+    return best[1:] if best else None
 
 
 def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "") -> Dict[str, Any]:
@@ -614,6 +757,28 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
         for b in side_bores:
             b["diameter"] = round(b["diameter"] * fix, 2)
             b["depth"] = round(b["depth"] * fix, 2)
+        texts = [str(t) for t in (g.get("texts") or [])]
+        joined = " ".join(texts)
+        # Drawn radii stored as short straight pieces become one true arc.
+        r_notes = [float(m.group(1).replace(",", ".")) for t in texts
+                   for m in [re.fullmatch(r"R\s?(\d+(?:[.,]\d+)?)", t.strip())] if m]
+        n_before = len(sections)
+        sections = _arcs_in_sections(sections, r_notes, sum(q["length"] for q in sections))
+        if len(sections) < n_before:
+            assumptions.append("Short straight pieces on one circle were joined into a true radius"
+                               + (f" (R{', R'.join(format(v, 'g') for v in r_notes)} on the drawing)."
+                                  if r_notes else "."))
+        # A chamfer note (CHA. 45° x 3, 3 x 45°) sets the chamfer size; the sheet may be drawn otherwise.
+        cm = (re.search(r"\b45\s*[°ºv]?\s*[xX×]\s*(\d+(?:[.,]\d+)?)", joined)
+              or re.search(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xX×]\s*45\s*[°ºv]", joined))
+        if cm:
+            csize = float(cm.group(1).replace(",", "."))
+            if _apply_chamfer_note(sections, csize):
+                assumptions.append(f"The chamfer is {csize:g} x 45° from the note on the drawing.")
+        for b in side_bores:
+            hit = [n for n in nums if abs(n - b["depth"]) <= max(0.005 * n, 0.03)]
+            if hit:
+                b["depth"] = min(hit, key=lambda n: abs(n - b["depth"]))
         total = round(sum(q["length"] for q in sections), 3)
         threads = [m.group(0).upper().replace(" ", "") for m in
                    re.finditer(r"\bM\s?(\d+(?:[.,]\d+)?)(?:\s*[xX]\s*(\d+(?:[.,]\d+)?))?",
@@ -629,8 +794,35 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
                 if b["diameter"] < nom <= 1.3 * b["diameter"]:
                     f["thread"] = t
                     f["note"] = f"{t} thread on the drawing; the model shows the tap-drill bore."
+                    tm = re.search(re.escape(t) + r"[-–=:]*(\d+(?:[.,]\d+)?)DEEP",
+                                   joined.upper().replace(" ", ""))
+                    if tm:
+                        td = float(tm.group(1).replace(",", "."))
+                        if not b["through"] and 0 < td < b["depth"]:
+                            f["thread_depth"] = td
+                            f["note"] = (f"{t} thread {td:g} deep on the drawing, drilled {b['depth']:g} deep; "
+                                         "the model shows the tap-drill bore.")
                     break
             feats_t.append(f)
+        # A spanner flat given only by a 'W x L' note and its depth.
+        dmax0 = max(max(q["diameter_start"], q["diameter_end"]) for q in sections)
+        fl = _flat_from_notes(texts, nums, dmax0)
+        if fl:
+            fdepth, flen, _ftxt = fl
+            straight = [(sum(q["length"] for q in sections[:i]), q) for i, q in enumerate(sections)
+                        if q["diameter_start"] == q["diameter_end"] == dmax0]
+            if straight:
+                z0, q = max(straight, key=lambda zq: zq[1]["length"])
+                if flen <= q["length"]:
+                    feats_t.append({"id": f"F{len(feats_t) + 1}", "type": "flat",
+                                    "z": round(z0 + (q["length"] - flen) / 2, 3), "length": flen,
+                                    "depth": fdepth, "angle_deg": 0, "confidence": "low",
+                                    "source": "flat size note (free reader)",
+                                    "note": "Where the flat sits along the part is not dimensioned; "
+                                            "it is placed in the middle of the Ø" + format(dmax0, "g") + "."})
+                    notes_unclear.append(f"A flat {fdepth:g} deep and {flen:g} long is read from a size note. "
+                                         "Its position along the part is not given, so it is in the middle. "
+                                         "Move it below if needed.")
         dmax = max(max(q["diameter_start"], q["diameter_end"]) for q in sections)
         base = {"kind": "turned", "length": None, "width": None, "height": None, "profile_points": [],
                 "sections": sections, "confidence": "medium",
@@ -641,18 +833,20 @@ def read_drawing(raw: bytes, kind: str, part_name: str = "", material: str = "")
         if nums and kind == "pdf" and not _near(dmax, nums) and not _near(total, nums):
             notes_unclear.append(f"The length {total:g} and diameter {dmax:g} mm do not match sizes printed on the "
                                  "sheet. Check them.")
-        notes_unclear.append("Grooves, threads, chamfer sizes and tolerances are not read by the free reader. "
-                             "Add them below.")
+        notes_unclear.append("Grooves and tolerances are not read by the free reader, and chamfer, thread and "
+                             "flat sizes only from their notes. Check them below.")
         spec = {"part_name": part_name or None, "drawing_number": None, "material": material or None,
                 "projection": None, "units": "mm", "drawing_readable": True, "base": base, "features": feats_t,
                 "tolerances": [], "assumptions": assumptions, "uncertain": notes_unclear, "not_modelled": []}
-        found = {"outline": "turned", "holes": len(feats_t), "length": total, "diameter": dmax,
+        found = {"outline": "turned", "holes": sum(1 for f in feats_t if f["type"] == "bore"), "length": total, "diameter": dmax,
                  "sections": len(sections), "views": len(views)}
         if kind == "pdf":
             found["page"] = g.get("pdf_page")
         bore_txt = "".join(f", with a Ø{b['diameter']:g} bore " + ("right through" if b["through"] else
                                                                      f"{b['depth']:g} deep")
                            for b in side_bores)
+        bore_txt += "".join(f", a flat {f['depth']:g} deep x {f['length']:g} long" for f in feats_t
+                            if f["type"] == "flat")
         msg = (f"Found a turned part {total:g} mm long, up to Ø{dmax:g}, in {len(sections)} "
                f"section{'s' if len(sections) != 1 else ''}{bore_txt}."
                + (" The sheet scale is unknown, so sizes may be wrong." if scale_unknown else "")
