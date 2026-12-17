@@ -99,6 +99,41 @@ async def graph_post(client: httpx.AsyncClient, path: str, token: str, **params)
     return data
 
 
+# Permissions asked for by "Connect with Facebook" in Settings. Reading only, plus
+# pages_manage_metadata, which is what lets the ERP subscribe the Page to the app's webhook.
+OAUTH_SCOPES = [
+    "pages_show_list", "pages_read_engagement", "read_insights", "pages_manage_metadata",
+    "instagram_basic", "instagram_manage_insights", "instagram_manage_comments",
+    "leads_retrieval", "business_management",
+]
+
+
+def oauth_dialog_url(app_id: str, redirect_uri: str, state: str, config_id: str = "") -> str:
+    """Facebook's sign-in dialog. A Business-type app uses a Facebook Login for Business
+    configuration (config_id) in place of a scope list."""
+    from urllib.parse import urlencode
+    q = {"client_id": app_id, "redirect_uri": redirect_uri, "state": state, "response_type": "code"}
+    if config_id:
+        q["config_id"] = config_id
+    else:
+        q["scope"] = ",".join(OAUTH_SCOPES)
+    version = meta_env()["version"]
+    return f"https://www.facebook.com/{version}/dialog/oauth?" + urlencode(q)
+
+
+async def oauth_token(client: httpx.AsyncClient, **params) -> Dict[str, Any]:
+    """GET /oauth/access_token (code exchange, or fb_exchange_token for a long-lived token)."""
+    r = await client.get(f"{graph_base()}/oauth/access_token", params=params)
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
+    if r.status_code >= 400 or (isinstance(data, dict) and data.get("error")):
+        err = (data or {}).get("error") or {}
+        raise GraphError(str(err.get("message") or f"HTTP {r.status_code}")[:300])
+    return data
+
+
 # ------------------------------------------------------------------------------------------------
 # Small helpers
 # ------------------------------------------------------------------------------------------------
@@ -361,12 +396,20 @@ async def _first_series(client, obj_id, token, metrics, since, until, unavailabl
 
 
 async def resolve_ids(client: httpx.AsyncClient, env: Dict[str, str]) -> Dict[str, str]:
-    """Page id, Page token, Instagram id. The Page token comes from the system user token and is
-    never stored: it is fetched again with each snapshot."""
+    """Page id, Page token, Instagram id.
+
+    When the Page was connected from Settings (Connect with Facebook), env carries the Page's own
+    token, which does not expire, and it is used directly. Otherwise the Page token is asked for
+    with the user or system-user token on each read and never stored."""
     token = env["token"]
     page_id = env["page_id"]
     page_token = ""
     page_name = ""
+    if env.get("page_token") and page_id:
+        d = await graph_get(client, page_id, env["page_token"], fields="name,instagram_business_account")
+        ig_id = env.get("ig_user_id") or str(((d.get("instagram_business_account") or {}).get("id")) or "")
+        return {"page_id": page_id, "page_token": env["page_token"], "page_name": str(d.get("name") or ""),
+                "ig_user_id": ig_id}
     if page_id:
         d = await graph_get(client, page_id, token, fields="name,access_token,instagram_business_account")
     else:
@@ -383,11 +426,11 @@ async def resolve_ids(client: httpx.AsyncClient, env: Dict[str, str]) -> Dict[st
 
 
 async def fetch_snapshot(days: int = 28, client: Optional[httpx.AsyncClient] = None,
-                         now: Optional[datetime] = None) -> Dict[str, Any]:
+                         now: Optional[datetime] = None, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Live numbers from the Graph API. Raises GraphError only if nothing at all can be read."""
-    env = meta_env()
-    if not env["token"]:
-        raise GraphError("META_ACCESS_TOKEN is not set")
+    env = env or meta_env()
+    if not (env.get("token") or env.get("page_token")):
+        raise GraphError("Meta is not connected yet")
     own = client is None
     client = client or httpx.AsyncClient(timeout=20)
     now = now or datetime.now(timezone.utc)

@@ -8,9 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Facebook, Instagram, MessageCircle, CheckCircle2, CircleDashed, AlertTriangle, RefreshCw } from "lucide-react";
 
 // Where each Meta connection stands, and the few steps that can only be done on Meta's side.
-// Nothing secret is shown or typed here: the access token lives in a Railway variable
-// (META_ACCESS_TOKEN) and the webhook App Secret on Integrations / Webhooks, which only shows
-// whether one is set.
+// Nothing secret is shown or typed here: the Facebook and Instagram connection is made in
+// Settings, Facebook & Instagram, and the webhook App Secret on Integrations / Webhooks.
 
 function Row({ ok, warn, children }) {
   const Icon = ok ? CheckCircle2 : warn ? AlertTriangle : CircleDashed;
@@ -67,13 +66,16 @@ export default function MarketingConnections() {
         <Card className="p-4">
           <div className="flex items-center gap-2 text-[15px] font-semibold text-slate-900 mb-2"><Facebook className="w-5 h-5 text-[#1877F2]" /> Facebook Page</div>
           <ul>
-            <Row ok={s?.token_set}>{s?.token_set ? "Access token is set on the server" : "Access token not set on the server yet"}</Row>
+            <Row ok={s?.token_set}>{s?.token_set ? "Connected to Meta" : "Not connected to Meta yet"}</Row>
             <Row ok={!!s?.page}>{s?.page ? <>Reading <b>{s.page.name}</b></> : "No Page found yet"}</Row>
             <Row ok={pageSubscribed} warn={!!s?.page && !pageSubscribed}>
               {pageSubscribed ? "Comments, mentions and Lead Ads arrive live" : "Live comments and Lead Ads not switched on"}
             </Row>
             <Row ok={!!s?.last_event?.facebook}>{s?.last_event?.facebook ? `Last event ${ago(s.last_event.facebook)}` : "No live event received yet"}</Row>
           </ul>
+          {user?.role === "admin" && !s?.token_set ? (
+            <Link to="/app/settings?tab=meta" className="inline-block mt-3 text-sm text-red-700 hover:underline" data-testid="mkt-go-settings">Connect in Settings, Facebook & Instagram</Link>
+          ) : null}
           {canManage && s?.page && !pageSubscribed ? (
             <Button className="mt-3 rounded-sm bg-red-600 hover:bg-red-700" onClick={subscribe} disabled={busy} data-testid="mkt-subscribe-page">
               Switch on live Page events
@@ -108,9 +110,8 @@ export default function MarketingConnections() {
         <p className="text-sm text-slate-500 mb-3">Done once, by the business owner.</p>
         <ol className="list-decimal pl-5 space-y-1.5 text-sm text-slate-700">
           <li>In Meta Business Settings, make sure the Facebook Page, the Instagram professional account and the WhatsApp account are all owned by the Denplex business portfolio, and the Instagram account is linked to the Page.</li>
-          <li>In the same Meta app the ERP already uses for WhatsApp, add the permissions for Pages, Instagram insights and Lead Ads (pages_show_list, pages_read_engagement, read_insights, pages_manage_metadata, instagram_basic, instagram_manage_insights, instagram_manage_comments, leads_retrieval).</li>
-          <li>Create a System User, assign it the Page and the Instagram account, and generate a token that does not expire with those permissions.</li>
-          <li>Put that token on the server as the Railway variable META_ACCESS_TOKEN. Never paste it into a chat or an email.</li>
+          <li>In the same Meta app the ERP already uses for WhatsApp, add the Facebook Login product and paste the Redirect URL shown in Settings, Facebook & Instagram under Valid OAuth Redirect URIs.</li>
+          <li>In Settings, Facebook & Instagram, fill in the app's App ID (the App Secret saved for WhatsApp is reused) and press Connect with Facebook. Sign in with the account that manages the Page and allow what it asks.</li>
           <li>In the app's Webhooks settings, point the Page and Instagram products at the same callback URL the WhatsApp capture uses, then press "Switch on live Page events" above.</li>
           <li>Under Lead Access in Business Settings, allow the app to read Lead Ad leads.</li>
         </ol>
