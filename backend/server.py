@@ -8830,6 +8830,11 @@ async def google_disconnect(user=Depends(require_roles("admin"))):
 # Single definition lives in quote_parser, which stamps it onto every record it shapes.
 from quote_parser import QUOTE_SOURCE_DRIVE as _QUOTE_SOURCE_DRIVE
 
+# Vyapar writes a settlement link in either direction; reading only one of them hid 53 real
+# payments. Lives in its own tested module because the logic is three lines that quietly decide
+# whether a payment exists at all. See vyapar_links.py.
+from vyapar_links import pair_payment_link as _pair_payment_link
+
 
 def _gdrive_scopes(cfg: Dict[str, Any]) -> List[str]:
     return list(cfg.get("scopes") or [])
@@ -12901,11 +12906,36 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
     def _map_ptype_payment(pid):
         return "Cash" if pid is None else _map_ptype(pid)
 
+    # Vyapar writes a settlement link in EITHER direction: usually the payment is txn_1 and the
+    # document txn_2, but sometimes the reverse. This used to read only
+    # `WHERE txn_links_txn_1_type IN (3,4)`, so every reversed row was invisible.
+    #
+    # Measured on the 11-12-2026 backup: 2,941 link rows, of which 53 were reversed
+    # (42 bill<-payment-out, 11 invoice<-payment-in) worth Rs 35,92,285. Those 53 covered 49
+    # documents that Vyapar shows as fully settled, and the ERP still showed as owing. It also
+    # made the import contradict itself: the document was written "paid" from Vyapar's balance,
+    # then _refresh_*_paid_status recomputed from the (missing) allocations and put it back to
+    # unpaid - which is why the same 50 documents reappeared in every dry run (see #214).
+    #
+    # The money it hid was real: invoices 2627/045 (Rs 1,50,568) and 2627/063 (Rs 43,306) are
+    # paid in Vyapar but counted as receivable here - exactly the Rs 1,93,874 FY2026-27 gap.
+    # 2627/063 had even been written down as a customer to chase.
     pay_allocs: Dict[int, List] = {}
+    res["payment_links_unmatched"] = 0
     try:
-        cur.execute('SELECT txn_links_txn_1_id, txn_links_txn_2_id, txn_links_amount FROM "kb_txn_links" WHERE txn_links_txn_1_type IN (3,4)')
+        cur.execute('SELECT txn_links_txn_1_id, txn_links_txn_1_type, '
+                    'txn_links_txn_2_id, txn_links_txn_2_type, txn_links_amount FROM "kb_txn_links"')
         for r in cur.fetchall():
-            pay_allocs.setdefault(int(r["txn_links_txn_1_id"]), []).append((int(r["txn_links_txn_2_id"]), float(r["txn_links_amount"] or 0)))
+            pair = _pair_payment_link(r["txn_links_txn_1_type"], r["txn_links_txn_1_id"],
+                                      r["txn_links_txn_2_type"], r["txn_links_txn_2_id"])
+            if pair is None:
+                # Neither side is a payment - e.g. a credit note (21) applied against an invoice.
+                # Counted rather than dropped in silence: invisible failure is what let the
+                # reversed rows sit unnoticed for as long as they did.
+                res["payment_links_unmatched"] += 1
+                continue
+            pay_id, doc_id = pair
+            pay_allocs.setdefault(pay_id, []).append((doc_id, float(r["txn_links_amount"] or 0)))
     except Exception:
         pass
 
@@ -12926,8 +12956,12 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
         for (doc_txn, a) in pay_allocs.get(int(r["txn_id"]), []):
             m = txn_to_doc.get(doc_txn)
             if m and a > 0:
+                # document_type comes from the document that was actually linked, not from the
+                # payment's direction. Guessing it from `is_in` happens to be right for the normal
+                # case and silently wrong for anything else - the allocation would claim to settle
+                # an invoice while pointing at a bill's id, and settle neither.
                 allocs.append({"document_id": m["id"], "document_code": m["code"],
-                               "document_type": ("invoice" if is_in else "vendor_bill"), "amount": round(a, 2), "tds_amount": 0})
+                               "document_type": m["dtype"], "amount": round(a, 2), "tds_amount": 0})
                 if doc_txn in inv_open:
                     inv_open[doc_txn][2] -= a
         allocated = round(sum(x["amount"] for x in allocs), 2)
