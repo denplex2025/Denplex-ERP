@@ -95,6 +95,7 @@ export default function Settings() {
     const meta = params.get("meta");
     if (meta) {
       if (meta === "connected") toast.success("Facebook and Instagram connected");
+      else if (meta === "partial") toast.warning("Connected, but Facebook left out some permissions. The tab lists them.");
       else if (meta === "cancelled") toast.message("Facebook sign-in was cancelled");
       else toast.error(params.get("reason") ? `Facebook didn't connect: ${params.get("reason")}` : "Facebook didn't connect. Try again.");
       window.history.replaceState({}, "", "/app/settings"); setTab("meta");

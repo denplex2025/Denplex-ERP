@@ -178,3 +178,16 @@ def test_resolve_ids_uses_stored_page_token():
     ids = asyncio.run(mm.resolve_ids(g, env))
     assert ids == {"page_id": "55", "page_token": "PT", "page_name": "Denplex", "ig_user_id": "17841"}
     assert g.calls[0][1]["access_token"] == "PT" and "me/accounts" not in g.calls[0][0]
+
+
+def test_missing_permissions_lists_what_meta_left_out():
+    rows = [{"permission": p, "status": "granted"} for p in
+            ("pages_show_list", "pages_read_engagement", "leads_retrieval", "business_management", "public_profile")]
+    rows.append({"permission": "read_insights", "status": "declined"})
+    missing = mm.missing_permissions(rows)
+    names = [m["permission"] for m in missing]
+    assert names == ["read_insights", "pages_manage_metadata", "instagram_basic",
+                     "instagram_manage_insights", "instagram_manage_comments"]
+    assert missing[0]["use_case"] == "Manage everything on your Page"
+    assert "Facebook Login" in missing[2]["use_case"]
+    assert mm.missing_permissions([{"permission": p, "status": "granted"} for p in mm.OAUTH_SCOPES]) == []

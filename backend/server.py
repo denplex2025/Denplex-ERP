@@ -8083,6 +8083,15 @@ async def _meta_pick_page(cl: "httpx.AsyncClient", token: str, page_id: str = ""
     }
 
 
+async def _meta_missing_perms(cl: "httpx.AsyncClient", token: str) -> List[Dict[str, str]]:
+    """Permissions the ERP asks for that this token doesn't hold (empty if Meta won't say)."""
+    try:
+        rows = (await _mm.graph_get(cl, "me/permissions", token)).get("data") or []
+    except _mm.GraphError:
+        return []
+    return _mm.missing_permissions(rows) if rows else []
+
+
 async def _meta_after_connect(user_name: str, how: str):
     """Fresh numbers next time the dashboard opens, Page events switched on, and an audit line."""
     await db.settings.delete_one({"_id": _MKT_CACHE_KEY})
@@ -8120,6 +8129,8 @@ async def get_meta_settings(user=Depends(require_roles("admin"))):
         "pages": cfg.get("pages", []), "user_token_expires_at": cfg.get("user_token_expires_at", ""),
         "connected_at": cfg.get("connected_at", ""), "connected_by": cfg.get("connected_by", ""),
         "subscribe_error": cfg.get("subscribe_error", ""),
+        "missing_permissions": cfg.get("missing_permissions", []) if _meta_connected(env) and env.get("source") == "settings" else [],
+        "last_error": cfg.get("last_error", ""),
     }
 
 
@@ -8147,6 +8158,8 @@ async def put_meta_settings(body: MetaSettingsIn, user=Depends(require_roles("ad
         try:
             async with httpx.AsyncClient(timeout=20) as cl:
                 picked = await _meta_pick_page(cl, use, new_page)
+                if token:
+                    picked["missing_permissions"] = await _meta_missing_perms(cl, token)
         except _mm.GraphError as e:
             raise HTTPException(400, f"Meta didn't accept that: {e}")
         upd.update(picked)
@@ -8193,6 +8206,7 @@ async def meta_oauth_callback(code: str = "", state: str = "", error: str = "", 
                                          client_secret=secret, fb_exchange_token=short.get("access_token", ""))
             user_token = long.get("access_token") or short.get("access_token") or ""
             picked = await _meta_pick_page(cl, user_token, cfg.get("page_id", ""))
+            missing = await _meta_missing_perms(cl, user_token)
     except _mm.GraphError as e:
         await db.settings.update_one({"_id": _META_SETTINGS_KEY},
                                      {"$set": {"last_error": str(e)[:300]}, "$unset": {"oauth_state": ""}})
@@ -8203,11 +8217,11 @@ async def meta_oauth_callback(code: str = "", state: str = "", error: str = "", 
     who = cfg.get("oauth_by", "")
     await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {
         "$set": {**picked, "user_token_encrypted": _enc(user_token), "user_token_expires_at": expires,
-                 "system_token_encrypted": "", "how": "facebook_login",
+                 "system_token_encrypted": "", "how": "facebook_login", "missing_permissions": missing,
                  "connected_at": now_iso(), "connected_by": who, "last_error": ""},
         "$unset": {"oauth_state": "", "oauth_by": ""}}, upsert=True)
     await _meta_after_connect(who or "admin", "facebook_login")
-    return RedirectResponse(back + "connected")
+    return RedirectResponse(back + ("partial" if missing else "connected"))
 
 
 @api.post("/settings/meta/disconnect")

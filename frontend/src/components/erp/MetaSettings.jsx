@@ -116,6 +116,17 @@ export default function MetaSettings() {
                 {m.connected_by ? ` by ${m.connected_by}` : ""}{m.connected_at ? ` on ${fmt(m.connected_at)}` : ""}.
                 {" "}The Page's own token is kept, so this doesn't need renewing.
               </p>
+              {m.missing_permissions?.length ? (
+                <div className="mt-3 text-sm text-amber-900 bg-amber-50 border-l-2 border-amber-400 px-3 py-2 max-w-xl" data-testid="meta-missing-perms">
+                  <p className="font-medium">Facebook didn't give the ERP {m.missing_permissions.length === 1 ? "one permission" : `${m.missing_permissions.length} permissions`}, so some numbers stay empty.</p>
+                  <p className="mt-1">Add {m.missing_permissions.length === 1 ? "it" : "them"} in the Meta app under Use cases, Customize, then press Reconnect:</p>
+                  <ul className="mt-1.5 space-y-1">
+                    {m.missing_permissions.map((p) => (
+                      <li key={p.permission}><code className="text-[12px]">{p.permission}</code> for {p.for}, in <span className="whitespace-nowrap">{p.use_case}</span></li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
               {m.subscribe_error ? (
                 <p className="text-xs text-amber-800 mt-2">Live comments and ad leads aren't switched on yet: {m.subscribe_error}</p>
               ) : null}
@@ -162,9 +173,18 @@ export default function MetaSettings() {
 
       <Card className="p-6">
         <h3 className="text-[15px] font-semibold text-slate-900">Meta app</h3>
-        <p className="text-sm text-slate-600 mt-1 mb-4">
+        <p className="text-sm text-slate-600 mt-1">
           The same Meta app the ERP already uses for WhatsApp. Find these under App settings, Basic, on developers.facebook.com.
         </p>
+        <details className="mt-2 mb-4 text-sm text-slate-600">
+          <summary className="cursor-pointer text-slate-700">Permissions the app needs before you connect</summary>
+          <p className="mt-2">In the Meta app, open Use cases and press Customize on each one below, then Add next to each permission. If Facebook shows "Invalid Scopes" when you connect, one of these is missing.</p>
+          <ul className="mt-2 space-y-1">
+            <li><b>Manage everything on your Page:</b> pages_show_list, pages_read_engagement, read_insights, pages_manage_metadata, business_management</li>
+            <li><b>Manage messaging &amp; content on Instagram</b>, under API setup with Facebook Login: instagram_basic, instagram_manage_insights, instagram_manage_comments</li>
+            <li><b>Capture &amp; manage ad leads with Marketing API:</b> leads_retrieval</li>
+          </ul>
+        </details>
         <div className="grid md:grid-cols-2 gap-4">
           <Field label="App ID">
             <Input value={form.app_id} onChange={set("app_id")} className="rounded-sm" inputMode="numeric" data-testid="meta-app-id" />
