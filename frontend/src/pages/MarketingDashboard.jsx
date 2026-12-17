@@ -5,11 +5,11 @@ import { useAuth } from "@/lib/auth";
 import { PageHeader, Card, Empty } from "@/components/erp/Primitives";
 import { Button } from "@/components/ui/button";
 import {
-  Facebook, Instagram, MessageCircle, RefreshCw, Users, Eye, UserPlus, ExternalLink,
-  Heart, MessageSquare, AtSign, FileInput, Radio, AlertTriangle, Plug,
+  Facebook, Instagram, MessageCircle, RefreshCw, ExternalLink,
+  Heart, MessageSquare, AtSign, FileInput, AlertTriangle,
 } from "lucide-react";
 import {
-  AreaChart, Area, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend,
+  LineChart, Line, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
 } from "recharts";
 
 // Marketing dashboard: live numbers from the Facebook Page, Instagram and WhatsApp Business.
@@ -42,20 +42,39 @@ const shortDate = (d) => {
   catch { return d; }
 };
 
-function Kpi({ icon: Icon, color, label, value, hint, testid }) {
+// One figure in the strip at the top. The channel is shown by a short coloured rule, not an icon
+// badge, so five numbers read as one row rather than five boxes.
+function Figure({ color, label, value, hint, testid }) {
   return (
-    <Card className="p-4" data-testid={testid}>
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-xs font-semibold uppercase tracking-[0.14em] text-slate-500 truncate">{label}</div>
-          <div className="font-display text-3xl font-bold text-slate-900 mt-1.5 leading-tight">{value}</div>
-          {hint && <div className="text-xs text-slate-500 mt-1 truncate">{hint}</div>}
-        </div>
-        <div className="rounded-md p-2 shrink-0" style={{ background: `${color}14`, color }}>
-          <Icon className="w-5 h-5" />
-        </div>
+    <div className="px-4 py-3 min-w-0" data-testid={testid}>
+      <div className="flex items-center gap-2 text-sm text-slate-500 truncate">
+        <span className="inline-block w-3 h-[3px] rounded-full shrink-0" style={{ background: color }} />
+        {label}
       </div>
+      <div className="font-display text-[28px] leading-none font-semibold text-slate-900 mt-2">{value}</div>
+      {hint ? <div className="text-xs text-slate-400 mt-1.5 truncate">{hint}</div> : null}
+    </div>
+  );
+}
+
+function Section({ title, aside, children, className = "" }) {
+  return (
+    <Card className={className}>
+      <div className="px-4 pt-3.5 pb-2 flex items-baseline justify-between gap-3">
+        <h2 className="text-[15px] font-semibold text-slate-900">{title}</h2>
+        {aside ? <div className="text-xs text-slate-500">{aside}</div> : null}
+      </div>
+      {children}
     </Card>
+  );
+}
+
+function Key({ color, label }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="inline-block w-2.5 h-[3px] rounded-full" style={{ background: color }} />
+      {label}
+    </span>
   );
 }
 
@@ -83,18 +102,16 @@ function ActivityRow({ a, now, fresh }) {
   const who = a.who || (a.kind === "lead" ? "Someone" : a.kind === "wa_in" ? "A contact" : "Someone");
   const showDetail = a.detail && !["Message received (text)", "Lead Ad form filled", "The account was mentioned", "New direct message"].includes(a.detail);
   return (
-    <li className={`flex gap-3 px-4 py-3 border-b border-slate-100 last:border-0 transition-colors duration-700 ${fresh ? "bg-amber-50" : ""}`}>
-      <div className="rounded-full p-1.5 h-fit shrink-0" style={{ background: `${ch.color}18`, color: ch.color }}>
-        <Icon className="w-4 h-4" />
-      </div>
+    <li className={`flex gap-3 px-4 py-2.5 border-t border-slate-100 transition-colors duration-1000 ${fresh ? "bg-amber-50" : ""}`}>
+      <Icon className="w-4 h-4 mt-0.5 shrink-0" style={{ color: ch.color }} aria-label={ch.label} />
       <div className="min-w-0 flex-1">
         <div className="text-sm text-slate-800">
           <span className="font-semibold">{who}</span>
           {tail ? <span className="text-slate-400 ml-1 text-xs">{tail}</span> : null}{" "}
           <span className="text-slate-600">{k.verb}</span>
-          {a.kind === "lead" && a.lead_id ? <Link to="/app/leads" className="ml-1 text-red-600 text-xs font-semibold hover:underline">Open in Leads</Link> : null}
+          {a.kind === "lead" && a.lead_id ? <Link to="/app/leads" className="ml-1.5 text-red-700 hover:underline">open lead</Link> : null}
         </div>
-        {showDetail ? <div className="text-sm text-slate-600 mt-0.5 line-clamp-2">“{a.detail}”</div> : null}
+        {showDetail ? <div className="text-sm text-slate-500 mt-0.5 line-clamp-2">{a.detail}</div> : null}
       </div>
       <div className="text-xs text-slate-400 shrink-0 whitespace-nowrap">{ago(a.at, now)}</div>
     </li>
@@ -106,11 +123,11 @@ function PostList({ posts, color, empty }) {
   return (
     <ul>
       {posts.map((p) => (
-        <li key={p.id} className="flex gap-3 px-4 py-3 border-b border-slate-100 last:border-0">
+        <li key={p.id} className="flex gap-3 px-4 py-2.5 border-t border-slate-100">
           {p.image ? (
             <img src={p.image} alt="" className="w-12 h-12 rounded object-cover bg-slate-100 shrink-0" loading="lazy" />
           ) : (
-            <div className="w-12 h-12 rounded shrink-0" style={{ background: `${color}18` }} />
+            <div className="w-12 h-12 rounded bg-slate-100 shrink-0" />
           )}
           <div className="min-w-0 flex-1">
             <div className="text-sm text-slate-800 line-clamp-2">{p.text || "(no caption)"}</div>
@@ -133,9 +150,9 @@ function PostList({ posts, color, empty }) {
 
 function NotConnected({ label }) {
   return (
-    <div className="text-sm text-slate-500 px-4 py-8 text-center">
-      {label} is not connected yet.{" "}
-      <Link to="/app/marketing/connections" className="text-red-600 font-semibold hover:underline">See Meta connections</Link>
+    <div className="text-sm text-slate-500 px-4 py-8">
+      {label} isn't connected yet.{" "}
+      <Link to="/app/marketing/connections" className="text-red-700 hover:underline">Connect it</Link>
     </div>
   );
 }
@@ -195,12 +212,17 @@ export default function MarketingDashboard() {
   })();
   const canManage = ["admin", "manager"].includes(user?.role);
 
+  const period = data?.days || days;
+  const statusLine = [
+    `Updated ${lastPoll ? ago(new Date(lastPoll).toISOString(), now) : "just now"}`,
+    data?.fetched_at && !data?.sample ? `followers and reach read from Meta ${ago(data.fetched_at, now)}` : null,
+  ].filter(Boolean).join(", ");
+
   return (
     <div data-testid="marketing-dashboard">
       <PageHeader
-        overline="Marketing"
-        title="Marketing Dashboard"
-        subtitle="Facebook, Instagram and WhatsApp Business in one place. Chats, comments and ad leads appear here within seconds."
+        title="Marketing"
+        subtitle={statusLine}
         actions={
           <>
             <select
@@ -214,172 +236,142 @@ export default function MarketingDashboard() {
               <option value={28}>Last 28 days</option>
             </select>
             <Button variant="outline" className="rounded-sm" onClick={refresh} disabled={refreshing} data-testid="mkt-refresh">
-              <RefreshCw className={`w-4 h-4 mr-1 ${refreshing ? "animate-spin" : ""}`} /> Refresh
+              <RefreshCw className={`w-4 h-4 mr-1.5 ${refreshing ? "animate-spin" : ""}`} /> Refresh
             </Button>
           </>
         }
       />
 
-      <div className="flex items-center gap-2 text-xs text-slate-500 -mt-3 mb-4">
-        <span className="relative flex h-2 w-2">
-          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-        </span>
-        <Radio className="w-3 h-3" />
-        <span>Live. Checked {lastPoll ? ago(new Date(lastPoll).toISOString(), now) : "…"}</span>
-        {data?.fetched_at && !data?.sample ? <span>· followers and reach from Meta {ago(data.fetched_at, now)}</span> : null}
-      </div>
-
       {data?.sample ? (
-        <div className="mb-4 rounded-sm border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2" data-testid="mkt-sample-banner">
-          <Plug className="w-4 h-4 mt-0.5 shrink-0" />
-          <div>
-            These are <b>sample numbers</b> so you can see the layout. Denplex's own data shows here once the Meta accounts are connected.{" "}
-            <Link to="/app/marketing/connections" className="font-semibold underline">Meta connections</Link>
-          </div>
-        </div>
+        <p className="mb-4 -mt-2 text-sm text-amber-800 bg-amber-50 border-l-2 border-amber-400 px-3 py-2" data-testid="mkt-sample-banner">
+          Sample numbers, to show the layout. Denplex's own figures appear once the Meta accounts are{" "}
+          <Link to="/app/marketing/connections" className="underline">connected</Link>.
+        </p>
       ) : null}
       {data?.error ? (
-        <div className="mb-4 rounded-sm border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 flex items-start gap-2">
+        <p className="mb-4 -mt-2 text-sm text-red-800 bg-red-50 border-l-2 border-red-400 px-3 py-2 flex gap-2">
           <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
-          <div>Meta didn't answer the last check, so followers and reach may be out of date. Reason: {data.error}</div>
-        </div>
+          Meta didn't answer the last check, so followers and reach may be out of date. {data.error}
+        </p>
       ) : null}
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4">
-        <Kpi testid="kpi-fb" icon={Facebook} color={FB} label="Facebook followers" value={fb.connected ? n(fb.followers) : "—"} hint={fb.connected ? fb.name : "Not connected"} />
-        <Kpi testid="kpi-ig" icon={Instagram} color={IG} label="Instagram followers" value={ig.connected ? n(ig.followers) : "—"} hint={ig.connected ? `@${ig.username}` : "Not connected"} />
-        <Kpi testid="kpi-reach" icon={Eye} color="#0f172a" label={`Reach, ${data?.days || days} days`} value={fb.connected || ig.connected ? n(reach) : "—"} hint="People who saw a post, FB + IG" />
-        <Kpi testid="kpi-wa" icon={MessageCircle} color={WA} label="WhatsApp enquiries" value={wa.connected ? n(wa.enquiry_chats) : "—"} hint={wa.connected ? `${n(wa.chats)} chats in 7 days, suppliers left out` : "No WhatsApp events yet"} />
-        <Kpi testid="kpi-leads" icon={UserPlus} color="#dc2626" label="Leads from ads" value={n(data?.leads?.meta_ads ?? 0)} hint="Added to Sales → Leads" />
-      </div>
+      <Card className="mb-4 grid grid-cols-2 lg:grid-cols-5 divide-x divide-y lg:divide-y-0 divide-slate-100">
+        <Figure testid="kpi-fb" color={FB} label="Facebook followers" value={fb.connected ? n(fb.followers) : "—"} hint={fb.connected ? fb.name : "Not connected"} />
+        <Figure testid="kpi-ig" color={IG} label="Instagram followers" value={ig.connected ? n(ig.followers) : "—"} hint={ig.connected ? `@${ig.username}` : "Not connected"} />
+        <Figure testid="kpi-reach" color="#475569" label={`People reached, ${period} days`} value={fb.connected || ig.connected ? n(reach) : "—"} hint="Facebook and Instagram together" />
+        <Figure testid="kpi-wa" color={WA} label="WhatsApp enquiries" value={wa.connected ? n(wa.enquiry_chats) : "—"} hint={wa.connected ? `of ${n(wa.chats)} chats this week, suppliers left out` : "No chats counted yet"} />
+        <Figure testid="kpi-leads" color="#b91c1c" label="Leads from ads" value={n(data?.leads?.meta_ads ?? 0)} hint="Added to Sales, Leads" />
+      </Card>
 
       <div className="grid lg:grid-cols-3 gap-4 mb-4">
-        <Card className="lg:col-span-2">
-          <div className="px-4 pt-4 pb-1 flex items-center justify-between">
-            <div className="text-sm font-semibold text-slate-800">Reach per day</div>
-            <div className="text-xs text-slate-500">Facebook and Instagram</div>
-          </div>
-          <div className="h-64 px-2 pb-3">
+        <Section
+          className="lg:col-span-2"
+          title="People reached each day"
+          aside={<span className="flex gap-3">{fb.connected ? <Key color={FB} label="Facebook" /> : null}{ig.connected ? <Key color={IG} label="Instagram" /> : null}</span>}
+        >
+          <div className="h-60 px-2 pb-3">
             {reachSeries.length ? (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={reachSeries} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="gFb" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={FB} stopOpacity={0.25} /><stop offset="100%" stopColor={FB} stopOpacity={0} /></linearGradient>
-                    <linearGradient id="gIg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={IG} stopOpacity={0.25} /><stop offset="100%" stopColor={IG} stopOpacity={0} /></linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis dataKey="date" tickFormatter={shortDate} tick={{ fontSize: 11, fill: "#64748b" }} minTickGap={24} />
-                  <YAxis tick={{ fontSize: 11, fill: "#64748b" }} width={40} />
-                  <Tooltip labelFormatter={shortDate} formatter={(v) => n(v)} />
-                  <Legend wrapperStyle={{ fontSize: 12 }} />
-                  {fb.connected ? <Area type="monotone" dataKey="facebook" name="Facebook" stroke={FB} fill="url(#gFb)" strokeWidth={2} /> : null}
-                  {ig.connected ? <Area type="monotone" dataKey="instagram" name="Instagram" stroke={IG} fill="url(#gIg)" strokeWidth={2} /> : null}
-                </AreaChart>
+                <LineChart data={reachSeries} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                  <CartesianGrid stroke="#f1f5f9" vertical={false} />
+                  <XAxis dataKey="date" tickFormatter={shortDate} tick={{ fontSize: 11, fill: "#94a3b8" }} tickLine={false} axisLine={{ stroke: "#e2e8f0" }} minTickGap={28} />
+                  <YAxis tick={{ fontSize: 11, fill: "#94a3b8" }} tickLine={false} axisLine={false} width={40} />
+                  <Tooltip labelFormatter={shortDate} formatter={(v) => n(v)} contentStyle={{ borderRadius: 2, borderColor: "#e2e8f0", fontSize: 12 }} />
+                  {fb.connected ? <Line type="monotone" dataKey="facebook" name="Facebook" stroke={FB} strokeWidth={2} dot={false} /> : null}
+                  {ig.connected ? <Line type="monotone" dataKey="instagram" name="Instagram" stroke={IG} strokeWidth={2} dot={false} /> : null}
+                </LineChart>
               </ResponsiveContainer>
             ) : (
               <NotConnected label="Facebook and Instagram" />
             )}
           </div>
-        </Card>
+        </Section>
 
-        <Card>
-          <div className="px-4 pt-4 pb-1 flex items-center justify-between">
-            <div className="text-sm font-semibold text-slate-800">WhatsApp, last 7 days</div>
-            <MessageCircle className="w-4 h-4" style={{ color: WA }} />
-          </div>
+        <Section title="WhatsApp this week" aside={wa.connected ? <span className="flex gap-3"><Key color={WA} label="Received" /><Key color="#cbd5e1" label="Sent" /></span> : null}>
           {wa.connected ? (
             <>
-              <div className="h-40 px-2">
+              <div className="h-36 px-2">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={wa.series || []} margin={{ top: 10, right: 6, left: 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                    <XAxis dataKey="date" tickFormatter={shortDate} tick={{ fontSize: 10, fill: "#64748b" }} />
-                    <YAxis tick={{ fontSize: 10, fill: "#64748b" }} width={28} allowDecimals={false} />
-                    <Tooltip labelFormatter={shortDate} />
-                    <Bar dataKey="received" name="Received" fill={WA} radius={[2, 2, 0, 0]} />
-                    <Bar dataKey="sent" name="Sent" fill="#94a3b8" radius={[2, 2, 0, 0]} />
+                  <BarChart data={wa.series || []} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barGap={2}>
+                    <CartesianGrid stroke="#f1f5f9" vertical={false} />
+                    <XAxis dataKey="date" tickFormatter={shortDate} tick={{ fontSize: 10, fill: "#94a3b8" }} tickLine={false} axisLine={{ stroke: "#e2e8f0" }} />
+                    <YAxis tick={{ fontSize: 10, fill: "#94a3b8" }} tickLine={false} axisLine={false} width={26} allowDecimals={false} />
+                    <Tooltip labelFormatter={shortDate} contentStyle={{ borderRadius: 2, borderColor: "#e2e8f0", fontSize: 12 }} />
+                    <Bar dataKey="received" name="Received" fill={WA} />
+                    <Bar dataKey="sent" name="Sent" fill="#cbd5e1" />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
-              <div className="grid grid-cols-3 gap-2 px-4 py-3 border-t border-slate-100 text-center">
-                <div><div className="text-lg font-bold text-slate-900">{n(wa.received)}</div><div className="text-[11px] text-slate-500">received</div></div>
-                <div><div className="text-lg font-bold text-slate-900">{wa.delivered_rate == null ? "—" : `${wa.delivered_rate}%`}</div><div className="text-[11px] text-slate-500">delivered</div></div>
-                <div><div className="text-lg font-bold text-slate-900">{wa.read_rate == null ? "—" : `${wa.read_rate}%`}</div><div className="text-[11px] text-slate-500">read</div></div>
-              </div>
+              <dl className="grid grid-cols-3 px-4 py-3 mt-1 border-t border-slate-100 text-sm">
+                <div><dt className="text-slate-500">Received</dt><dd className="font-semibold text-slate-900">{n(wa.received)}</dd></div>
+                <div><dt className="text-slate-500">Delivered</dt><dd className="font-semibold text-slate-900">{wa.delivered_rate == null ? "—" : `${wa.delivered_rate}%`}</dd></div>
+                <div><dt className="text-slate-500">Read</dt><dd className="font-semibold text-slate-900">{wa.read_rate == null ? "—" : `${wa.read_rate}%`}</dd></div>
+              </dl>
             </>
           ) : (
             <NotConnected label="WhatsApp" />
           )}
-        </Card>
+        </Section>
       </div>
 
-      <div className="grid lg:grid-cols-3 gap-4">
-        <Card className="lg:col-span-1">
-          <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
-            <div className="text-sm font-semibold text-slate-800">Live activity</div>
-            <div className="text-xs text-slate-500">newest first</div>
-          </div>
+      <div className="grid lg:grid-cols-3 gap-4 mb-4">
+        <Section className="lg:col-span-2" title="What's happening now" aside="chats, comments and ad forms as they arrive">
           {data?.activity?.length ? (
-            <ul className="max-h-[420px] overflow-y-auto" data-testid="mkt-activity">
+            <ul className="max-h-[440px] overflow-y-auto" data-testid="mkt-activity">
               {data.activity.map((a, i) => {
                 const key = `${a.channel}|${a.kind}|${a.at}|${a.who}`;
                 return <ActivityRow key={key + i} a={a} now={now} fresh={freshKeys.has(key)} />;
               })}
             </ul>
           ) : (
-            <Empty label={loading ? "Loading…" : "Nothing yet. Comments, chats and ad leads show up here as they happen."} />
+            <Empty label={loading ? "Loading…" : "Nothing yet. New chats, comments and ad leads appear here as they happen."} />
           )}
-        </Card>
+        </Section>
 
-        <Card>
-          <div className="px-4 py-3 border-b border-slate-100 flex items-center gap-1">
-            {[["instagram", "Instagram posts", IG], ["facebook", "Facebook posts", FB]].map(([k, label, c]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setPostTab(k)}
-                className={`text-sm px-2.5 py-1 rounded-sm font-medium ${postTab === k ? "text-white" : "text-slate-600 hover:bg-slate-100"}`}
-                style={postTab === k ? { background: c } : undefined}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          {postTab === "instagram"
-            ? (ig.connected ? <PostList posts={ig.posts} color={IG} empty="No posts found" /> : <NotConnected label="Instagram" />)
-            : (fb.connected ? <PostList posts={fb.posts} color={FB} empty="No posts found" /> : <NotConnected label="The Facebook Page" />)}
-        </Card>
-
-        <Card>
-          <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
-            <div className="text-sm font-semibold text-slate-800">Leads from Facebook and Instagram ads</div>
-            <Users className="w-4 h-4 text-slate-400" />
-          </div>
+        <Section title="Leads from ads" aside={<Link to="/app/leads" className="text-red-700 hover:underline">All leads</Link>}>
           {data?.leads?.recent?.length ? (
             <ul>
               {data.leads.recent.map((l, i) => (
-                <li key={l.id || i} className="px-4 py-3 border-b border-slate-100 last:border-0 flex justify-between gap-3">
+                <li key={l.id || i} className="px-4 py-2.5 border-t border-slate-100 flex justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-sm font-semibold text-slate-800 truncate">{l.name}</div>
+                    <div className="text-sm font-medium text-slate-900 truncate">{l.name}</div>
                     {l.company ? <div className="text-xs text-slate-500 truncate">{l.company}</div> : null}
                   </div>
-                  <div className="text-right shrink-0">
-                    <div className="text-[11px] uppercase font-semibold text-slate-500">{l.status}</div>
-                    <div className="text-xs text-slate-400">{ago(l.created_at, now)}</div>
+                  <div className="text-right shrink-0 text-xs">
+                    <div className="text-slate-600 capitalize">{l.status}</div>
+                    <div className="text-slate-400">{ago(l.created_at, now)}</div>
                   </div>
                 </li>
               ))}
             </ul>
           ) : (
-            <Empty label="No ad leads in this period." />
+            <Empty label="No ad leads in this period. Each Lead Ad form filled on Facebook or Instagram becomes a lead in Sales." />
           )}
-          <div className="px-4 py-3 border-t border-slate-100 text-xs text-slate-500">
-            Every Lead Ad form becomes a new lead in{" "}
-            <Link to="/app/leads" className="text-red-600 font-semibold hover:underline">Sales → Leads</Link>, ready for the sales team.
-          </div>
-        </Card>
+        </Section>
       </div>
+
+      <Section
+        title="Recent posts"
+        aside={
+          <span className="inline-flex rounded-sm border border-slate-200 overflow-hidden">
+            {[["instagram", "Instagram"], ["facebook", "Facebook"]].map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setPostTab(k)}
+                aria-pressed={postTab === k}
+                className={`text-xs px-2.5 py-1 ${postTab === k ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-50"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </span>
+        }
+      >
+        {postTab === "instagram"
+          ? (ig.connected ? <PostList posts={ig.posts} color={IG} empty="No posts found" /> : <NotConnected label="Instagram" />)
+          : (fb.connected ? <PostList posts={fb.posts} color={FB} empty="No posts found" /> : <NotConnected label="The Facebook Page" />)}
+      </Section>
 
       {canManage && (fb.unavailable?.length || ig.unavailable?.length) && !data?.sample ? (
         <details className="mt-4 text-xs text-slate-500">

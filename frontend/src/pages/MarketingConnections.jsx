@@ -54,8 +54,8 @@ export default function MarketingConnections() {
     <div data-testid="marketing-connections">
       <PageHeader
         overline="Marketing"
-        title="Meta Connections"
-        subtitle="Facebook Page, Instagram and WhatsApp Business: what is connected and what is still to do."
+        title="Meta connections"
+        subtitle="What's connected for the Facebook Page, Instagram and WhatsApp Business, and what's left to do."
         actions={<Button variant="outline" className="rounded-sm" onClick={load}><RefreshCw className="w-4 h-4 mr-1" /> Check again</Button>}
       />
 
@@ -65,7 +65,7 @@ export default function MarketingConnections() {
 
       <div className="grid lg:grid-cols-3 gap-4 mb-6">
         <Card className="p-4">
-          <div className="flex items-center gap-2 font-semibold text-slate-800 mb-2"><Facebook className="w-5 h-5 text-[#1877F2]" /> Facebook Page</div>
+          <div className="flex items-center gap-2 text-[15px] font-semibold text-slate-900 mb-2"><Facebook className="w-5 h-5 text-[#1877F2]" /> Facebook Page</div>
           <ul>
             <Row ok={s?.token_set}>{s?.token_set ? "Access token is set on the server" : "Access token not set on the server yet"}</Row>
             <Row ok={!!s?.page}>{s?.page ? <>Reading <b>{s.page.name}</b></> : "No Page found yet"}</Row>
@@ -82,7 +82,7 @@ export default function MarketingConnections() {
         </Card>
 
         <Card className="p-4">
-          <div className="flex items-center gap-2 font-semibold text-slate-800 mb-2"><Instagram className="w-5 h-5 text-[#C13584]" /> Instagram</div>
+          <div className="flex items-center gap-2 text-[15px] font-semibold text-slate-900 mb-2"><Instagram className="w-5 h-5 text-[#C13584]" /> Instagram</div>
           <ul>
             <Row ok={!!s?.instagram}>{s?.instagram ? <>Reading <b>@{s.instagram.username}</b></> : "No Instagram professional account linked to the Page yet"}</Row>
             <Row ok={!!s?.last_event?.instagram}>{s?.last_event?.instagram ? `Last comment or mention ${ago(s.last_event.instagram)}` : "No live event received yet"}</Row>
@@ -91,20 +91,21 @@ export default function MarketingConnections() {
         </Card>
 
         <Card className="p-4">
-          <div className="flex items-center gap-2 font-semibold text-slate-800 mb-2"><MessageCircle className="w-5 h-5 text-[#25D366]" /> WhatsApp Business</div>
+          <div className="flex items-center gap-2 text-[15px] font-semibold text-slate-900 mb-2"><MessageCircle className="w-5 h-5 text-[#25D366]" /> WhatsApp Business</div>
           <ul>
             <Row ok={!!s?.whatsapp?.waba_id}>{s?.whatsapp?.waba_id ? "WhatsApp Business account linked" : "WhatsApp Business account id not saved"}</Row>
             <Row ok={s?.whatsapp?.app_secret_set} warn={!s?.whatsapp?.app_secret_set}>{s?.whatsapp?.app_secret_set ? "Incoming events are signature-checked" : "App Secret not saved, so events are not signature-checked"}</Row>
             <Row ok={!!s?.last_event?.whatsapp}>{s?.last_event?.whatsapp ? `Last chat event ${ago(s.last_event.whatsapp)}` : "No chat event counted yet"}</Row>
           </ul>
           {user?.role === "admin" ? (
-            <p className="text-xs text-slate-500 mt-3">Callback URL and App Secret: <Link to="/app/webhooks" className="text-red-600 font-semibold hover:underline">Integrations / Webhooks</Link>. Subscribe the <b>messages</b> field so customer chats are counted.</p>
+            <p className="text-xs text-slate-500 mt-3">Callback URL and App Secret: <Link to="/app/webhooks" className="text-red-700 hover:underline">Integrations, Webhooks</Link>. Subscribe the <b>messages</b> field so customer chats are counted.</p>
           ) : null}
         </Card>
       </div>
 
       <Card className="p-5">
-        <div className="font-semibold text-slate-800 mb-2">Steps on Meta's side (done once, by the business owner)</div>
+        <h2 className="text-[15px] font-semibold text-slate-900">Steps on Meta's side</h2>
+        <p className="text-sm text-slate-500 mb-3">Done once, by the business owner.</p>
         <ol className="list-decimal pl-5 space-y-1.5 text-sm text-slate-700">
           <li>In Meta Business Settings, make sure the Facebook Page, the Instagram professional account and the WhatsApp account are all owned by the Denplex business portfolio, and the Instagram account is linked to the Page.</li>
           <li>In the same Meta app the ERP already uses for WhatsApp, add the permissions for Pages, Instagram insights and Lead Ads (pages_show_list, pages_read_engagement, read_insights, pages_manage_metadata, instagram_basic, instagram_manage_insights, instagram_manage_comments, leads_retrieval).</li>

@@ -5,7 +5,7 @@ import { money } from "@/lib/currency";
 export const PageHeader = ({ overline, title, subtitle, actions }) => (
   <div className="flex items-start justify-between gap-4 flex-wrap mb-6">
     <div>
-      {overline && <div className="text-xs font-semibold uppercase tracking-[0.2em] text-red-600">{overline}</div>}
+      {overline && <div className="text-sm text-slate-500">{overline}</div>}
       <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 mt-1">{title}</h1>
       {subtitle && <p className="text-sm text-slate-600 mt-1">{subtitle}</p>}
     </div>
@@ -19,7 +19,7 @@ export const Card = ({ className, children, ...props }) => (
 
 export const Stat = ({ label, value, hint, accent, testid }) => (
   <div className="bg-white border border-slate-200 rounded-sm p-5" data-testid={testid}>
-    <div className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">{label}</div>
+    <div className="text-sm text-slate-500">{label}</div>
     <div className={cn("font-display text-3xl font-bold mt-2", accent || "text-slate-900")}>{value}</div>
     {hint && <div className="text-xs text-slate-500 mt-1">{hint}</div>}
   </div>
