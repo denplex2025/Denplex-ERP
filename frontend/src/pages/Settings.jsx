@@ -1230,6 +1230,101 @@ function InvoiceTemplatePanel() {
   );
 }
 
+/** Render an import result as plain text, so it can be pasted somewhere instead of screenshotted.
+ *
+ *  The panel shows everything that matters, but reading it back means a screenshot per scroll —
+ *  reviewing one import used to take a dozen of them, and the sample list is exactly the part that
+ *  scrolls. Everything here is already on screen; this just makes it selectable in one piece.
+ *  Deliberately plain text, not JSON: it is meant to be read by a person in a chat window. */
+export function buildVyaparReport(results) {
+  if (!results) return "";
+  const d = results.details || results;
+  const { updates: u, ...rest } = d;
+  const money = (n) => (Number(n) || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const L = [];
+
+  L.push(results.dry_run ? "VYAPAR IMPORT — DRY RUN (nothing was written)" : "VYAPAR IMPORT — APPLIED");
+  L.push(new Date().toISOString());
+  if (results.summary) L.push(`summary: ${results.summary}`);
+  L.push("");
+
+  L.push("COUNTS");
+  Object.entries(rest).forEach(([k, v]) => {
+    if (v === null || v === undefined) return;
+    if (Array.isArray(v)) { if (v.length) L.push(`  ${k}: ${JSON.stringify(v)}`); return; }
+    if (typeof v === "object") return;
+    L.push(`  ${k}: ${v}`);
+  });
+
+  if (u) {
+    L.push("");
+    L.push(`EXISTING RECORDS — ${u.enabled && !results.dry_run ? "updated" : "preview"}`);
+    L.push(`  already in ERP : ${u.existing_seen}`);
+    L.push(`  would change   : ${u.changed}`);
+    L.push(`  unchanged      : ${u.unchanged}`);
+    L.push(`  brand new      : ${u.new}`);
+
+    if (Math.abs(Number(u.outstanding_delta) || 0) > 0.01) {
+      L.push("");
+      L.push("OUTSTANDING ON THE AFFECTED RECORDS");
+      L.push(`  Rs ${money(u.outstanding_before)} -> Rs ${money(u.outstanding_after)}  (${Number(u.outstanding_delta) < 0 ? "-" : "+"}Rs ${money(Math.abs(u.outstanding_delta))})`);
+      Object.entries(u.by_collection || {}).forEach(([c, v]) => {
+        const dlt = Math.abs(Number(v.outstanding_delta) || 0) > 0.01
+          ? `  outstanding ${Number(v.outstanding_delta) < 0 ? "-" : "+"}Rs ${money(Math.abs(v.outstanding_delta))}` : "";
+        L.push(`    ${c}: ${v.changed} changed${dlt}`);
+      });
+    }
+
+    const fields = Object.entries(u.by_field || {}).sort((a, b) => b[1] - a[1]);
+    if (fields.length) {
+      L.push("");
+      L.push(`FIELDS AFFECTED: ${fields.map(([f, n]) => `${f} x${n}`).join(", ")}`);
+    }
+
+    if (u.vanished_count > 0) {
+      L.push("");
+      L.push(`NOT IN THIS BACKUP — flagged, never deleted: ${u.vanished_count}`);
+      (u.vanished_samples || []).forEach((v) =>
+        L.push(`    ${v.code} · ${v.party} · ${String(v.date || "").slice(0, 10)} · Rs ${money(v.total)}`));
+    }
+
+    const s = u.samples || [];
+    if (s.length) {
+      L.push("");
+      L.push(`SAMPLE CHANGES (${s.length}${u.changed > s.length ? ` of ${u.changed}` : ""})`);
+      s.forEach((x) => {
+        L.push(`  ${x.code} · ${x.party} · ${String(x.date || "").slice(0, 10)}`);
+        Object.entries(x.fields || {}).forEach(([f, v]) => L.push(`      ${f}: ${v.from} -> ${v.to}`));
+      });
+    }
+  }
+  return L.join("\n");
+}
+
+/** Clipboard write with a fallback. navigator.clipboard needs a secure context and permission;
+ *  if either is missing it rejects, and a copy button that silently does nothing is worse than
+ *  no button at all. */
+async function copyReportText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
 function VyaparImportPanel() {
   const [busy, setBusy] = useState(false);
   const [analysis, setAnalysis] = useState(null);
@@ -1469,7 +1564,26 @@ function VyaparImportPanel() {
           return (
             <>
               <div className="mt-4 border border-emerald-200 p-4 bg-emerald-50 rounded-sm text-sm" data-testid="vyapar-results">
-                <div className="font-semibold text-emerald-800 mb-2">Import complete</div>
+                <div className="flex items-center justify-between mb-2 gap-2">
+                  <div className="font-semibold text-emerald-800">
+                    {results.dry_run ? "Dry run complete — nothing was written" : "Import complete"}
+                  </div>
+                  {/* Copies the WHOLE result — counts, outstanding, fields and every sample row —
+                      not just this panel. Reviewing an import by screenshot took a dozen of them. */}
+                  <Button
+                    type="button" variant="outline" size="sm"
+                    className="rounded-sm h-7 text-xs shrink-0"
+                    data-testid="copy-vyapar-report"
+                    onClick={async () => {
+                      const text = buildVyaparReport(results);
+                      const ok = await copyReportText(text);
+                      ok ? toast.success(`Copied — ${text.split("\n").length} lines`)
+                         : toast.error("Could not reach the clipboard. Select the text and copy manually.");
+                    }}
+                  >
+                    <Copy className="h-3.5 w-3.5 mr-1" /> Copy full report
+                  </Button>
+                </div>
                 <pre className="text-xs whitespace-pre-wrap text-slate-700">{JSON.stringify(rest, null, 2)}</pre>
               </div>
 
