@@ -25,9 +25,9 @@ export default function Marketing() {
   return (
     <CrudPage
       testid="marketing-page"
-      overline="Growth"
-      title="Marketing & Social"
-      subtitle="Plan, draft and track posts across WhatsApp, Instagram, LinkedIn and more. Hook to APIs later."
+      overline="Marketing"
+      title="Content Plan"
+      subtitle="Plan, draft and track posts across WhatsApp, Instagram, LinkedIn and more. Live numbers are on the Marketing Dashboard."
       endpoint="/campaigns"
       fields={fields}
       columns={cols}

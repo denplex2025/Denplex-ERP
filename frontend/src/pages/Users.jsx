@@ -10,7 +10,7 @@ import { PageHeader, Card, Th, Td, Empty, fmtDate } from "@/components/erp/Primi
 import { Plus, Pencil, Trash2, KeyRound } from "lucide-react";
 import { toast } from "sonner";
 
-const ROLES = ["admin","manager","production","qc","accountant","ca","sales","design","employee"];
+const ROLES = ["admin","manager","production","qc","accountant","ca","sales","marketing","design","employee"];
 const UNITS = ["Unit 1","Unit 2","Unit 3","Unit 4"];
 
 // Shared module keys — used by BOTH the mobile menu (MobileMenu.jsx GROUPS) and the desktop
