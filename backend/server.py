@@ -17738,6 +17738,10 @@ app.add_middleware(
 )
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+# httpx logs every request URL at INFO, and Graph API URLs carry access tokens and the
+# app secret as query parameters. Keep those keys out of the Railway logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
