@@ -13397,21 +13397,30 @@ async def test_email_account(acct_id: str, user=Depends(require_roles("admin")))
     if not a:
         raise HTTPException(404, "Not found")
     pw = _dec(a.get("encrypted_password", ""))
-    err = ""
-    ok = True
+    # Test both ways in, each on its own, like adding the account does. Railway's Hobby plan blocks
+    # outgoing SMTP ("Network is unreachable"), which used to fail the whole test before reading
+    # the inbox was even tried, though reading (IndiaMART, POs, payments) works fine.
+    smtp_err = imap_err = ""
     try:
         await asyncio.to_thread(_smtp_test, a["smtp_host"], a["smtp_port"], a["email"], pw)
+    except smtplib.SMTPAuthenticationError as e:
+        smtp_err = f"Sending: login refused ({e.smtp_code}). {_app_pw_hint(_autodetect(a['email'])['label'])}"
     except Exception as e:
-        ok = False
-        err = f"SMTP: {e}"
-    if ok:
-        try:
-            m = await asyncio.to_thread(_imap_open, a["imap_host"], a["imap_port"], a["email"], pw)
-            await asyncio.to_thread(m.logout)
-        except Exception as e:
-            err = f"IMAP: {e}"  # don't flip ok; send still works
+        smtp_err = ("Sending isn't possible from the server: its host blocks outgoing mail."
+                    if "unreachable" in str(e).lower() or isinstance(e, OSError) else f"Sending: {e}")
+    try:
+        m = await asyncio.to_thread(_imap_open, a["imap_host"], a["imap_port"], a["email"], pw)
+        await asyncio.to_thread(m.logout)
+    except imaplib.IMAP4.error:
+        imap_err = "Reading: login refused. Check the app password."
+    except Exception as e:
+        imap_err = f"Reading: {e}"
+    ok = not (smtp_err and imap_err)
+    err = " ".join(x for x in (imap_err, smtp_err) if x)
     await _record_test(user["id"], acct_id, ok, err)
-    return {"ok": ok, "error": err}
+    await db.email_accounts.update_one({"id": acct_id, "user_id": user["id"]},
+                                       {"$set": {"can_send": not smtp_err, "can_read": not imap_err}})
+    return {"ok": ok, "error": err, "can_send": not smtp_err, "can_read": not imap_err}
 
 async def _pick_account(user_id: str, account_id: str = "") -> Dict[str, Any]:
     if account_id:
