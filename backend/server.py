@@ -12611,20 +12611,32 @@ async def add_email_account(payload: EmailAccountIn, user=Depends(require_roles(
     if not pw:
         raise HTTPException(400, "App password required")
     label = preset["label"]
-    # Test SMTP login synchronously before persisting (fail fast with a helpful message)
+    # Test both ways in. Reading the inbox (IMAP) is what lead capture needs; sending (SMTP) is what
+    # outgoing mail needs. Railway's Hobby plan blocks outgoing SMTP ports ("Network is unreachable"),
+    # so a mailbox that can be read is saved even when sending is blocked, with a warning.
+    smtp_err, smtp_auth_failed = "", False
     try:
         await asyncio.to_thread(_smtp_test, smtp_host, smtp_port, str(payload.email), pw)
     except smtplib.SMTPAuthenticationError as e:
-        raise HTTPException(400, f"SMTP login failed ({e.smtp_code}). {_app_pw_hint(label)}")
+        smtp_auth_failed = True
+        smtp_err = f"SMTP login failed ({e.smtp_code}). {_app_pw_hint(label)}"
     except Exception as e:
-        raise HTTPException(400, f"SMTP test failed: {e}")
-    # Quick IMAP test (non-fatal — if IMAP is blocked we'll still allow sending)
+        smtp_err = f"SMTP test failed: {e}"
     imap_err = ""
     try:
         m = await asyncio.to_thread(_imap_open, imap_host, imap_port, str(payload.email), pw)
         await asyncio.to_thread(m.logout)
+    except imaplib.IMAP4.error:
+        imap_err = f"Inbox login failed. {_app_pw_hint(label)}"
     except Exception as e:
         imap_err = f"IMAP (inbox read) failed: {e}"
+    if smtp_err and imap_err:
+        raise HTTPException(400, smtp_err if smtp_auth_failed else imap_err)
+    if smtp_err:
+        warning = ("Connected for reading mail. Sending through this mailbox isn't possible from the server right now"
+                   + (": the server's host blocks outgoing mail." if not smtp_auth_failed else f": {smtp_err}"))
+    else:
+        warning = imap_err
     # If this is the user's first account or marked default, clear others
     if payload.is_default:
         await db.email_accounts.update_many({"user_id": user["id"]}, {"$set": {"is_default": False}})
@@ -12641,11 +12653,13 @@ async def add_email_account(payload: EmailAccountIn, user=Depends(require_roles(
         "created_at": now_iso(),
         "last_test_at": now_iso(),
         "last_test_ok": True,
-        "last_test_error": imap_err,
+        "last_test_error": warning[:300],
+        "can_send": not smtp_err,
+        "can_read": not imap_err,
     }
     await db.email_accounts.insert_one(doc)
     await write_audit(user["name"], "email_account_added", "email_account", doc["id"], {"email": doc["email"]})
-    return {**_account_public(doc), "imap_warning": (imap_err or None)}
+    return {**_account_public(doc), "imap_warning": (warning or None)}
 
 @api.get("/email/accounts")
 async def list_email_accounts(user=Depends(get_current_user)):
