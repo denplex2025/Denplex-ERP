@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { PageHeader, Card } from "@/components/erp/Primitives";
 import MetaSettings from "@/components/erp/MetaSettings";
 import MarketplaceSettings from "@/components/erp/MarketplaceSettings";
+import MailDocsSettings from "@/components/erp/MailDocsSettings";
 import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database } from "lucide-react";
 import { toast } from "sonner";
 import { CURRENCIES, money, getCurrency, setCurrency } from "@/lib/currency";
@@ -32,7 +33,7 @@ const DOC_INK_PRESETS = [
 ];
 
 export default function Settings() {
-  const [tab, setTab] = useState("company");
+  const [tab, setTab] = useState(() => new URLSearchParams(window.location.search).get("tab") || "company");
   const [currency, setCur] = useState(() => getCurrency().code);
   const [theme, setThm] = useState(() => getTheme());
   const [s, setS] = useState({});
@@ -172,6 +173,7 @@ export default function Settings() {
           <TabsTrigger value="vyapar" className="rounded-sm" data-testid="tab-vyapar">Vyapar Import</TabsTrigger>
           <TabsTrigger value="twilio" className="rounded-sm" data-testid="tab-twilio">Twilio WhatsApp</TabsTrigger>
           <TabsTrigger value="marketplaces" className="rounded-sm" data-testid="tab-marketplaces">IndiaMART & TradeIndia</TabsTrigger>
+          <TabsTrigger value="mail-docs" className="rounded-sm" data-testid="tab-mail-docs">POs & Payments from Email</TabsTrigger>
           <TabsTrigger value="2fa" className="rounded-sm" data-testid="tab-2fa">Security & 2FA</TabsTrigger>
         </TabsList>
 
@@ -421,6 +423,10 @@ export default function Settings() {
           </Card>
         </TabsContent>
 
+        <TabsContent value="mail-docs">
+          <MailDocsSettings />
+        </TabsContent>
+
         <TabsContent value="marketplaces">
           <MarketplaceSettings />
         </TabsContent>
@@ -526,7 +532,15 @@ function EmailAccountsPanel() {
     catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
   const test = async (a) => {
-    try { const r = await api.post(`/email/accounts/${a.id}/test`); toast[r.data?.ok ? "success" : "error"](r.data?.ok ? "Connection OK" : (r.data?.error || "Failed")); load(); }
+    try {
+      const r = await api.post(`/email/accounts/${a.id}/test`);
+      const d = r.data || {};
+      if (d.can_read && d.can_send) toast.success("Connection OK: reading and sending both work");
+      else if (d.can_read) toast.success(`Reading mail works. ${d.error || ""}`.trim());
+      else if (d.can_send) toast.warning(`Sending works, but reading doesn't. ${d.error || ""}`.trim());
+      else toast.error(d.error || "Failed");
+      load();
+    }
     catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
   const makeDefault = async (a) => {

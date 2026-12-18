@@ -64,7 +64,7 @@ const ago = (iso) => {
 
 function MarketplaceLine({ st }) {
   if (!st) return null;
-  const on = ["indiamart", "tradeindia"].filter((k) => st[k]?.connected);
+  const on = ["indiamart", "indiamart_email", "tradeindia"].filter((k) => st[k]?.connected);
   if (!on.length) {
     return (
       <p className="text-xs text-slate-500 mb-3" data-testid="ml-status">
