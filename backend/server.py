@@ -12340,25 +12340,24 @@ async def tradeindia_webhook(payload: TradeIndiaLead, token: str = Query(...)):
 
 # ---------- Customer POs and payments received, read from a mailbox ----------
 # Parsing lives in mail_docs.py. Here: settings, the read-only IMAP read, storage, matching to
-# customers and invoices, and the actions that turn a found mail into a draft sale order or a
-# Payment-In.
+# customers and invoices, linking each PO to its customer, and turning a payment into a Payment-In.
 #
 # Settings: db.settings _id "mail_docs": account_id, account_email, enabled, interval_min,
-#   read_pos, read_payments, auto_sale_orders, auto_record_payments, skip_accounts (last 4 digits of
+#   read_pos, read_payments, auto_record_payments, skip_accounts (last 4 digits of
 #   bank accounts whose credits are not business receipts), connected_at, synced_until,
 #   last_call_at, last_ok_at, last_found, last_error, accounts_seen.
 # Found mail: db.email_docs (one row per PO mail or payment), PDFs in db.email_doc_files, and
 # message ids already looked at in db.email_docs_seen so a mail is read once.
 #
 # What happens without a person:
-#   - a readable PO from a known customer whose PO number isn't in the ERP yet becomes a DRAFT
-#     sale order (auto_sale_orders, on by default). Drafts change nothing in stock or accounts.
+#   - a PO is linked to its customer (by GSTIN, then email domain, then name) and kept with its PDF.
+#     No sale order is made: Neel asked for the POs to be linked to customers only. A PO whose
+#     customer isn't known waits for a person to pick or add the customer.
 #   - a payment is only listed. With auto_record_payments (off by default) one whose customer is
 #     certain becomes a Payment-In. Off by default because the same money may also arrive through
 #     the Vyapar import or the bank statement screen, and a payment counted twice is worse than
 #     one that waits a day for a click.
-# Mail found on the very first read (the last 30 days) is only listed, never acted on, so turning
-# this on can't flood Sale Orders with POs that were invoiced long ago.
+# Payments found on the very first read (the last 30 days) are only listed, never recorded.
 import mail_docs as _md
 
 _MD_KEY = "mail_docs"
@@ -12380,7 +12379,6 @@ def _md_public(c: Dict[str, Any]) -> Dict[str, Any]:
         "connected": connected, "account_id": c.get("account_id", ""), "account_email": c.get("account_email", ""),
         "enabled": bool(c.get("enabled", True)), "interval_min": interval,
         "read_pos": bool(c.get("read_pos", True)), "read_payments": bool(c.get("read_payments", True)),
-        "auto_sale_orders": bool(c.get("auto_sale_orders", True)),
         "auto_record_payments": bool(c.get("auto_record_payments", False)),
         "skip_accounts": c.get("skip_accounts", []), "accounts_seen": c.get("accounts_seen", []),
         "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
@@ -12599,54 +12597,19 @@ async def _md_store_file(name: str, data: bytes) -> str:
     return fid
 
 
-def _md_so_lines(po: Dict[str, Any]) -> List[Dict[str, Any]]:
-    return [{k: ln.get(k) for k in ("description", "item_code", "hsn", "qty", "unit", "rate",
-                                    "discount_pct", "discount_amount", "gst_rate")} for ln in po.get("lines") or []]
-
-
-async def _md_existing_po(customer_id: str, po_number: str) -> Optional[Dict[str, Any]]:
-    """A sale order or invoice that already carries this PO number for this customer."""
+async def _md_po_on_file(customer_id: str, po_number: str) -> Dict[str, str]:
+    """Where this customer's PO number already shows in the ERP (a sale order or an invoice), for
+    the list to show. Nothing is changed."""
+    out: Dict[str, str] = {}
     if not po_number:
-        return None
-    so = await db.sale_orders.find_one({"customer_id": customer_id, "po_number": po_number}, {"_id": 0, "id": 1, "code": 1, "status": 1, "source": 1})
+        return out
+    so = await db.sale_orders.find_one({"customer_id": customer_id, "po_number": po_number}, {"_id": 0, "code": 1})
     if so:
-        return {"type": "sale_order", **so}
-    inv = await db.invoices.find_one({"customer_id": customer_id, "po_number": po_number}, {"_id": 0, "id": 1, "code": 1})
+        out["on_sale_order_code"] = so.get("code", "")
+    inv = await db.invoices.find_one({"customer_id": customer_id, "po_number": po_number}, {"_id": 0, "code": 1})
     if inv:
-        return {"type": "invoice", **inv}
-    return None
-
-
-async def _md_make_sale_order(d: Dict[str, Any], customer: Dict[str, Any], by: str) -> Dict[str, Any]:
-    po = d.get("po") or {}
-    own = await _md_own()
-    cg = (customer.get("gstin") or po.get("buyer_gstin") or "").upper()
-    interstate = bool(cg and own["gstin"] and cg[:2] != own["gstin"][:2])
-    deliveries = sorted(x.get("delivery_date") for x in po.get("lines") or [] if x.get("delivery_date"))
-    charges = []
-    if po.get("freight"):
-        charges.append({"name": "Freight", "amount": po["freight"], "pct": 0, "gst_rate": po.get("gst_rate") or 18.0})
-    if po.get("packing_forwarding"):
-        charges.append({"name": "Packing & Forwarding", "amount": po["packing_forwarding"], "pct": 0, "gst_rate": po.get("gst_rate") or 18.0})
-    notes = [f"Made from {d.get('from_email', '')}'s email \"{d.get('subject', '')}\" received {str(d.get('received_at', ''))[:10]}."]
-    if po.get("payment_terms"):
-        notes.append(f"Payment terms: {po['payment_terms']}.")
-    if po.get("total"):
-        notes.append(f"Total on the customer's PO: Rs. {po['total']:,.2f}.")
-    so = SaleOrder(customer_id=customer["id"], customer_name=customer.get("name", ""), customer_gstin=cg,
-                   date=po.get("po_date") or str(d.get("received_at", ""))[:10] or now_iso()[:10],
-                   delivery_date=deliveries[0] if deliveries else "", po_number=po.get("po_number", ""),
-                   reference=f"Customer PO {po.get('po_number', '')}".strip(), is_interstate=interstate,
-                   lines=[POLine(**ln) for ln in _md_so_lines(po)],
-                   extra_charges=[ExtraCharge(**c) for c in charges], status="draft", notes=" ".join(notes))
-    doc = so.model_dump()
-    doc["code"] = await gen_code("SO", "sale_order")
-    doc.update(_doc_totals_with_gst(doc["lines"], interstate, 0, 0, doc.get("extra_charges"), 0))
-    doc.update({"source": "email", "email_doc_id": d["id"], "po_date": po.get("po_date", ""),
-                "po_file_id": d.get("file_id", ""), "po_stated_total": po.get("total")})
-    await db.sale_orders.insert_one(doc)
-    await write_audit(by, "sale_order_from_email", "sale_order", doc["id"], {"po": po.get("po_number"), "customer": customer.get("name")})
-    return doc
+        out["on_invoice_code"] = inv.get("code", "")
+    return out
 
 
 async def _md_record_payment(d: Dict[str, Any], party_id: str, party_name: str,
@@ -12757,30 +12720,21 @@ async def _md_handle(found: Dict[str, Any], cfg: Dict[str, Any], mailbox: str, a
     po = found["po"]
     fid = await _md_store_file(found.get("pdf_name", ""), found.get("pdf_bytes") or b"")
     cust, how = await _md_match_po_customer(po, found.get("from_email", ""), custs)
-    doc = {"id": new_id(), "kind": "customer_po", "status": "needs_review", **base, "mailbox": mailbox,
-           "message_ids": [found["message_id"]], "po": po, "readable": bool(found.get("readable")),
+    doc = {"id": new_id(), "kind": "customer_po", "status": "linked" if cust else "needs_review", **base,
+           "mailbox": mailbox, "message_ids": [found["message_id"]], "po": po, "readable": bool(found.get("readable")),
            "file_id": fid, "pdf_name": found.get("pdf_name", ""),
            "customer_id": cust["id"] if cust else "", "customer_name": cust.get("name", "") if cust else "",
-           "match_reason": how, "found_on_first_read": not act, "created_at": now, "updated_at": now}
+           "match_reason": how, "done_by": "automatic" if cust else "", "found_on_first_read": not act,
+           "created_at": now, "updated_at": now}
     if cust and po.get("po_number"):
-        prior = await _md_existing_po(cust["id"], po["po_number"])
-        if prior:
-            if prior["type"] == "sale_order" and prior.get("source") == "email" and prior.get("status") == "draft" \
-                    and doc["readable"] and act:
-                # A revised PO (rate or quantity changed after we asked): refresh our own draft.
-                own = await _md_own()
-                so = await db.sale_orders.find_one({"id": prior["id"]}, {"_id": 0})
-                lines = [POLine(**ln).model_dump() for ln in _md_so_lines(po)]
-                tot = _doc_totals_with_gst(lines, so.get("is_interstate", False), so.get("round_off", 0), 0, so.get("extra_charges"), 0)
-                await db.sale_orders.update_one({"id": prior["id"]}, {"$set": {
-                    "lines": lines, **tot, "po_file_id": fid, "po_stated_total": po.get("total"),
-                    "notes": (so.get("notes") or "") + f" Updated from the revised PO received {str(found.get('received_at', ''))[:10]}."}})
-                doc.update({"status": "sale_order_updated", "sale_order_id": prior["id"], "sale_order_code": prior.get("code", "")})
-            else:
-                doc.update({"status": "already_in_erp", f"{prior['type']}_id": prior["id"], f"{prior['type']}_code": prior.get("code", "")})
-    if doc["status"] == "needs_review" and act and cfg.get("auto_sale_orders", True) and cust and doc["readable"] and po.get("po_number"):
-        so = await _md_make_sale_order(doc, cust, "email (automatic)")
-        doc.update({"status": "sale_order_created", "sale_order_id": so["id"], "sale_order_code": so["code"], "done_by": "automatic"})
+        doc.update(await _md_po_on_file(cust["id"], po["po_number"]))
+    if po.get("po_number"):
+        # A revised PO (rate or quantity changed after we asked) comes as a second mail: say so.
+        prev = await db.email_docs.find_one({"kind": "customer_po", "po.po_number": po["po_number"],
+                                             "customer_id": doc["customer_id"] or {"$exists": True}},
+                                            {"_id": 0, "id": 1}, sort=[("received_at", -1)])
+        if prev:
+            doc["revision_of"] = prev["id"]
     await db.email_docs.insert_one(doc)
     return doc["status"]
 
@@ -12809,7 +12763,7 @@ async def _md_run(by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str
     seen = {r["mid"] for r in seen_rows}
     async for r in db.email_docs.find({"mailbox": a["email"]}, {"_id": 0, "message_ids": 1}):
         seen.update(r.get("message_ids") or [])
-    result: Dict[str, Any] = {"ok": False, "found": 0, "sale_orders": 0, "payments": 0}
+    result: Dict[str, Any] = {"ok": False, "found": 0, "linked": 0, "payments": 0}
     upd: Dict[str, Any] = {}
     try:
         raws = await asyncio.to_thread(_md_fetch_sync, a["imap_host"], a["imap_port"], a["email"], pw, since, seen,
@@ -12832,7 +12786,7 @@ async def _md_run(by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str
                 st = await _md_handle(f, cfg, a["email"], act)
                 if st:
                     found += 1
-                    result["sale_orders"] += st == "sale_order_created"
+                    result["linked"] += st == "linked"
                     result["payments"] += st == "recorded"
             else:
                 try:
@@ -12852,7 +12806,7 @@ async def _md_run(by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str
         result["message"] = upd["last_error"]
     await db.settings.update_one({"_id": _MD_KEY}, {"$set": upd})
     if by != "auto":
-        await write_audit(by, "mail_docs_read", "email_docs", None, {k: result.get(k) for k in ("found", "sale_orders", "payments", "ok")})
+        await write_audit(by, "mail_docs_read", "email_docs", None, {k: result.get(k) for k in ("found", "linked", "payments", "ok")})
     result["status"] = _md_public(await _md_cfg())
     return result
 
@@ -12893,7 +12847,6 @@ class MailDocsSettingsIn(BaseModel):
     interval_min: Optional[int] = None
     read_pos: Optional[bool] = None
     read_payments: Optional[bool] = None
-    auto_sale_orders: Optional[bool] = None
     auto_record_payments: Optional[bool] = None
     skip_accounts: Optional[List[str]] = None
 
@@ -12915,7 +12868,7 @@ async def put_mail_docs_settings(body: MailDocsSettingsIn, user=Depends(require_
         upd.update({"account_id": body.account_id, "account_email": acct["email"], "connected_at": now_iso(),
                     "connected_by": user["name"], "synced_until": "", "last_call_at": "", "last_error": ""})
         new_box = True
-    for f in ("enabled", "read_pos", "read_payments", "auto_sale_orders", "auto_record_payments"):
+    for f in ("enabled", "read_pos", "read_payments", "auto_record_payments"):
         v = getattr(body, f)
         if v is not None:
             upd[f] = bool(v)
@@ -12943,9 +12896,11 @@ _MD_READ_ROLES = ("admin", "manager", "sales", "accountant")
 
 
 @api.get("/email-docs")
-async def list_email_docs(kind: str = Query("all"), status: str = Query("all"),
+async def list_email_docs(kind: str = Query("all"), status: str = Query("all"), customer_id: str = Query(""),
                           user=Depends(require_roles(*_MD_READ_ROLES))):
     q: Dict[str, Any] = {}
+    if customer_id:
+        q["customer_id"] = customer_id
     if kind in ("customer_po", "payment"):
         q["kind"] = kind
     if status == "open":
@@ -12959,7 +12914,7 @@ async def list_email_docs(kind: str = Query("all"), status: str = Query("all"),
     cfg = _md_public(await _md_cfg())
     return {"rows": rows, "open": counts,
             "status": {k: cfg[k] for k in ("connected", "account_email", "enabled", "last_ok_at", "last_error",
-                                            "next_check_at", "auto_sale_orders", "auto_record_payments")}}
+                                            "next_check_at", "auto_record_payments")}}
 
 
 @api.post("/email-docs/check")
@@ -12988,37 +12943,38 @@ class EmailDocActionIn(BaseModel):
     allocations: Optional[List[PaymentAllocation]] = None
 
 
-@api.post("/email-docs/{did}/sale-order")
-async def email_doc_sale_order(did: str, body: EmailDocActionIn, user=Depends(require_roles("admin", "manager", "sales"))):
+@api.post("/email-docs/{did}/link")
+async def email_doc_link_customer(did: str, body: EmailDocActionIn, user=Depends(require_roles("admin", "manager", "sales", "accountant"))):
+    """Link a PO to the customer it came from: one picked from Customers, or a new customer made
+    from the PO's buyer name and GSTIN. Also how a wrong automatic link is corrected."""
     d = await db.email_docs.find_one({"id": did, "kind": "customer_po"}, {"_id": 0})
     if not d:
         raise HTTPException(404, "PO not found")
-    if d.get("sale_order_id"):
-        raise HTTPException(409, f"Sale order {d.get('sale_order_code', '')} was already made from this PO.")
     po = d.get("po") or {}
     if body.create_customer:
         name = po.get("buyer_name") or d.get("from_name") or ""
         if not name:
             raise HTTPException(400, "The PO doesn't name the buyer. Pick the customer instead.")
-        c = Customer(name=name, gstin=po.get("buyer_gstin", ""), email=d.get("from_email", ""),
+        g = (po.get("buyer_gstin") or "").upper()
+        if g and await db.customers.find_one({"gstin": g}, {"_id": 1}):
+            raise HTTPException(409, f"A customer with GSTIN {g} is already in Customers. Pick it instead.")
+        c = Customer(name=name, gstin=g, email=d.get("from_email", ""),
                      contact_person=d.get("from_name", ""), customer_type="repeat")
         cust = c.model_dump()
         cust["code"] = await gen_code("CUST", "customer")
         await db.customers.insert_one(cust)
         await write_audit(user["name"], "customer_from_email_po", "customer", cust["id"], {"name": name})
     else:
-        cust = await db.customers.find_one({"id": body.customer_id or d.get("customer_id")}, {"_id": 0})
+        cust = await db.customers.find_one({"id": body.customer_id}, {"_id": 0})
         if not cust:
             raise HTTPException(400, "Pick the customer this PO is from.")
-    prior = await _md_existing_po(cust["id"], po.get("po_number", ""))
-    if prior:
-        raise HTTPException(409, f"PO {po.get('po_number')} is already on {prior['type'].replace('_', ' ')} {prior.get('code', '')}.")
-    so = await _md_make_sale_order(d, cust, user["name"])
-    await db.email_docs.update_one({"id": did}, {"$set": {"status": "sale_order_created", "sale_order_id": so["id"],
-                                                         "sale_order_code": so["code"], "customer_id": cust["id"],
-                                                         "customer_name": cust.get("name", ""), "done_by": user["name"],
-                                                         "updated_at": now_iso()}})
-    return {"ok": True, "sale_order_id": so["id"], "sale_order_code": so["code"], "lines": len(so.get("lines") or [])}
+    upd = {"status": "linked", "customer_id": cust["id"], "customer_name": cust.get("name", ""),
+           "match_reason": "picked by " + user["name"], "done_by": user["name"], "updated_at": now_iso(),
+           "on_sale_order_code": "", "on_invoice_code": ""}
+    upd.update(await _md_po_on_file(cust["id"], po.get("po_number", "")))
+    await db.email_docs.update_one({"id": did}, {"$set": upd})
+    await write_audit(user["name"], "email_po_linked", "email_doc", did, {"po": po.get("po_number"), "customer": cust.get("name")})
+    return {"ok": True, "customer_id": cust["id"], "customer_name": cust.get("name", "")}
 
 
 @api.get("/email-docs/{did}/payment-options")
@@ -13069,15 +13025,16 @@ async def email_doc_record_payment(did: str, body: EmailDocActionIn, user=Depend
 
 @api.post("/email-docs/{did}/ignore")
 async def email_doc_ignore(did: str, undo: bool = Query(False), user=Depends(require_roles(*_MD_READ_ROLES))):
-    d = await db.email_docs.find_one({"id": did}, {"_id": 0, "status": 1})
+    d = await db.email_docs.find_one({"id": did}, {"_id": 0, "status": 1, "kind": 1, "customer_id": 1})
     if not d:
         raise HTTPException(404, "Not found")
     if undo:
         if d["status"] != "ignored":
             raise HTTPException(400, "Only an ignored row can be brought back.")
-        await db.email_docs.update_one({"id": did}, {"$set": {"status": "needs_review", "updated_at": now_iso()}})
+        back = "linked" if d.get("kind") == "customer_po" and d.get("customer_id") else "needs_review"
+        await db.email_docs.update_one({"id": did}, {"$set": {"status": back, "updated_at": now_iso()}})
     else:
-        if d["status"] != "needs_review":
+        if d["status"] not in ("needs_review", "linked"):
             raise HTTPException(400, "This one is already done.")
         await db.email_docs.update_one({"id": did}, {"$set": {"status": "ignored", "done_by": user["name"], "updated_at": now_iso()}})
     return {"ok": True}

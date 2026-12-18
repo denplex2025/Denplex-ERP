@@ -106,8 +106,8 @@ export default function MailDocsSettings() {
               ) : <span className="text-xs text-slate-500">Off</span>}
             </div>
             <p className="text-sm text-slate-600 mt-1">
-              The ERP reads purchase orders your customers email (the PDF: PO number, date, items, rates and GST) and
-              money received (bank credit alerts and customers' payment advices). Each one shows up on{" "}
+              The ERP reads purchase orders your customers email (the PDF: PO number, date, items, rates and GST),
+              links each to its customer, and reads money received (bank credit alerts and customers' payment advices). Each one shows up on{" "}
               <Link to="/app/email-docs" className="underline text-slate-800">Sales, POs & Payments from Email</Link>. Nothing in the mailbox
               is changed or marked as read.
             </p>
@@ -167,8 +167,7 @@ export default function MailDocsSettings() {
                   {busy === "save" ? "Reading the last 30 days…" : "Start reading"}
                 </Button>
                 <p className="text-xs text-slate-500 w-full">
-                  The first read lists the last 30 days for you to look over and changes nothing else. From then on,
-                  new mail is handled as set below.
+                  The first read lists the last 30 days. Payments found then are never recorded on their own.
                 </p>
               </div>
             )}
@@ -180,12 +179,10 @@ export default function MailDocsSettings() {
         <Card className="p-6">
           <h3 className="text-[15px] font-semibold text-slate-900">What to do with what it finds</h3>
           <div className="mt-2 divide-y divide-slate-100">
-            <Toggle label="Read customer purchase orders" checked={st.read_pos} disabled={!!busy}
+            <Toggle label="Read customer purchase orders"
+              hint="Each PO is linked to its customer (by GSTIN, then email, then name) and kept with its PDF. No sale order is made. A PO from a buyer not in Customers waits for you to pick or add the customer."
+              checked={st.read_pos} disabled={!!busy}
               onChange={(v) => save({ read_pos: v }, "t1")} testid="mail-docs-read-pos" />
-            <Toggle label="Make a draft sale order for each new PO"
-              hint="Only when the PO's PDF could be read, the customer is already in Customers (matched by GSTIN) and the PO number isn't on a sale order or invoice yet. A draft changes nothing in stock or accounts; you confirm it."
-              checked={st.auto_sale_orders} disabled={!!busy || !st.read_pos}
-              onChange={(v) => save({ auto_sale_orders: v }, "t2")} testid="mail-docs-auto-so" />
             <Toggle label="Read payments received" checked={st.read_payments} disabled={!!busy}
               onChange={(v) => save({ read_payments: v }, "t3")} testid="mail-docs-read-pay" />
             <Toggle label="Record payments in Payment-In on their own"

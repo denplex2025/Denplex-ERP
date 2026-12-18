@@ -9,8 +9,9 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { RefreshCw, FileText } from "lucide-react";
 
 // Sales > POs & Payments from Email: customer POs and payments the ERP found in the mailbox set in
-// Settings > POs & Payments from Email. A PO becomes a draft sale order; a payment becomes a
-// Payment-In against the invoices it pays. Rows that need a person sit under "Needs you".
+// Settings > POs & Payments from Email. Each PO is linked to its customer and kept with its PDF
+// (no sale order is made); a payment becomes a Payment-In against the invoices it pays. Rows that
+// need a person sit under "Needs you".
 
 const ago = (iso) => {
   if (!iso) return "";
@@ -33,15 +34,6 @@ const openPdf = async (row) => {
 
 function Done({ row }) {
   const s = row.status;
-  if (s === "sale_order_created" || s === "sale_order_updated") {
-    return (
-      <span className="text-emerald-700 text-sm">
-        {s === "sale_order_updated" ? "Revised PO, draft updated: " : "Draft sale order "}
-        <Link to="/app/docs/sale-orders" className="underline">{row.sale_order_code}</Link>
-        {row.done_by === "automatic" ? <span className="text-slate-400"> (made on its own)</span> : null}
-      </span>
-    );
-  }
   if (s === "recorded") {
     return (
       <span className="text-emerald-700 text-sm">
@@ -51,9 +43,7 @@ function Done({ row }) {
     );
   }
   if (s === "already_in_erp") {
-    const code = row.sale_order_code || row.invoice_code || row.payment_in_code || "";
-    const what = row.sale_order_code ? "sale order" : row.invoice_code ? "invoice" : "Payment-In";
-    return <span className="text-slate-500 text-sm">Already in the ERP as {what} {code}</span>;
+    return <span className="text-slate-500 text-sm">Already in the ERP as Payment-In {row.payment_in_code}</span>;
   }
   if (s === "ignored") return <span className="text-slate-400 text-sm">Ignored</span>;
   return null;
@@ -61,36 +51,54 @@ function Done({ row }) {
 
 function PoRow({ row, customers, onDone }) {
   const po = row.po || {};
-  const [cust, setCust] = useState(row.customer_id || "");
+  const [cust, setCust] = useState("");
+  const [changing, setChanging] = useState(false);
   const [busy, setBusy] = useState(false);
   const lines = po.lines || [];
-  const make = async (createCustomer) => {
+  const link = async (createCustomer) => {
     setBusy(true);
     try {
-      const r = await api.post(`/email-docs/${row.id}/sale-order`, createCustomer ? { create_customer: true } : { customer_id: cust });
-      toast.success(`Draft sale order ${r.data.sale_order_code} made with ${r.data.lines} ${r.data.lines === 1 ? "item" : "items"}`);
-      onDone();
-    } catch (e) { toast.error(e?.response?.data?.detail || "Could not make the sale order"); }
+      const r = await api.post(`/email-docs/${row.id}/link`, createCustomer ? { create_customer: true } : { customer_id: cust });
+      toast.success(`PO ${po.po_number || ""} linked to ${r.data.customer_name}`);
+      setChanging(false); setCust(""); onDone();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Could not link the PO"); }
     finally { setBusy(false); }
   };
   const ignore = async (undo) => {
     try { await api.post(`/email-docs/${row.id}/ignore${undo ? "?undo=true" : ""}`); onDone(); }
     catch (e) { toast.error(e?.response?.data?.detail || "Could not change it"); }
   };
-  const open = row.status === "needs_review";
+  const linked = row.status === "linked";
+  const ignored = row.status === "ignored";
+  const picker = (
+    <div className="flex flex-wrap items-center gap-2">
+      <select value={cust} onChange={(e) => setCust(e.target.value)} className="h-8 max-w-[12rem] rounded-sm border border-slate-300 bg-white px-1 text-xs" data-testid="ed-po-customer">
+        <option value="">Pick a customer…</option>
+        {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+      {cust ? <Button size="sm" variant="outline" className="rounded-sm" disabled={busy} onClick={() => link(false)}>Link</Button> : null}
+    </div>
+  );
   return (
     <tr className="align-top">
       <Td className="whitespace-nowrap">{fmtDate(row.received_at)}</Td>
       <Td>
-        <div className="text-slate-900 min-w-[10rem]">{row.customer_name || po.buyer_name || row.from_name || row.from_email}</div>
-        {!row.customer_id && (po.buyer_gstin || po.buyer_name) ? (
-          <div className="text-xs text-amber-700">Not in Customers yet{po.buyer_gstin ? ` · GSTIN ${po.buyer_gstin}` : ""}</div>
-        ) : null}
+        {linked ? (
+          <div className="text-slate-900 min-w-[10rem]">{row.customer_name}</div>
+        ) : (
+          <div className="min-w-[10rem]">
+            <div className="text-slate-900">{po.buyer_name || row.from_name || row.from_email}</div>
+            {!ignored ? <div className="text-xs text-amber-700">Not linked to a customer{po.buyer_gstin ? ` · GSTIN ${po.buyer_gstin}` : ""}</div> : null}
+          </div>
+        )}
         <div className="text-xs text-slate-500 truncate max-w-[16rem]" title={row.subject}>{row.subject}</div>
       </Td>
       <Td className="whitespace-nowrap">
         {po.po_number ? <div className="text-slate-900">{po.po_number}</div> : <div className="text-slate-400">—</div>}
         {po.po_date ? <div className="text-xs text-slate-500">{fmtDate(po.po_date)}</div> : null}
+        {row.revision_of ? <div className="text-xs text-slate-500">Revised PO</div> : null}
+        {row.on_invoice_code ? <div className="text-xs text-slate-500">On invoice {row.on_invoice_code}</div>
+          : row.on_sale_order_code ? <div className="text-xs text-slate-500">On sale order {row.on_sale_order_code}</div> : null}
       </Td>
       <Td>
         {lines.length ? (
@@ -103,46 +111,31 @@ function PoRow({ row, customers, onDone }) {
         )}
       </Td>
       <Td className="whitespace-nowrap text-right">{po.total ? inr(po.total) : "—"}</Td>
-      <Td className="min-w-[15rem]">
-        {open ? (
-          <div className="flex flex-col gap-2">
-            {lines.length ? (
-              row.customer_id ? (
-                <Button size="sm" className="rounded-sm bg-red-600 hover:bg-red-700 w-fit" disabled={busy} onClick={() => make(false)} data-testid="ed-make-so">
-                  Make draft sale order
+      <Td className="min-w-[14rem]">
+        <div className="flex flex-col gap-2">
+          {ignored ? <span className="text-slate-400 text-sm">Ignored</span> : linked ? (
+            changing ? picker : (
+              <span className="text-xs text-slate-500">
+                Linked{row.match_reason ? ` by ${row.match_reason}` : ""}.{" "}
+                <button className="underline text-slate-600" onClick={() => setChanging(true)}>Change</button>
+              </span>
+            )
+          ) : (
+            <>
+              {po.buyer_name ? (
+                <Button size="sm" className="rounded-sm bg-red-600 hover:bg-red-700 w-fit" disabled={busy} onClick={() => link(true)} data-testid="ed-add-customer">
+                  Add {po.buyer_name} as a customer
                 </Button>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  {po.buyer_name ? (
-                    <Button size="sm" className="rounded-sm bg-red-600 hover:bg-red-700" disabled={busy} onClick={() => make(true)}>
-                      Add customer and make order
-                    </Button>
-                  ) : null}
-                  <select value={cust} onChange={(e) => setCust(e.target.value)} className="h-8 max-w-[11rem] rounded-sm border border-slate-300 bg-white px-1 text-xs">
-                    <option value="">or pick a customer…</option>
-                    {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
-                  {cust ? <Button size="sm" variant="outline" className="rounded-sm" disabled={busy} onClick={() => make(false)}>Make order</Button> : null}
-                </div>
-              )
-            ) : (
-              <span className="text-xs text-slate-600">Open the mail and enter it on <Link to="/app/sale-orders/new" className="underline">New Sale Order</Link>.</span>
-            )}
-            <div className="flex gap-3 text-xs">
-              {row.file_id ? <button className="text-slate-600 underline" onClick={() => openPdf(row)}>Open PO</button> : null}
-              <button className="text-slate-500 underline" onClick={() => ignore(false)}>Ignore</button>
-            </div>
-            {row.found_on_first_read ? <span className="text-[11px] text-slate-400">Found in the first read of the last 30 days</span> : null}
+              ) : null}
+              {picker}
+            </>
+          )}
+          <div className="flex gap-3 text-xs">
+            {row.file_id ? <button className="text-slate-600 underline" onClick={() => openPdf(row)}>Open PO</button> : null}
+            {ignored ? <button className="text-slate-500 underline" onClick={() => ignore(true)}>Bring back</button>
+              : <button className="text-slate-500 underline" onClick={() => ignore(false)}>Not a PO</button>}
           </div>
-        ) : (
-          <div className="flex flex-col gap-1">
-            <Done row={row} />
-            <div className="flex gap-3 text-xs">
-              {row.file_id ? <button className="text-slate-600 underline" onClick={() => openPdf(row)}>Open PO</button> : null}
-              {row.status === "ignored" ? <button className="text-slate-500 underline" onClick={() => ignore(true)}>Bring back</button> : null}
-            </div>
-          </div>
-        )}
+        </div>
       </Td>
     </tr>
   );
@@ -291,15 +284,16 @@ function PayRow({ row, onRecord, onDone }) {
 
 export default function EmailDocs() {
   const [kind, setKind] = useState("customer_po");
-  const [show, setShow] = useState("open");
+  const [show, setShow] = useState("all");
+  const [custFilter, setCustFilter] = useState("");
   const [data, setData] = useState(null);
   const [customers, setCustomers] = useState([]);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(null);
 
-  const load = () => api.get("/email-docs", { params: { kind, status: show } }).then((r) => setData(r.data))
+  const load = () => api.get("/email-docs", { params: { kind, status: show, customer_id: custFilter || undefined } }).then((r) => setData(r.data))
     .catch((e) => setData({ error: e?.response?.data?.detail || "Could not load" }));
-  useEffect(() => { load(); }, [kind, show]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(); }, [kind, show, custFilter]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { api.get("/customers").then((r) => setCustomers((r.data || []).slice().sort((a, b) => (a.name || "").localeCompare(b.name || "")))).catch(() => {}); }, []);
 
   const readNow = async () => {
@@ -311,7 +305,7 @@ export default function EmailDocs() {
       else if (!r.data.ok) toast.error(r.data.message || "Couldn't read the mailbox");
       else {
         const bits = [];
-        if (r.data.sale_orders) bits.push(`${r.data.sale_orders} draft sale ${r.data.sale_orders === 1 ? "order" : "orders"} made`);
+        if (r.data.linked) bits.push(`${r.data.linked} ${r.data.linked === 1 ? "PO" : "POs"} linked to customers`);
         if (r.data.payments) bits.push(`${r.data.payments} payments recorded`);
         toast.success(r.data.found ? `${r.data.found} new found${bits.length ? `, ${bits.join(", ")}` : ""}` : "Nothing new");
       }
@@ -334,7 +328,7 @@ export default function EmailDocs() {
   return (
     <div data-testid="email-docs-page">
       <PageHeader overline="Sales" title="POs & Payments from Email"
-        subtitle="Customer POs and payments found in your mailbox. A PO becomes a draft sale order, a payment becomes a Payment-In against its invoices."
+        subtitle="Customer POs and payments found in your mailbox. Each PO is linked to its customer with its PDF; a payment becomes a Payment-In against its invoices."
         actions={<Button variant="outline" className="rounded-sm border-slate-300" onClick={readNow} disabled={busy} data-testid="ed-read-now">
           <RefreshCw className={`h-4 w-4 mr-1 ${busy ? "animate-spin" : ""}`} /> Read mailbox now
         </Button>} />
@@ -345,16 +339,22 @@ export default function EmailDocs() {
       ) : st ? (
         <p className="text-xs text-slate-500 mb-3">
           Reading {st.account_email}{st.last_error ? <span className="text-amber-700"> · {st.last_error}</span> : st.last_ok_at ? `, last read ${ago(st.last_ok_at)}` : ""}.
-          {st.auto_sale_orders ? " New POs from known customers become draft sale orders on their own." : ""}
+          {" POs from known customers are linked on their own."}
           {st.auto_record_payments ? " Certain payments are recorded on their own." : " Payments wait here for one click."}
         </p>
       ) : null}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex gap-1">{tab("customer_po", "Purchase orders")}{tab("payment", "Payments received")}</div>
-        <select value={show} onChange={(e) => setShow(e.target.value)} className="h-8 rounded-sm border border-slate-300 bg-white px-2 text-sm">
-          <option value="open">Needs you</option>
-          <option value="all">All</option>
-        </select>
+        <div className="flex gap-2">
+          <select value={custFilter} onChange={(e) => setCustFilter(e.target.value)} className="h-8 max-w-[14rem] rounded-sm border border-slate-300 bg-white px-2 text-sm" data-testid="ed-filter-customer">
+            <option value="">All customers</option>
+            {custList.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          <select value={show} onChange={(e) => setShow(e.target.value)} className="h-8 rounded-sm border border-slate-300 bg-white px-2 text-sm">
+            <option value="open">Needs you</option>
+            <option value="all">All</option>
+          </select>
+        </div>
       </div>
       <Card className="overflow-x-auto">
         {data === null ? <Empty label="Loading…" /> : data.error ? <Empty label={data.error} /> : !rows.length ? (
