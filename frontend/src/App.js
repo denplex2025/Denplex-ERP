@@ -1,6 +1,6 @@
 import "@/App.css";
 import { lazy, Suspense } from "react";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { Toaster } from "sonner";
 import Login from "@/pages/Login";
@@ -108,10 +108,21 @@ const page = (C) => (
 // and this redirects to the login page as usual.
 function Protected({ children, instant = false }) {
   const { user, loading } = useAuth();
+  const location = useLocation();
   if (loading && instant && user) return children;
   if (loading) return <div className="min-h-screen flex items-center justify-center text-slate-500">Loading...</div>;
-  if (!user) return <Navigate to="/login" replace />;
+  // Remember where they were going, so signing in lands them back there (e.g. Koshix at /m)
+  // rather than always on the desktop dashboard.
+  if (!user) return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   return children;
+}
+
+// Where the installed home-screen app opens (manifest start_url). Phones and small tablets go
+// to Koshix, the phone app at /m; larger screens go to the desktop ERP. 1024px matches the
+// desktop sidebar's own breakpoint in AppLayout.
+function Start() {
+  const phone = typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches;
+  return <Navigate to={phone ? "/m" : "/app"} replace />;
 }
 
 function App() {
@@ -122,6 +133,7 @@ function App() {
           <Routes>
             <Route path="/" element={page(Landing)} />
             <Route path="/login" element={<Login />} />
+            <Route path="/start" element={<Start />} />
             <Route path="/forgot-password" element={page(ForgotPassword)} />
             <Route path="/reset-password" element={page(ResetPassword)} />
             <Route path="/portal" element={page(Portal)} />
