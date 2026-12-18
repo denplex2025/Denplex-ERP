@@ -276,8 +276,11 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
       // quietly overriding — a statement filed against the wrong account leaves no trace.
       const det = r.data.detected_account;
       if (det?.account_id) {
-        if (!acctId) setAcctId(det.account_id);
-        else if (acctId !== det.account_id) {
+        // Only a FULL account-number match selects the account on its own. A masked tail is four
+        // digits and has already picked the wrong bank once, so it is offered and left for a
+        // human — the cost of a wrong answer here is a year of payments under the wrong account.
+        if (!acctId && det.confidence >= 100) setAcctId(det.account_id);
+        else if (acctId && acctId !== det.account_id) {
           toast.warning(`This looks like the ${det.account_name} statement, not the account you picked.`);
         }
       }
@@ -354,8 +357,11 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
                       {bankAccts.find(a => a.id === acctId)?.name || "another account"}</strong> is
                       selected. One of the two is wrong — check before you save.</>
                   : d.account_id
-                    ? <>Matched to <strong>{d.account_name}</strong>
-                        {d.confidence < 100 && " (from a masked number — worth a glance)"}.</>
+                    ? (d.confidence >= 100
+                        ? <>Matched to <strong>{d.account_name}</strong> on its full account number.</>
+                        : <>This <em>might</em> be <strong>{d.account_name}</strong> — the statement
+                            only shows a masked number ending {d.matched_on}. Not selected for you;
+                            pick it yourself if that is right.</>)
                     : d.reason}
               </div>
             );

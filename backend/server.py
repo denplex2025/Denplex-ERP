@@ -3876,9 +3876,16 @@ def _bank_parse_bytes(blob: bytes, name: str, mime: str, column_map=None, partie
         except Exception:
             return [], {}, "PDF parsing is unavailable on the server (pdfplumber missing)."
         table: List[List[Any]] = []
+        # The account number is not always inside a table. IDFC FIRST prints "Account Number" in
+        # ordinary page text while every other header field sits in a table, so a tables-only read
+        # misses the one field that identifies the statement. Keep the first page's text for the
+        # account detector; it is never used for transactions.
+        head_text = ""
         try:
             with pdfplumber.open(io.BytesIO(blob)) as pdf:
-                for page in pdf.pages:
+                for i, page in enumerate(pdf.pages):
+                    if i == 0:
+                        head_text = page.extract_text() or ""
                     for t in (page.extract_tables() or []):
                         table.extend(t)
         except Exception as e:
@@ -3887,6 +3894,8 @@ def _bank_parse_bytes(blob: bytes, name: str, mime: str, column_map=None, partie
             rows, meta, err = _bank_rows_from_table(table, column_map, parties)
             if rows:
                 meta["source"] = "pdf"
+                if head_text:
+                    meta["preamble"] = (meta.get("preamble", "") + " " + head_text).strip()
                 return rows, meta, err
         return [], {"source": "pdf", "needs_ai": True}, "NO_TABLE"
     # default: CSV / text

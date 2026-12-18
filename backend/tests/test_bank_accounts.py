@@ -59,12 +59,58 @@ def test_find_digit_runs_takes_runs_whole():
 def test_masked_tails_reads_the_common_formats():
     assert masked_tails("Account No: XXXXXXXX8999") == ["8999"]
     assert masked_tails("a/c xxxx8999") == ["8999"]
-    assert masked_tails("****8999") == ["8999"]
+    assert masked_tails("Account ****8999") == ["8999"]
     assert masked_tails("A/C XXXX-8999") == ["8999"]
 
 
 def test_masked_tails_empty_when_nothing_is_masked():
     assert masked_tails("Account No: 259033338999") == []
+
+
+# --- the real misfile, 2026-12-19 -------------------------------------------------------------
+# An IDFC FIRST current-account statement filed itself as the IndusInd account. Its header reads
+# "PHONE NO : ********8999"; the owner's phone ends 8999 and so does the IndusInd account number.
+# The detector matched an unlabelled four-digit tail and reported 70% confidence. These tests
+# exist so that cannot come back.
+
+def test_a_masked_phone_number_is_not_an_account():
+    assert masked_tails("PHONE NO : ********8999") == []
+
+
+@pytest.mark.parametrize("header", [
+    "PHONE NO : ********8999",
+    "MOBILE: XXXXXX8999",
+    "CKYC ID : **********8999",
+    "Entity CKYC : **********8999",
+    "MICR : ****8999",
+    "Debit Card ****8999",
+    "Customer ID: XXXX8999",
+    "PAN : *****8999",
+])
+def test_masked_non_account_fields_never_name_an_account(header):
+    got = detect_account(header, THREE)
+    assert got["account_id"] == "", f"{header!r} was read as an account"
+
+
+def test_idfc_header_does_not_resolve_to_the_indusind_account():
+    """The real shape of the statement that misfiled, reduced to its header fields."""
+    header = ("CUSTOMER NAME : DENPLEX ENGINEERING COMPANY   ACCOUNT BRANCH : Drive-in Road Branch "
+              "IFSC : IDFB0040313   MICR : 380751009   ACCOUNT OPENING DATE : 2023-10-18 "
+              "ACCOUNT STATUS : ACTIVE   PHONE NO : ********8999   ACCOUNT TYPE : Gold "
+              "CKYC ID : **********0801   Entity CKYC : **********2688")
+    got = detect_account(header, THREE)
+    assert got["account_id"] == "", "the IDFC statement must not name the IndusInd account"
+    assert got["reason"].strip()
+
+
+def test_idfc_header_resolves_once_its_own_number_is_registered():
+    """With the account number present and the IDFC account on file, it resolves correctly."""
+    idfc = {"id": "acc-idfc", "name": "Denplex IDFC Current", "account_no": "80333389999"}
+    header = ("CUSTOMER NAME : DENPLEX ENGINEERING COMPANY  PHONE NO : ********8999  "
+              "Account Number 80333389999  IFSC : IDFB0040313")
+    got = detect_account(header, [INDUSIND, idfc, CASH])
+    assert got["account_id"] == "acc-idfc"
+    assert got["confidence"] == 100
 
 
 # --------------------------------------------------------------------------- exact match

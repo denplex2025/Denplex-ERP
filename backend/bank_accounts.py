@@ -27,7 +27,7 @@ testable, which matters because the failure mode is silent misfiling rather than
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
 __all__ = ["account_digits", "find_digit_runs", "number_candidates", "masked_tails",
            "detect_account"]
@@ -40,6 +40,23 @@ _MAX_ACCOUNT_DIGITS = 20
 # A masked account number: a run of masking characters followed by the visible tail.
 # Covers XXXXXX8999, xxxx8999, ****8999, ......8999, XXXX-8999 and the common spaced forms.
 _MASKED = re.compile(r"(?:[xX*\u2022.\u00b7#]\s*){2,}[-\s]?(\d{4,})")
+
+# A masked tail is only four digits, so it is only evidence if the statement says it is an
+# ACCOUNT. Learned from a real IDFC FIRST statement that misfiled itself: its header carries
+# "PHONE NO : ********8999", the owner's phone ends 8999, and so does an unrelated IndusInd
+# account — so an unlabelled tail match named the wrong bank with no hint anything was wrong.
+# "Account No:", "A/C Number -", "acct #" — the label is often followed by a short noise word
+# before the value, so allow one. Without that, the far commoner "Account No: XXXX8999" is missed
+# while the rare bare "Account XXXX8999" works, which is backwards.
+_ACCOUNT_LABEL = re.compile(
+    r"\b(a\s*/?\s*c|acct|account)\b(?:\s*(?:no|nos|number|num|#)\b)?[^A-Za-z0-9]{0,24}$", re.I)
+# How far back to look for the label that introduces a masked value.
+#
+# There is deliberately no blocklist of phone/CKYC/card labels alongside this. Requiring an
+# account label IMMEDIATELY before the value already excludes them — "PHONE NO : ****8999" has no
+# account word in front of the digits — and a blocklist on top would be both unreachable and
+# wrong where it did fire: in "PHONE ... Account No: ****8999" the value really is the account.
+_LABEL_LOOKBACK = 48
 
 _DIGIT_RUN = re.compile(r"\d+")
 
@@ -123,19 +140,30 @@ def number_candidates(text: str) -> set:
 
 
 def masked_tails(text: str) -> List[str]:
-    """The visible tails of any masked account numbers in the text.
+    """The visible tails of masked values that the text LABELS as an account.
 
-    Most statement PDFs mask the account on the header line (XXXXXXXX8999), so without this the
-    detector would come up empty on the very documents it most needs to read.
+    Most statement PDFs mask the account on the header line (XXXXXXXX8999), so this is needed to
+    read them at all. But four digits is weak evidence, and a statement header masks several
+    other things the same way — phone, CKYC, card, customer id. A tail is therefore only returned
+    when an account-ish word introduces it.
 
     >>> masked_tails("Account No: XXXXXXXX8999")
     ['8999']
-    >>> masked_tails("Card ****-1234 and a/c xxxx5678")
-    ['1234', '5678']
+    >>> masked_tails("A/C XXXX-5678")
+    ['5678']
+    >>> masked_tails("PHONE NO : ********8999")
+    []
+    >>> masked_tails("Card ****1234 and CKYC **********0801")
+    []
     """
     if not text:
         return []
-    return [m.group(1) for m in _MASKED.finditer(text)]
+    out: List[str] = []
+    for m in _MASKED.finditer(text):
+        before = text[max(0, m.start() - _LABEL_LOOKBACK):m.start()]
+        if _ACCOUNT_LABEL.search(before):
+            out.append(m.group(1))
+    return out
 
 
 def detect_account(text: str, accounts: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
