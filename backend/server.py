@@ -12567,12 +12567,8 @@ async def tradeindia_webhook(payload: TradeIndiaLead, token: str = Query(...)):
         "status": "new",
         "notes": f"City: {payload.city or ''}, State: {payload.state or ''}",
         "created_at": now_iso(),
-        "imported_at": now_iso(),
-        "product": payload.product or "",
     }
     await db.leads.insert_one(lead)
-    lead.pop("_id", None)
-    _lw_queue([lead])
     return {"ok": True}
 
 # ---------- GSTR-1 / GSTR-3B CSV exports ----------
