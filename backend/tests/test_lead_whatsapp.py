@@ -101,6 +101,9 @@ def test_answers():
         lw.read_answer(200, {"success": False, "message": "Invalid destination"}, "")
     assert e.value.kind == "number"
     with pytest.raises(lw.SendError) as e:
+        lw.read_answer(403, {"message": "You need a minimum of PRO plan to use this feature"}, "")
+    assert e.value.kind == "plan"
+    with pytest.raises(lw.SendError) as e:
         lw.read_answer(502, None, "")
     assert e.value.kind == "server"
 

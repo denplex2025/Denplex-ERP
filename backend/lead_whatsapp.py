@@ -65,7 +65,7 @@ _NAMEISH_JUNK = {"buyer", "customer", "user", "na", "n/a", "unknown", "mr", "mrs
 
 
 class SendError(Exception):
-    """kind is one of: auth, campaign, params, number, server, format, network."""
+    """kind is one of: plan, auth, campaign, params, number, server, format, network."""
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
@@ -242,6 +242,9 @@ def read_answer(status: int, data: Any, text: str) -> Dict[str, Any]:
             mid = str(data.get("submitted_message_id") or data.get("messageId") or data.get("id") or "")
         return {"ok": True, "id": mid}
     low = msg.lower()
+    if "plan" in low or "upgrade" in low or "subscription" in low:
+        raise SendError("plan", "AiSensy says your plan doesn't include sending through the API. The ERP can't send "
+                                "until the plan allows it, so nothing was sent.")
     if status in (401, 403) or "api key" in low or "apikey" in low or "unauthori" in low:
         raise SendError("auth", "AiSensy didn't accept the API key. Copy it again from AiSensy, Manage, API Key. "
                                 "If AiSensy says your plan doesn't include the API, the key can't be used yet.")

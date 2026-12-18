@@ -208,6 +208,10 @@ export default function LeadWhatsAppCard() {
               <li>Once Meta approves it, open Campaigns, press Launch, choose API campaign, and build it on that template. Set it Live.</li>
               <li>Copy the API key from Manage, API Key (or the Developer page) and paste it here with the campaign's name.</li>
             </ol>
+            <p className="text-xs text-amber-900 bg-amber-50 border-l-2 border-amber-400 px-3 py-2 mt-3">
+              AiSensy keeps the API key on some plans only. If the API Key page says you need a higher plan, the ERP
+              can't send from your current plan. Stop there; nothing here costs anything until the key works.
+            </p>
             <div className="mt-4 rounded-sm border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-slate-500">Message</span>
