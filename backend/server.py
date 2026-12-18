@@ -12031,9 +12031,10 @@ async def _ml_claim(source: str, gap: timedelta) -> bool:
     return res is not None
 
 
-async def _ml_store(norms: List[Dict[str, Any]]) -> int:
+async def _ml_store(norms: List[Dict[str, Any]], new_docs: Optional[List[Dict[str, Any]]] = None) -> int:
     """Add enquiries as new leads. The marketplace's own enquiry id is the duplicate check, so the
-    same enquiry fetched twice (windows overlap on purpose) is only added once."""
+    same enquiry fetched twice (windows overlap on purpose) is only added once. Leads that were
+    really added are appended to new_docs, for the WhatsApp welcome."""
     added = 0
     for n in norms:
         if not n:
@@ -12045,6 +12046,8 @@ async def _ml_store(norms: List[Dict[str, Any]]) -> int:
         r = await db.leads.update_one({"external_id": doc["external_id"]}, {"$setOnInsert": doc}, upsert=True)
         if r.upserted_id is not None:
             added += 1
+            if new_docs is not None:
+                new_docs.append(doc)
     return added
 
 
@@ -12178,7 +12181,10 @@ async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None
                     norms, fetched, synced = await _ml_fetch_indiamart(c, now, cl)
                 else:
                     norms, fetched, synced = await _ml_fetch_tradeindia(c, now, cl)
-        added = await _ml_store(norms)
+        new_docs: List[Dict[str, Any]] = []
+        added = await _ml_store(norms, new_docs)
+        if new_docs:
+            _lw_queue(new_docs)
         upd.update({"last_ok_at": _ml_iso(now), "last_added": added, "last_fetched": fetched,
                     "last_error": "", "last_error_kind": "", "blocked_until": ""})
         if synced:
@@ -12357,6 +12363,234 @@ async def indiamart_sync(user=Depends(require_roles("admin", "manager", "sales")
     if not res["ok"]:
         raise HTTPException(400, res.get("message") or "IndiaMART check failed")
     return {"added": res.get("added", 0), "fetched": res.get("fetched", 0), "skipped": res.get("skipped")}
+
+# ---------- WhatsApp welcome to new IndiaMART / TradeIndia leads, through AiSensy ----------
+# The wording, the blanks and AiSensy's rules live in lead_whatsapp.py. Here: settings, the send,
+# and the routes for Settings > IndiaMART & TradeIndia > WhatsApp welcome.
+#
+# Settings live in db.settings _id "lead_whatsapp":
+#   api_key_encrypted, key_hint, campaign_name, enabled (False until Neel switches it on),
+#   enabled_at, sources, daily_limit, connected_at, connected_by,
+#   last_sent_at, total_sent, last_error, last_error_at.
+# Each lead that is considered gets lead.whatsapp_welcome = {status: sending|sent|failed|skipped,
+# at, phone, reason, error, message_id}. A lead is claimed before the send, so it is never sent
+# twice, even with several server processes, and a failed send is never retried on its own.
+import lead_whatsapp as _lw
+
+_LW_KEY = "lead_whatsapp"
+_lw_tasks: set = set()
+
+
+async def _lw_cfg() -> Dict[str, Any]:
+    return await get_setting(_LW_KEY) or {}
+
+
+def _lw_ist_day_start(now: datetime) -> datetime:
+    ist = now.astimezone(_ml.IST)
+    return ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
+async def _lw_sent_today(now: datetime) -> int:
+    return await db.leads.count_documents({
+        "whatsapp_welcome.status": {"$in": ["sent", "sending"]},
+        "whatsapp_welcome.at": {"$gte": _ml_iso(_lw_ist_day_start(now))},
+    })
+
+
+def _lw_public(c: Dict[str, Any], sent_today: int = 0) -> Dict[str, Any]:
+    """What the browser may see. Never the key, only its first and last few characters."""
+    sources = c.get("sources")
+    return {
+        "connected": bool(c.get("api_key_encrypted") and c.get("campaign_name")),
+        "key_hint": c.get("key_hint", ""),
+        "campaign_name": c.get("campaign_name", ""),
+        "enabled": bool(c.get("enabled", False)),
+        "enabled_at": c.get("enabled_at", ""),
+        "sources": list(_lw.SOURCES if sources is None else sources),
+        "daily_limit": _lw.clamp_daily_limit(c.get("daily_limit", _lw.DEFAULT_DAILY_LIMIT)),
+        "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
+        "last_sent_at": c.get("last_sent_at", ""), "total_sent": c.get("total_sent", 0),
+        "sent_today": sent_today,
+        "last_error": c.get("last_error", ""), "last_error_at": c.get("last_error_at", ""),
+        "template": {
+            "name": _lw.SUGGESTED_TEMPLATE_NAME, "body": _lw.SUGGESTED_TEMPLATE_BODY,
+            "footer": _lw.SUGGESTED_TEMPLATE_FOOTER, "params": _lw.TEMPLATE_PARAM_COUNT,
+            "sample": ["Rakesh", "Hydraulic Fixture", "IndiaMART"],
+        },
+    }
+
+
+async def _lw_post(api_key: str, campaign: str, phone: str, lead: Dict[str, Any]) -> Dict[str, Any]:
+    """One message through AiSensy. Raises _lw.SendError; the key never reaches the message."""
+    body = _lw.request_body(api_key, campaign, phone, lead)
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            r = await cl.post(_lw.AISENSY_URL, json=body)
+    except Exception as e:
+        raise _lw.SendError("network", f"Couldn't reach AiSensy: {type(e).__name__}")
+    try:
+        data = r.json()
+    except Exception:
+        data = None
+    try:
+        return _lw.read_answer(r.status_code, data, r.text or "")
+    except _lw.SendError as e:
+        e.message = _lw.redact(e.message, [api_key])
+        raise
+
+
+async def _lw_mark(lid: str, welcome: Dict[str, Any]):
+    await db.leads.update_one({"id": lid}, {"$set": {"whatsapp_welcome": welcome}})
+
+
+async def _lw_welcome(leads: List[Dict[str, Any]]):
+    """Sends the welcome to each lead that qualifies. Never raises."""
+    try:
+        c = await _lw_cfg()
+        if not c.get("enabled") or not c.get("api_key_encrypted") or not c.get("campaign_name"):
+            return
+        api_key = _dec(c.get("api_key_encrypted", ""))
+        campaign = c["campaign_name"]
+        limit = _lw.clamp_daily_limit(c.get("daily_limit", _lw.DEFAULT_DAILY_LIMIT))
+        for lead in leads:
+            now = _ml_now()
+            reason, phone = _lw.skip_reason(lead, c, now)
+            if reason in ("switched_off", "source_off", "before_switch_on"):
+                continue  # leave the lead untouched
+            if not reason:
+                cutoff = _ml_iso(now - _lw.REPEAT_WINDOW)
+                if await db.leads.find_one({"id": {"$ne": lead["id"]}, "whatsapp_welcome.phone": phone,
+                                            "whatsapp_welcome.status": {"$in": ["sent", "sending"]},
+                                            "whatsapp_welcome.at": {"$gte": cutoff}}, {"_id": 1}):
+                    reason = "repeat"
+                elif await _lw_sent_today(now) >= limit:
+                    reason = "daily_limit"
+            if reason:
+                await db.leads.update_one({"id": lead["id"], "whatsapp_welcome": {"$exists": False}},
+                                          {"$set": {"whatsapp_welcome": {"status": "skipped", "reason": reason,
+                                                                         "at": _ml_iso(now)}}})
+                continue
+            claim = await db.leads.update_one(
+                {"id": lead["id"], "whatsapp_welcome": {"$exists": False}},
+                {"$set": {"whatsapp_welcome": {"status": "sending", "phone": phone, "at": _ml_iso(now)}}})
+            if claim.modified_count != 1:
+                continue  # another process has it
+            try:
+                res = await _lw_post(api_key, campaign, phone, lead)
+                await _lw_mark(lead["id"], {"status": "sent", "phone": phone, "at": _ml_iso(_ml_now()),
+                                            "message_id": res.get("id", "")})
+                await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_sent_at": _ml_iso(_ml_now()),
+                                                                          "last_error": "", "last_error_at": ""},
+                                                                 "$inc": {"total_sent": 1}})
+            except _lw.SendError as e:
+                await _lw_mark(lead["id"], {"status": "failed", "phone": phone, "at": _ml_iso(_ml_now()),
+                                            "error": e.message, "kind": e.kind})
+                await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_error": e.message,
+                                                                          "last_error_at": _ml_iso(_ml_now())}})
+                logging.warning("lead whatsapp welcome failed (%s)", e.kind)
+    except Exception as e:
+        try: logging.warning("lead whatsapp welcome error: %s", type(e).__name__)
+        except Exception: pass
+
+
+def _lw_queue(leads: List[Dict[str, Any]]):
+    """Send the welcomes in the background, so a marketplace check isn't held up by AiSensy."""
+    try:
+        t = asyncio.get_running_loop().create_task(_lw_welcome([dict(x) for x in leads]))
+        _lw_tasks.add(t)
+        t.add_done_callback(_lw_tasks.discard)
+    except RuntimeError:
+        pass
+
+
+class LeadWhatsAppIn(BaseModel):
+    api_key: Optional[str] = ""          # write-only; blank keeps the saved key
+    campaign_name: Optional[str] = None
+    enabled: Optional[bool] = None
+    sources: Optional[List[str]] = None
+    daily_limit: Optional[int] = None
+
+
+class LeadWhatsAppTestIn(BaseModel):
+    phone: str
+    name: Optional[str] = ""
+
+
+@api.get("/settings/lead-whatsapp")
+async def get_lead_whatsapp(user=Depends(require_roles("admin"))):
+    return _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))
+
+
+@api.put("/settings/lead-whatsapp")
+async def put_lead_whatsapp(body: LeadWhatsAppIn, user=Depends(require_roles("admin"))):
+    c = await _lw_cfg()
+    upd: Dict[str, Any] = {}
+    key = (body.api_key or "").strip()
+    if key:
+        if len(key) < 16 or len(key) > 2000 or re.search(r"\s", key):
+            raise HTTPException(400, "That API key doesn't look right. Copy it again from AiSensy without spaces.")
+        upd.update({"api_key_encrypted": _enc(key), "key_hint": _lw.mask_secret(key)})
+    if body.campaign_name is not None:
+        if not _lw.valid_campaign_name(body.campaign_name):
+            raise HTTPException(400, "Type the API campaign's name exactly as AiSensy shows it")
+        upd["campaign_name"] = body.campaign_name.strip()
+    if key or body.campaign_name is not None:
+        upd.update({"connected_at": now_iso(), "connected_by": user["name"], "last_error": "", "last_error_at": ""})
+    if body.sources is not None:
+        bad = [x for x in body.sources if x not in _lw.SOURCES]
+        if bad:
+            raise HTTPException(400, "Unknown marketplace")
+        upd["sources"] = list(dict.fromkeys(body.sources))
+    if body.daily_limit is not None:
+        upd["daily_limit"] = _lw.clamp_daily_limit(body.daily_limit)
+    if body.enabled is not None:
+        merged = {**c, **upd}
+        if body.enabled and not (merged.get("api_key_encrypted") and merged.get("campaign_name")):
+            raise HTTPException(400, "Save the AiSensy API key and campaign name first")
+        upd["enabled"] = bool(body.enabled)
+        if body.enabled and not c.get("enabled"):
+            upd["enabled_at"] = now_iso()  # only leads that come in from now on
+    if upd:
+        await db.settings.update_one({"_id": _LW_KEY}, {"$set": upd}, upsert=True)
+        audit = {k: v for k, v in upd.items() if k in ("campaign_name", "enabled", "sources", "daily_limit")}
+        if key:
+            audit["api_key"] = "changed"
+        await write_audit(user["name"], "lead_whatsapp_settings", "settings", _LW_KEY, audit)
+    return _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))
+
+
+@api.post("/settings/lead-whatsapp/test")
+async def test_lead_whatsapp(body: LeadWhatsAppTestIn, user=Depends(require_roles("admin"))):
+    """Sends the welcome once to a number the admin types, e.g. their own, to check the key and the
+    campaign. Works while the automatic send is off. AiSensy charges for it like any message."""
+    c = await _lw_cfg()
+    if not (c.get("api_key_encrypted") and c.get("campaign_name")):
+        raise HTTPException(400, "Save the AiSensy API key and campaign name first")
+    phone = _lw.india_mobile(body.phone)
+    if not phone:
+        raise HTTPException(400, "Type an Indian mobile number, like 98765 43210")
+    lead = {"name": body.name or user.get("name") or "", "product": "Hydraulic Fixture", "source": "indiamart"}
+    api_key = _dec(c.get("api_key_encrypted", ""))
+    try:
+        res = await _lw_post(api_key, c["campaign_name"], phone, lead)
+    except _lw.SendError as e:
+        await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_error": e.message, "last_error_at": now_iso()}})
+        await write_audit(user["name"], "lead_whatsapp_test", "settings", _LW_KEY, {"ok": False, "kind": e.kind})
+        raise HTTPException(400, e.message)
+    await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_error": "", "last_error_at": ""}})
+    await write_audit(user["name"], "lead_whatsapp_test", "settings", _LW_KEY, {"ok": True, "to": phone[-4:]})
+    return {"ok": True, "to": phone, "message_id": res.get("id", ""),
+            "status": _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))}
+
+
+@api.post("/settings/lead-whatsapp/disconnect")
+async def disconnect_lead_whatsapp(user=Depends(require_roles("admin"))):
+    c = await _lw_cfg()
+    keep = {k: c[k] for k in ("total_sent", "sources", "daily_limit") if k in c}
+    await db.settings.replace_one({"_id": _LW_KEY}, {"_id": _LW_KEY, **keep}, upsert=True)
+    await write_audit(user["name"], "lead_whatsapp_disconnect", "settings", _LW_KEY, {})
+    return _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))
+
 
 # ---------- TradeIndia webhook ----------
 class TradeIndiaLead(BaseModel):
