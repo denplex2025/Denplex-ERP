@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, useLocation, Link } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,6 +12,10 @@ const AUTH_IMG = "https://static.prod-images.emergentagent.com/jobs/7f514505-bc8
 export default function Login() {
   const { login } = useAuth();
   const nav = useNavigate();
+  const location = useLocation();
+  // Go back to the page that sent them here (only a path inside this app), else the dashboard.
+  const from = location.state?.from;
+  const after = typeof from === "string" && from.startsWith("/") && !from.startsWith("//") && !from.startsWith("/login") ? from : "/app";
   const [email, setEmail] = useState("admin@denplex.co");
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
@@ -24,7 +28,7 @@ export default function Login() {
     try {
       await login(email, password, totp);
       toast.success("Welcome back");
-      nav("/app");
+      nav(after, { replace: true });
     } catch (err) {
       const detail = err?.response?.data?.detail || "Login failed";
       if (typeof detail === "string" && detail.toLowerCase().includes("totp")) {

@@ -133,3 +133,7 @@ button.w-6, button.w-7 { width: 2rem !important; }
 button.h-8 { height: 2.25rem !important; }
 button.w-8 { width: 2.25rem !important; }
 input.h-7, input.h-8, select.h-7, select.h-8 { height: 2.25rem !important; }
+
+/* Koshix (mobile app): sideways chip rows scroll without a visible bar. */
+.no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }

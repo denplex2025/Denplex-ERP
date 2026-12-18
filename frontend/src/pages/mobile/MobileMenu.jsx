@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import {
@@ -6,8 +7,13 @@ import {
   Factory, ClipboardCheck, LayoutList, Gauge, Cog,
   Landmark, Wallet, FileSpreadsheet,
   BarChart3, FileBarChart, History,
-  Settings, Users, FolderOpen, LifeBuoy, LogOut, ChevronRight,
+  Settings, Users, FolderOpen, LifeBuoy, LogOut, ChevronRight, Clock,
 } from "lucide-react";
+import { clearMobileCache } from "./MobileDataContext";
+import { SearchBox, haptic } from "./mobileKit";
+
+const RECENT_KEY = "koshix_recent_pages";
+const readRecent = () => { try { return JSON.parse(localStorage.getItem(RECENT_KEY)) || []; } catch { return []; } };
 
 // Groups are role-gated the same way as the desktop sidebar (AppLayout.jsx NAV_GROUPS):
 // admin/trial see everything, adminOnly groups are hidden from everyone else, groups with no
@@ -107,36 +113,95 @@ export default function MobileMenu() {
     return g.roles.includes(_role);
   });
 
+  // Search across every page you can open, and keep the last four you opened at the top.
+  const [q, setQ] = useState("");
+  const [recent, setRecent] = useState(readRecent);
+  const allowed = useMemo(() => {
+    const m = new Map();
+    for (const g of visibleGroups) for (const it of g.items) if (!m.has(it.to + it.label)) m.set(it.to + it.label, { ...it, group: g.title });
+    return [...m.values()];
+  }, [visibleGroups]);
+  const recentItems = recent
+    .map((r) => allowed.find((a) => a.to === r.to && a.label === r.label))
+    .filter(Boolean);
+  const matches = q.trim()
+    ? allowed.filter((a) => `${a.label} ${a.group}`.toLowerCase().includes(q.trim().toLowerCase()))
+    : null;
+
+  const open = (it) => {
+    haptic();
+    const next = [{ to: it.to, label: it.label }, ...recent.filter((r) => !(r.to === it.to && r.label === it.label))].slice(0, 4);
+    setRecent(next);
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+    nav(it.to);
+  };
+
+  const initials = String(user?.name || "U").trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
+
   return (
     <div className="px-3 pt-3 pb-6 space-y-3">
-      <div className="bg-white rounded-xl p-4 border border-slate-200">
-        <div className="font-semibold text-slate-900">{user?.name || "User"}</div>
-        <div className="text-xs text-slate-500 mt-0.5">{user?.email}</div>
-        <div className="text-[10px] uppercase font-semibold text-red-600 mt-1">{user?.role || ""}</div>
-      </div>
-
-      {visibleGroups.map((g) => (
-        <div key={g.title} className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="px-4 pt-3 pb-1 text-xs font-semibold text-slate-500">{g.title}</div>
-          <div className="divide-y divide-slate-100">
-            {g.items.map((it) => (
-              <button key={it.label} onClick={() => nav(it.to)} className="w-full flex items-center justify-between px-4 py-3 active:bg-slate-50">
-                <span className="flex items-center gap-3 text-sm text-slate-700"><it.icon className="h-4 w-4 text-slate-400" />{it.label}</span>
-                <ChevronRight className="h-4 w-4 text-slate-300" />
-              </button>
-            ))}
-          </div>
+      <button onClick={() => { haptic(); nav("/app/profile"); }} className="w-full bg-white rounded-xl p-4 border border-neutral-200 flex items-center gap-3 text-left active:bg-neutral-50">
+        <div className="h-11 w-11 rounded-full bg-[#171717] text-white flex items-center justify-center font-bold text-sm flex-shrink-0">{initials}</div>
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold text-neutral-900 truncate">{user?.name || "User"}</div>
+          <div className="text-xs text-neutral-500 mt-0.5 truncate">{user?.email}</div>
+          <div className="text-[10px] uppercase font-semibold text-red-600 mt-1">{user?.role || ""}</div>
         </div>
+        <ChevronRight className="h-4 w-4 text-neutral-300" />
+      </button>
+
+      <SearchBox value={q} onChange={setQ} placeholder="Find a page" />
+
+      {matches && (
+        <MenuGroup title={`Results (${matches.length})`}>
+          {matches.length === 0 && <div className="px-4 py-3 text-sm text-neutral-400">No page matches “{q}”.</div>}
+          {matches.map((it) => <MenuItem key={it.group + it.label} it={it} sub={it.group} onClick={() => open(it)} />)}
+        </MenuGroup>
+      )}
+
+      {!matches && recentItems.length > 0 && (
+        <MenuGroup title="Recent" icon={Clock}>
+          {recentItems.map((it) => <MenuItem key={"r" + it.to + it.label} it={it} onClick={() => open(it)} />)}
+        </MenuGroup>
+      )}
+
+      {!matches && visibleGroups.map((g) => (
+        <MenuGroup key={g.title} title={g.title}>
+          {g.items.map((it) => <MenuItem key={it.label} it={it} onClick={() => open({ ...it, group: g.title })} />)}
+        </MenuGroup>
       ))}
 
       <button
-        onClick={() => { logout(); nav("/login"); }}
-        className="w-full flex items-center justify-center gap-2 bg-white rounded-xl border border-slate-200 py-3 text-sm font-semibold text-red-600 active:bg-red-50"
+        onClick={() => { clearMobileCache(); logout(); nav("/login"); }}
+        className="w-full flex items-center justify-center gap-2 bg-white rounded-xl border border-neutral-200 py-3 text-sm font-semibold text-red-600 active:bg-red-50"
       >
         <LogOut className="h-4 w-4" /> Log Out
       </button>
 
-      <div className="text-center text-[11px] text-slate-400 pt-1">Koshix · Denplex ERP</div>
+      <div className="text-center text-[11px] text-neutral-400 pt-1">Koshix · Denplex ERP</div>
     </div>
+  );
+}
+
+function MenuGroup({ title, icon: Icon, children }) {
+  return (
+    <div className="bg-white rounded-xl border border-neutral-200 overflow-hidden">
+      <div className="px-4 pt-3 pb-1 text-xs font-semibold text-neutral-500 flex items-center gap-1.5">{Icon && <Icon className="h-3.5 w-3.5" />}{title}</div>
+      <div className="divide-y divide-neutral-100">{children}</div>
+    </div>
+  );
+}
+
+function MenuItem({ it, sub, onClick }) {
+  const Icon = it.icon;
+  return (
+    <button onClick={onClick} className="w-full flex items-center justify-between px-4 py-3 active:bg-neutral-50">
+      <span className="flex items-center gap-3 text-sm text-neutral-700 min-w-0">
+        <span className="h-8 w-8 rounded-lg bg-neutral-100 flex items-center justify-center flex-shrink-0"><Icon className="h-4 w-4 text-neutral-600" /></span>
+        <span className="truncate">{it.label}</span>
+        {sub && <span className="text-[11px] text-neutral-400 truncate">· {sub}</span>}
+      </span>
+      <ChevronRight className="h-4 w-4 text-neutral-300 flex-shrink-0" />
+    </button>
   );
 }
