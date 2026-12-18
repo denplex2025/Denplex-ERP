@@ -1,95 +1,129 @@
 import "@/App.css";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { lazy, Suspense } from "react";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { Toaster } from "sonner";
-
-import Landing from "@/pages/Landing";
 import Login from "@/pages/Login";
-import ForgotPassword from "@/pages/ForgotPassword";
-import ResetPassword from "@/pages/ResetPassword";
-import Portal from "@/pages/Portal";
-import Privacy from "@/pages/Privacy";
-import AppLayout from "@/pages/AppLayout";
-import Dashboard from "@/pages/Dashboard";
-import Inventory from "@/pages/Inventory";
-import BOMPage from "@/pages/BOM";
-import WorkOrders from "@/pages/WorkOrders";
-import JobCards from "@/pages/JobCards";
-import Quotations from "@/pages/Quotations";
-import PurchaseOrders from "@/pages/PurchaseOrders";
-import Invoices from "@/pages/Invoices";
-import Leads from "@/pages/Leads";
-import Customers from "@/pages/Customers";
-import Suppliers from "@/pages/Suppliers";
-import QC from "@/pages/QC";
-import Documents from "@/pages/Documents";
-import Users from "@/pages/Users";
-import Accounting from "@/pages/Accounting";
-import HR from "@/pages/HR";
-import Marketing from "@/pages/Marketing";
-import Settings from "@/pages/Settings";
-import Profile from "@/pages/Profile";
-import AuditLog from "@/pages/AuditLog";
-import Trial from "@/pages/Trial";
-import TrialRequests from "@/pages/TrialRequests";
-import DocList from "@/pages/DocList";
-
-function Protected({ children }) {
-  const { user, loading } = useAuth();
-  if (loading) return <div className="min-h-screen flex items-center justify-center text-slate-500">Loading...</div>;
-  if (!user) return <Navigate to="/login" replace />;
-  return children;
-}
-
-
-import PaymentIn from "./pages/PaymentIn";
-import PaymentOut from "./pages/PaymentOut";
-import Expenses from "./pages/Expenses";
-import PartyStatement from "./pages/PartyStatement";
-import ProformaInvoices from "./pages/ProformaInvoices";
-import SaleReturns from "./pages/SaleReturns";
-import PurchaseReturns from "./pages/PurchaseReturns";
-import Parts from "./pages/Parts";
-import Machines from "./pages/Machines";
-import Scan from "./pages/Scan";
-import Planning from "./pages/Planning";
-import Costing from "./pages/Costing";
-import ISO from "./pages/ISO";
-import RecycleBin from "./pages/RecycleBin";
-import BulkItems from "./pages/BulkItems";
-import Reminders from "./pages/Reminders";
-import InvoiceCreate from "./pages/InvoiceCreate";
-import PurchaseOrderCreate from "./pages/PurchaseOrderCreate";
-import EwayBillForm from "./pages/EwayBillForm";
-import Webhooks from "./pages/Webhooks";
-import SalesOrderCreate from "./pages/SalesOrderCreate";
-import PurchaseBillCreate from "./pages/PurchaseBillCreate";
-import PurchaseBills from "./pages/PurchaseBills";
-import PartLibrary from "./pages/PartLibrary";
-import ResetData from "./pages/ResetData";
-import GSTReports from "./pages/GSTReports";
-import BankCash from "./pages/BankCash";
-import FinancialStatements from "./pages/FinancialStatements";
-import FixtureConcept from "./pages/FixtureConcept";
-import CADViewer from "./pages/CADViewer";
-import DrawingToCAD from "./pages/DrawingToCAD";
-import MachiningQuote from "./pages/MachiningQuote";
-import WorkerLayout from "./pages/worker/WorkerLayout";
-import WorkerHome from "./pages/worker/WorkerHome";
-import WorkerProduction from "./pages/worker/WorkerProduction";
-import WorkerQC from "./pages/worker/WorkerQC";
-import DocMasters from "./pages/DocMasters";
-import Assistant from "./pages/Assistant";
-import PurchaseRequisitions from "./pages/PurchaseRequisitions";
-import SourcingTendering from "./pages/SourcingTendering";
-import GoodsReceipt from "./pages/GoodsReceipt";
-import JobWorkOut from "./pages/JobWorkOut";
-import SpendAnalytics from "./pages/SpendAnalytics";
 import MobileLayout from "./pages/mobile/MobileLayout";
 import MobileHome from "./pages/mobile/MobileHome";
 import MobileDashboard from "./pages/mobile/MobileDashboard";
 import MobileItems from "./pages/mobile/MobileItems";
 import MobileMenu from "./pages/mobile/MobileMenu";
+
+// Every desktop page is split into its own chunk and fetched the first time it's opened, so a
+// phone opening Koshix (/m) or the login page downloads only what it shows, not the whole ERP.
+// Login and the Koshix screens stay in the main bundle because they're the first thing people see.
+const Landing = lazy(() => import("@/pages/Landing"));
+const ForgotPassword = lazy(() => import("@/pages/ForgotPassword"));
+const ResetPassword = lazy(() => import("@/pages/ResetPassword"));
+const Portal = lazy(() => import("@/pages/Portal"));
+const Privacy = lazy(() => import("@/pages/Privacy"));
+const AppLayout = lazy(() => import("@/pages/AppLayout"));
+const Dashboard = lazy(() => import("@/pages/Dashboard"));
+const Inventory = lazy(() => import("@/pages/Inventory"));
+const BOMPage = lazy(() => import("@/pages/BOM"));
+const WorkOrders = lazy(() => import("@/pages/WorkOrders"));
+const JobCards = lazy(() => import("@/pages/JobCards"));
+const Quotations = lazy(() => import("@/pages/Quotations"));
+const PurchaseOrders = lazy(() => import("@/pages/PurchaseOrders"));
+const Invoices = lazy(() => import("@/pages/Invoices"));
+const Leads = lazy(() => import("@/pages/Leads"));
+const Customers = lazy(() => import("@/pages/Customers"));
+const Suppliers = lazy(() => import("@/pages/Suppliers"));
+const QC = lazy(() => import("@/pages/QC"));
+const Documents = lazy(() => import("@/pages/Documents"));
+const Users = lazy(() => import("@/pages/Users"));
+const Accounting = lazy(() => import("@/pages/Accounting"));
+const HR = lazy(() => import("@/pages/HR"));
+const Marketing = lazy(() => import("@/pages/Marketing"));
+const MarketingDashboard = lazy(() => import("@/pages/MarketingDashboard"));
+const MarketingConnections = lazy(() => import("@/pages/MarketingConnections"));
+const Settings = lazy(() => import("@/pages/Settings"));
+const Profile = lazy(() => import("@/pages/Profile"));
+const AuditLog = lazy(() => import("@/pages/AuditLog"));
+const Trial = lazy(() => import("@/pages/Trial"));
+const TrialRequests = lazy(() => import("@/pages/TrialRequests"));
+const DocList = lazy(() => import("@/pages/DocList"));
+const PaymentIn = lazy(() => import("./pages/PaymentIn"));
+const PaymentOut = lazy(() => import("./pages/PaymentOut"));
+const Expenses = lazy(() => import("./pages/Expenses"));
+const PartyStatement = lazy(() => import("./pages/PartyStatement"));
+const ProformaInvoices = lazy(() => import("./pages/ProformaInvoices"));
+const SaleReturns = lazy(() => import("./pages/SaleReturns"));
+const PurchaseReturns = lazy(() => import("./pages/PurchaseReturns"));
+const Parts = lazy(() => import("./pages/Parts"));
+const Machines = lazy(() => import("./pages/Machines"));
+const Scan = lazy(() => import("./pages/Scan"));
+const Planning = lazy(() => import("./pages/Planning"));
+const Costing = lazy(() => import("./pages/Costing"));
+const ISO = lazy(() => import("./pages/ISO"));
+const RecycleBin = lazy(() => import("./pages/RecycleBin"));
+const BulkItems = lazy(() => import("./pages/BulkItems"));
+const Reminders = lazy(() => import("./pages/Reminders"));
+const InvoiceCreate = lazy(() => import("./pages/InvoiceCreate"));
+const PurchaseOrderCreate = lazy(() => import("./pages/PurchaseOrderCreate"));
+const EwayBillForm = lazy(() => import("./pages/EwayBillForm"));
+const Webhooks = lazy(() => import("./pages/Webhooks"));
+const SalesOrderCreate = lazy(() => import("./pages/SalesOrderCreate"));
+const PurchaseBillCreate = lazy(() => import("./pages/PurchaseBillCreate"));
+const PurchaseBills = lazy(() => import("./pages/PurchaseBills"));
+const PartLibrary = lazy(() => import("./pages/PartLibrary"));
+const ResetData = lazy(() => import("./pages/ResetData"));
+const GSTReports = lazy(() => import("./pages/GSTReports"));
+const BankCash = lazy(() => import("./pages/BankCash"));
+const FinancialStatements = lazy(() => import("./pages/FinancialStatements"));
+const FixtureConcept = lazy(() => import("./pages/FixtureConcept"));
+const CADViewer = lazy(() => import("./pages/CADViewer"));
+const DrawingToCAD = lazy(() => import("./pages/DrawingToCAD"));
+const MachiningQuote = lazy(() => import("./pages/MachiningQuote"));
+const WorkerLayout = lazy(() => import("./pages/worker/WorkerLayout"));
+const WorkerHome = lazy(() => import("./pages/worker/WorkerHome"));
+const WorkerProduction = lazy(() => import("./pages/worker/WorkerProduction"));
+const WorkerQC = lazy(() => import("./pages/worker/WorkerQC"));
+const DocMasters = lazy(() => import("./pages/DocMasters"));
+const Assistant = lazy(() => import("./pages/Assistant"));
+const PurchaseRequisitions = lazy(() => import("./pages/PurchaseRequisitions"));
+const SourcingTendering = lazy(() => import("./pages/SourcingTendering"));
+const GoodsReceipt = lazy(() => import("./pages/GoodsReceipt"));
+const JobWorkOut = lazy(() => import("./pages/JobWorkOut"));
+const SpendAnalytics = lazy(() => import("./pages/SpendAnalytics"));
+
+function PageLoading() {
+  return (
+    <div className="min-h-[50vh] flex items-center justify-center">
+      <div className="h-6 w-6 rounded-full border-2 border-neutral-300 border-t-red-600 animate-spin" aria-label="Loading" />
+    </div>
+  );
+}
+
+const page = (C) => (
+  <Suspense fallback={<PageLoading />}>
+    <C />
+  </Suspense>
+);
+
+// `instant`: when this phone already has a signed-in user saved, show the page straight away
+// while the sign-in is re-checked in the background, instead of a blank "Loading..." first.
+// Used for Koshix (/m) so the app opens immediately. If the re-check fails the user is cleared
+// and this redirects to the login page as usual.
+function Protected({ children, instant = false }) {
+  const { user, loading } = useAuth();
+  const location = useLocation();
+  if (loading && instant && user) return children;
+  if (loading) return <div className="min-h-screen flex items-center justify-center text-slate-500">Loading...</div>;
+  // Remember where they were going, so signing in lands them back there (e.g. Koshix at /m)
+  // rather than always on the desktop dashboard.
+  if (!user) return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+  return children;
+}
+
+// Where the installed home-screen app opens (manifest start_url). Phones and small tablets go
+// to Koshix, the phone app at /m; larger screens go to the desktop ERP. 1024px matches the
+// desktop sidebar's own breakpoint in AppLayout.
+function Start() {
+  const phone = typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches;
+  return <Navigate to={phone ? "/m" : "/app"} replace />;
+}
 
 function App() {
   return (
@@ -97,85 +131,88 @@ function App() {
       <AuthProvider>
         <BrowserRouter>
           <Routes>
-            <Route path="/" element={<Landing />} />
+            <Route path="/" element={page(Landing)} />
             <Route path="/login" element={<Login />} />
-            <Route path="/forgot-password" element={<ForgotPassword />} />
-            <Route path="/reset-password" element={<ResetPassword />} />
-            <Route path="/portal" element={<Portal />} />
+            <Route path="/start" element={<Start />} />
+            <Route path="/forgot-password" element={page(ForgotPassword)} />
+            <Route path="/reset-password" element={page(ResetPassword)} />
+            <Route path="/portal" element={page(Portal)} />
             {/* Public on purpose: Meta requires an anonymously-reachable privacy policy URL
                 before it will let the WhatsApp app publish. Do not move under <Protected>. */}
-            <Route path="/privacy" element={<Privacy />} />
-            <Route path="/trial" element={<Trial />} />
-            <Route path="/app" element={<Protected><AppLayout /></Protected>}>
-              <Route index element={<Dashboard />} />
-              <Route path="profile" element={<Profile />} />
-              <Route path="inventory" element={<Inventory />} />
-              <Route path="bom" element={<BOMPage />} />
-              <Route path="work-orders" element={<WorkOrders />} />
-              <Route path="job-cards" element={<JobCards />} />
-              <Route path="quotations" element={<Quotations />} />
-              <Route path="purchase-orders" element={<PurchaseOrders />} />
-              <Route path="purchase-orders/new" element={<PurchaseOrderCreate />} />
-              <Route path="sale-orders/new" element={<SalesOrderCreate />} />
-              <Route path="purchase-bills" element={<PurchaseBills />} />
-              <Route path="purchase-bills/new" element={<PurchaseBillCreate />} />
-              <Route path="procurement/requisitions" element={<PurchaseRequisitions />} />
-              <Route path="procurement/sourcing" element={<SourcingTendering />} />
-              <Route path="procurement/goods-receipt" element={<GoodsReceipt />} />
-              <Route path="job-work-out" element={<JobWorkOut />} />
-              <Route path="procurement/spend-analytics" element={<SpendAnalytics />} />
-              <Route path="invoices" element={<Invoices />} />
-              <Route path="invoices/new" element={<InvoiceCreate />} />
-              <Route path="invoices/:id/edit" element={<InvoiceCreate />} />
-              <Route path="invoices/:id/eway" element={<EwayBillForm />} />
-              <Route path="docs/:kind" element={<DocList />} />
-              <Route path="leads" element={<Leads />} />
-              <Route path="customers" element={<Customers />} />
-              <Route path="suppliers" element={<Suppliers />} />
-              <Route path="qc" element={<QC />} />
-              <Route path="documents" element={<Documents />} />
-              <Route path="accounting" element={<Accounting />} />
-              <Route path="hr" element={<HR />} />
-              <Route path="marketing" element={<Marketing />} />
-              <Route path="settings" element={<Settings />} />
-              <Route path="audit" element={<AuditLog />} />
-              <Route path="trial-requests" element={<TrialRequests />} />
-              <Route path="users" element={<Users />} />
-              <Route path="payments-in" element={<PaymentIn />} />
-              <Route path="payments-out" element={<PaymentOut />} />
-              <Route path="expenses" element={<Expenses />} />
-              <Route path="statements" element={<PartyStatement />} />
-              <Route path="proforma" element={<ProformaInvoices />} />
-              <Route path="sale-returns" element={<SaleReturns />} />
-              <Route path="purchase-returns" element={<PurchaseReturns />} />
-              <Route path="parts" element={<Parts />} />
-              <Route path="part-library" element={<PartLibrary />} />
-              <Route path="fixture-concept" element={<FixtureConcept />} />
-              <Route path="cad-viewer" element={<CADViewer />} />
-              <Route path="drawing-to-cad" element={<DrawingToCAD />} />
-              <Route path="machining-quote" element={<MachiningQuote />} />
-              <Route path="machines" element={<Machines />} />
-              <Route path="planning" element={<Planning />} />
-              <Route path="costing" element={<Costing />} />
-              <Route path="iso" element={<ISO />} />
-              <Route path="recycle-bin" element={<RecycleBin />} />
-              <Route path="reset-data" element={<ResetData />} />
-              <Route path="gst-reports" element={<GSTReports />} />
-              <Route path="bank-cash" element={<BankCash />} />
-              <Route path="financial-statements" element={<FinancialStatements />} />
-              <Route path="doc-masters" element={<DocMasters />} />
-              <Route path="assistant" element={<Assistant />} />
-              <Route path="webhooks" element={<Webhooks />} />
-              <Route path="bulk-items" element={<BulkItems />} />
-              <Route path="reminders" element={<Reminders />} />
-              <Route path="scan/:entity/:id" element={<Scan />} />
+            <Route path="/privacy" element={page(Privacy)} />
+            <Route path="/trial" element={page(Trial)} />
+            <Route path="/app" element={<Protected>{page(AppLayout)}</Protected>}>
+              <Route index element={page(Dashboard)} />
+              <Route path="profile" element={page(Profile)} />
+              <Route path="inventory" element={page(Inventory)} />
+              <Route path="bom" element={page(BOMPage)} />
+              <Route path="work-orders" element={page(WorkOrders)} />
+              <Route path="job-cards" element={page(JobCards)} />
+              <Route path="quotations" element={page(Quotations)} />
+              <Route path="purchase-orders" element={page(PurchaseOrders)} />
+              <Route path="purchase-orders/new" element={page(PurchaseOrderCreate)} />
+              <Route path="sale-orders/new" element={page(SalesOrderCreate)} />
+              <Route path="purchase-bills" element={page(PurchaseBills)} />
+              <Route path="purchase-bills/new" element={page(PurchaseBillCreate)} />
+              <Route path="procurement/requisitions" element={page(PurchaseRequisitions)} />
+              <Route path="procurement/sourcing" element={page(SourcingTendering)} />
+              <Route path="procurement/goods-receipt" element={page(GoodsReceipt)} />
+              <Route path="job-work-out" element={page(JobWorkOut)} />
+              <Route path="procurement/spend-analytics" element={page(SpendAnalytics)} />
+              <Route path="invoices" element={page(Invoices)} />
+              <Route path="invoices/new" element={page(InvoiceCreate)} />
+              <Route path="invoices/:id/edit" element={page(InvoiceCreate)} />
+              <Route path="invoices/:id/eway" element={page(EwayBillForm)} />
+              <Route path="docs/:kind" element={page(DocList)} />
+              <Route path="leads" element={page(Leads)} />
+              <Route path="customers" element={page(Customers)} />
+              <Route path="suppliers" element={page(Suppliers)} />
+              <Route path="qc" element={page(QC)} />
+              <Route path="documents" element={page(Documents)} />
+              <Route path="accounting" element={page(Accounting)} />
+              <Route path="hr" element={page(HR)} />
+              <Route path="marketing" element={page(MarketingDashboard)} />
+              <Route path="marketing/content" element={page(Marketing)} />
+              <Route path="marketing/connections" element={page(MarketingConnections)} />
+              <Route path="settings" element={page(Settings)} />
+              <Route path="audit" element={page(AuditLog)} />
+              <Route path="trial-requests" element={page(TrialRequests)} />
+              <Route path="users" element={page(Users)} />
+              <Route path="payments-in" element={page(PaymentIn)} />
+              <Route path="payments-out" element={page(PaymentOut)} />
+              <Route path="expenses" element={page(Expenses)} />
+              <Route path="statements" element={page(PartyStatement)} />
+              <Route path="proforma" element={page(ProformaInvoices)} />
+              <Route path="sale-returns" element={page(SaleReturns)} />
+              <Route path="purchase-returns" element={page(PurchaseReturns)} />
+              <Route path="parts" element={page(Parts)} />
+              <Route path="part-library" element={page(PartLibrary)} />
+              <Route path="fixture-concept" element={page(FixtureConcept)} />
+              <Route path="cad-viewer" element={page(CADViewer)} />
+              <Route path="drawing-to-cad" element={page(DrawingToCAD)} />
+              <Route path="machining-quote" element={page(MachiningQuote)} />
+              <Route path="machines" element={page(Machines)} />
+              <Route path="planning" element={page(Planning)} />
+              <Route path="costing" element={page(Costing)} />
+              <Route path="iso" element={page(ISO)} />
+              <Route path="recycle-bin" element={page(RecycleBin)} />
+              <Route path="reset-data" element={page(ResetData)} />
+              <Route path="gst-reports" element={page(GSTReports)} />
+              <Route path="bank-cash" element={page(BankCash)} />
+              <Route path="financial-statements" element={page(FinancialStatements)} />
+              <Route path="doc-masters" element={page(DocMasters)} />
+              <Route path="assistant" element={page(Assistant)} />
+              <Route path="webhooks" element={page(Webhooks)} />
+              <Route path="bulk-items" element={page(BulkItems)} />
+              <Route path="reminders" element={page(Reminders)} />
+              <Route path="scan/:entity/:id" element={page(Scan)} />
             </Route>
-            <Route path="/worker" element={<Protected><WorkerLayout /></Protected>}>
-              <Route index element={<WorkerHome />} />
-              <Route path="production" element={<WorkerProduction />} />
-              <Route path="qc" element={<WorkerQC />} />
+            <Route path="/worker" element={<Protected>{page(WorkerLayout)}</Protected>}>
+              <Route index element={page(WorkerHome)} />
+              <Route path="production" element={page(WorkerProduction)} />
+              <Route path="qc" element={page(WorkerQC)} />
             </Route>
-            <Route path="/m" element={<Protected><MobileLayout /></Protected>}>
+            <Route path="/m" element={<Protected instant><MobileLayout /></Protected>}>
               <Route index element={<MobileHome />} />
               <Route path="dashboard" element={<MobileDashboard />} />
               <Route path="items" element={<MobileItems />} />

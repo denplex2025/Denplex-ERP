@@ -1,5 +1,7 @@
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap');
-@import url('https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@400,500,700,800,900&display=swap');
+/* One family across the app: Archivo, a grotesque cut for print and signage, used at three widths.
+   Normal width for reading, wider for headings, narrower with lining tabular figures for codes and
+   document numbers (where JetBrains Mono used to be). The rupee sign is in its latin-ext subset. */
+@import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -24,18 +26,19 @@
 
 body {
   margin: 0;
-  font-family: 'IBM Plex Sans', system-ui, sans-serif;
+  font-family: 'Archivo', system-ui, sans-serif;
+  font-feature-settings: "tnum" 1, "lnum" 1;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background-color: var(--bg);
   color: var(--text-primary);
 }
 
-.font-display { font-family: 'Cabinet Grotesk', 'IBM Plex Sans', sans-serif; letter-spacing: -0.01em; }
-.font-mono-tech { font-family: 'JetBrains Mono', monospace; }
+.font-display { font-family: 'Archivo', system-ui, sans-serif; font-stretch: 112%; letter-spacing: -0.012em; }
+.font-mono-tech { font-family: 'Archivo', system-ui, sans-serif; font-stretch: 85%; font-weight: 500; letter-spacing: 0.01em; font-feature-settings: "tnum" 1, "lnum" 1, "zero" 1; }
 
 code {
-  font-family: 'IBM Plex Mono', source-code-pro, Menlo, Monaco, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 @layer base {
@@ -130,3 +133,7 @@ button.w-6, button.w-7 { width: 2rem !important; }
 button.h-8 { height: 2.25rem !important; }
 button.w-8 { width: 2.25rem !important; }
 input.h-7, input.h-8, select.h-7, select.h-8 { height: 2.25rem !important; }
+
+/* Koshix (mobile app): sideways chip rows scroll without a visible bar. */
+.no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }

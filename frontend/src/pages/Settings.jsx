@@ -8,6 +8,8 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { PageHeader, Card } from "@/components/erp/Primitives";
+import MetaSettings from "@/components/erp/MetaSettings";
+import MarketplaceSettings from "@/components/erp/MarketplaceSettings";
 import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database } from "lucide-react";
 import { toast } from "sonner";
 import { CURRENCIES, money, getCurrency, setCurrency } from "@/lib/currency";
@@ -91,6 +93,15 @@ export default function Settings() {
     const params = new URLSearchParams(window.location.search);
     if (params.get("gdrive") === "connected") { toast.success("Google Drive connected"); refreshGd(); window.history.replaceState({}, "", "/app/settings"); setTab("gdrive"); }
     else if (params.get("gdrive") === "error") { toast.error("Google Drive connection failed — please try again"); window.history.replaceState({}, "", "/app/settings"); setTab("gdrive"); }
+    const meta = params.get("meta");
+    if (meta) {
+      if (meta === "connected") toast.success("Facebook and Instagram connected");
+      else if (meta === "partial") toast.warning("Connected, but Facebook left out some permissions. The tab lists them.");
+      else if (meta === "cancelled") toast.message("Facebook sign-in was cancelled");
+      else toast.error(params.get("reason") ? `Facebook didn't connect: ${params.get("reason")}` : "Facebook didn't connect. Try again.");
+      window.history.replaceState({}, "", "/app/settings"); setTab("meta");
+    } else if (params.get("tab") === "meta") { setTab("meta"); }
+    else if (params.get("tab") === "marketplaces") { setTab("marketplaces"); }
   }, []);
 
   const gdConnect = async () => {
@@ -145,24 +156,22 @@ export default function Settings() {
     catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
 
-  const webhookUrl = `${window.location.origin}/api/integrations/tradeindia/webhook?token=${s.tradeindia_webhook_secret || "<set-secret-first>"}`;
-  const copy = (text) => { navigator.clipboard.writeText(text); toast.success("Copied"); };
 
   return (
     <div data-testid="settings-page">
-      <PageHeader overline="Administration" title="Settings & Integrations" subtitle="Connect email mailboxes (Gmail/Outlook/Yahoo), Twilio WhatsApp, Indiamart/TradeIndia, customize your invoice template, and manage 2FA." />
+      <PageHeader overline="Administration" title="Settings & Integrations" subtitle="Connect email mailboxes (Gmail/Outlook/Yahoo), Twilio WhatsApp, IndiaMART and TradeIndia, customize your invoice template, and manage 2FA." />
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="rounded-sm bg-slate-100 mb-4 flex-wrap h-auto">
           <TabsTrigger value="company" className="rounded-sm" data-testid="tab-company">Company</TabsTrigger>
           <TabsTrigger value="marketing" className="rounded-sm" data-testid="tab-marketing">Marketing Site</TabsTrigger>
           <TabsTrigger value="gdrive" className="rounded-sm" data-testid="tab-gdrive">Google Drive</TabsTrigger>
+          <TabsTrigger value="meta" className="rounded-sm" data-testid="tab-meta">Facebook & Instagram</TabsTrigger>
           <TabsTrigger value="template" className="rounded-sm" data-testid="tab-template">Invoice Template</TabsTrigger>
           <TabsTrigger value="email" className="rounded-sm" data-testid="tab-email">Email Accounts</TabsTrigger>
           <TabsTrigger value="system-email" className="rounded-sm" data-testid="tab-system-email">System Email</TabsTrigger>
           <TabsTrigger value="vyapar" className="rounded-sm" data-testid="tab-vyapar">Vyapar Import</TabsTrigger>
           <TabsTrigger value="twilio" className="rounded-sm" data-testid="tab-twilio">Twilio WhatsApp</TabsTrigger>
-          <TabsTrigger value="indiamart" className="rounded-sm" data-testid="tab-indiamart">Indiamart</TabsTrigger>
-          <TabsTrigger value="tradeindia" className="rounded-sm" data-testid="tab-tradeindia">TradeIndia</TabsTrigger>
+          <TabsTrigger value="marketplaces" className="rounded-sm" data-testid="tab-marketplaces">IndiaMART & TradeIndia</TabsTrigger>
           <TabsTrigger value="2fa" className="rounded-sm" data-testid="tab-2fa">Security & 2FA</TabsTrigger>
         </TabsList>
 
@@ -412,32 +421,12 @@ export default function Settings() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="indiamart">
-          <Card className="p-6">
-            <p className="text-sm text-slate-600 mb-3">Get your <strong>glusr_crm_key</strong> from Indiamart Seller Panel → Lead Manager → API. Pulls the last 7 days of leads by default.</p>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <Fld label="Indiamart CRM Key"><Input type="password" value={s.indiamart_crm_key || ""} onChange={e=>setF("indiamart_crm_key", e.target.value)} className="rounded-sm font-mono-tech" data-testid="indiamart-key" /></Fld>
-            </div>
-            <div className="mt-4"><Button onClick={save} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="save-indiamart"><Save className="h-4 w-4 mr-1" /> Save</Button></div>
-          </Card>
+        <TabsContent value="marketplaces">
+          <MarketplaceSettings />
         </TabsContent>
 
-        <TabsContent value="tradeindia">
-          <Card className="p-6">
-            <p className="text-sm text-slate-600 mb-3">Set a secret token below, then paste this webhook URL in your TradeIndia "Lead Webhook" settings. Each lead POSTed will be auto-added.</p>
-            <Fld label="Webhook Secret Token (your choice)">
-              <Input value={s.tradeindia_webhook_secret || ""} onChange={e=>setF("tradeindia_webhook_secret", e.target.value)} placeholder="long-random-string" className="rounded-sm font-mono-tech" data-testid="ti-secret" />
-            </Fld>
-            <div className="mt-3"><Button onClick={save} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="save-tradeindia"><Save className="h-4 w-4 mr-1" /> Save</Button></div>
-            <div className="mt-5 border border-slate-200 p-3 bg-slate-50">
-              <div className="text-xs uppercase tracking-wider text-slate-600 mb-1">Your webhook URL</div>
-              <div className="flex items-center justify-between gap-2">
-                <code className="text-xs font-mono-tech text-slate-700 break-all">{webhookUrl}</code>
-                <Button size="sm" variant="outline" className="rounded-sm" onClick={()=>copy(webhookUrl)}><Copy className="h-3 w-3 mr-1" /> Copy</Button>
-              </div>
-              <p className="text-xs text-slate-500 mt-2">Accepts JSON: {`{ name, company, phone, email, product, message, city, state, external_id }`}</p>
-            </div>
-          </Card>
+        <TabsContent value="meta">
+          <MetaSettings />
         </TabsContent>
 
         <TabsContent value="gdrive">

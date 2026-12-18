@@ -303,7 +303,7 @@ async def audit_writes_mw(request: Request, call_next):
         logger.warning("audit writes mw failed: %s", e)
     return response
 
-ROLES = ["admin", "manager", "production", "qc", "accountant", "ca", "sales", "design", "employee", "trial"]
+ROLES = ["admin", "manager", "production", "qc", "accountant", "ca", "sales", "marketing", "design", "employee", "trial"]
 
 # ---------------- helpers ----------------
 def now_iso() -> str:
@@ -411,6 +411,7 @@ MODULE_PATHS = [
     ("/api/iso-documents", "quality"),
     # marketing
     ("/api/campaigns", "marketing"),
+    ("/api/marketing", "marketing"),
     # hr
     ("/api/employees", "hr"),
     ("/api/attendance", "hr"),
@@ -458,7 +459,9 @@ MODULE_DEFAULT_ROLES = {
     "production":     {"manager", "production", "design", "accountant", "qc", "trial", "employee"},
     "procurement":    {"manager", "accountant", "ca", "production", "trial"},
     "quality":        {"manager", "qc", "production", "trial", "employee"},
-    "marketing":      {"manager", "sales", "trial"},
+    # Marketing has its own role since Dec 2026; sales no longer gets it by default (an admin can
+    # still switch it on per person in Users & Permissions).
+    "marketing":      {"manager", "marketing", "trial"},
     "hr":             {"manager", "trial"},
     "administration": set(),   # admin only; its own routes carry the exceptions
 }
@@ -763,7 +766,7 @@ class RegisterIn(BaseModel):
     name: str
     email: EmailStr
     password: str
-    role: Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "design", "employee", "trial"] = "employee"
+    role: Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "marketing", "design", "employee", "trial"] = "employee"
     unit: Optional[str] = "Unit 1"
 
 class TrialRequestIn(BaseModel):
@@ -829,6 +832,11 @@ class Lead(BaseModel):
     requirement: Optional[str] = ""
     status: Literal["new", "contacted", "qualified", "converted", "lost"] = "new"
     notes: Optional[str] = ""
+    # Filled for enquiries pulled from IndiaMART / TradeIndia (marketplace_leads.py); editable too.
+    product: Optional[str] = None
+    quantity: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
     created_at: str = Field(default_factory=now_iso)
 
 class Supplier(BaseModel):
@@ -2621,7 +2629,7 @@ class UserUpdateIn(BaseModel):
     that module even if the role wouldn't normally get it, False hides it even if the role would."""
     name: Optional[str] = None
     email: Optional[EmailStr] = None
-    role: Optional[Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "design", "employee", "trial"]] = None
+    role: Optional[Literal["admin", "manager", "production", "qc", "accountant", "ca", "sales", "marketing", "design", "employee", "trial"]] = None
     unit: Optional[str] = None
     module_access: Optional[Dict[str, bool]] = None
 
@@ -2771,7 +2779,9 @@ async def list_leads(user=Depends(get_current_user)):
 
 @api.put("/leads/{lid}")
 async def update_lead(lid: str, l: Lead, user=Depends(require_roles("admin", "manager", "sales"))):
-    data = l.model_dump(); data.pop("id", None); data.pop("created_at", None)
+    # exclude_none: the marketplace fields (product, quantity, city, state) stay as they are when a
+    # screen that doesn't know about them saves the lead.
+    data = l.model_dump(exclude_none=True); data.pop("id", None); data.pop("created_at", None)
     await db.leads.update_one({"id": lid}, {"$set": data})
     return {"ok": True}
 
@@ -7706,6 +7716,8 @@ async def receive_webhook(source: str, token: str, request: Request, background_
         await db.webhook_events.insert_one(dict(ev))
         if sig_ok:
             background_tasks.add_task(_process_meta_background, ev["id"], body)
+            # Same delivery also feeds the Marketing dashboard (counts, comments, Lead Ads).
+            background_tasks.add_task(_record_marketing_events, body)
         # Always 2xx. Meta retries on non-2xx and disables a webhook that keeps failing, so a
         # signature-format mismatch or a cold start must never surface as an error.
         return {"ok": True, "received": True, "result": ev["result"]}
@@ -7974,7 +7986,7 @@ async def del_att(aid: str, user=Depends(require_roles("admin", "manager"))):
 
 # ---------------- P1: Marketing / Social Campaigns ----------------
 @api.post("/campaigns")
-async def create_camp(c: Campaign, user=Depends(require_roles("admin", "manager", "sales", "trial"))):
+async def create_camp(c: Campaign, user=Depends(require_roles("admin", "manager", "sales", "marketing", "trial"))):
     doc = c.model_dump()
     await db.campaigns.insert_one(doc)
     return serialize(doc)
@@ -7984,15 +7996,425 @@ async def list_camp(user=Depends(get_current_user)):
     return await list_collection(db.campaigns)
 
 @api.put("/campaigns/{cid}")
-async def upd_camp(cid: str, c: Campaign, user=Depends(require_roles("admin", "manager", "sales"))):
+async def upd_camp(cid: str, c: Campaign, user=Depends(require_roles("admin", "manager", "sales", "marketing"))):
     data = c.model_dump(); data.pop("id", None); data.pop("created_at", None)
     await db.campaigns.update_one({"id": cid}, {"$set": data})
     return {"ok": True}
 
 @api.delete("/campaigns/{cid}")
-async def del_camp(cid: str, user=Depends(require_roles("admin", "manager", "sales"))):
+async def del_camp(cid: str, user=Depends(require_roles("admin", "manager", "sales", "marketing"))):
     await db.campaigns.delete_one({"id": cid})
     return {"ok": True}
+
+# ---------------- Marketing: live Meta data (Facebook Page, Instagram, WhatsApp) ----------------
+# Pure Graph API / webhook parsing lives in meta_marketing.py. Here: storage, cache and routes.
+# Events (WhatsApp messages, comments, mentions, Lead Ads) arrive by webhook within seconds and are
+# stored in db.marketing_events. Follower and reach numbers are not pushed by Meta, so they are read
+# from the Graph API and cached in settings for META_REFRESH_SECONDS (default 15 minutes).
+import meta_marketing as _mm
+
+_MKT_CACHE_KEY = "marketing_meta_cache"
+_mkt_lock = asyncio.Lock()
+MKT_REFRESH_SECONDS = int(os.environ.get("META_REFRESH_SECONDS", "900") or 900)
+
+# Facebook Page and Instagram connection, set by an admin in Settings, Facebook and Instagram.
+# Stored in db.settings _id "meta_marketing". Secrets are kept encrypted (same Fernet key as the
+# mailbox passwords) and never sent back to the browser:
+#   app_id, login_config_id              the Meta app the ERP signs in through (not secret)
+#   app_secret_encrypted                 optional; the WhatsApp webhook's App Secret is used if empty
+#   user_token_encrypted, user_token_expires_at   long-lived user token from Connect with Facebook
+#   page_id, page_name, page_token_encrypted       the chosen Page and its own token (doesn't expire)
+#   ig_user_id, ig_username, pages[]     linked Instagram account; Pages the user could pick from
+#   system_token_encrypted               a pasted System User token, the other way to connect
+# The META_ACCESS_TOKEN / META_FB_PAGE_ID variables still work and are used only when nothing is
+# connected here.
+_META_SETTINGS_KEY = "meta_marketing"
+
+
+def _meta_redirect_uri() -> str:
+    explicit = os.environ.get("META_OAUTH_REDIRECT_URI", "").strip()
+    if explicit:
+        return explicit
+    base = GOOGLE_OAUTH_REDIRECT_URI.split("/api/", 1)[0]
+    return f"{base}/api/marketing/meta/oauth/callback"
+
+
+async def _meta_app_secret(cfg: Dict[str, Any]) -> str:
+    if cfg.get("app_secret_encrypted"):
+        return _dec(cfg["app_secret_encrypted"])
+    return ((await get_setting("webhooks") or {}).get("meta") or {}).get("app_secret", "") or ""
+
+
+async def _meta_env() -> Dict[str, str]:
+    env = _mm.meta_env()
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    page_token = _dec(cfg["page_token_encrypted"]) if cfg.get("page_token_encrypted") else ""
+    user_token = _dec(cfg["user_token_encrypted"]) if cfg.get("user_token_encrypted") else ""
+    system_token = _dec(cfg["system_token_encrypted"]) if cfg.get("system_token_encrypted") else ""
+    if page_token or user_token or system_token:
+        env.update({
+            "token": system_token or user_token,
+            "page_token": page_token,
+            "page_id": cfg.get("page_id", "") or env["page_id"],
+            "ig_user_id": cfg.get("ig_user_id", "") or env["ig_user_id"],
+            "source": "settings",
+        })
+    elif env["token"]:
+        env["source"] = "railway"
+    return env
+
+
+def _meta_connected(env: Dict[str, str]) -> bool:
+    return bool(env.get("token") or (env.get("page_token") and env.get("page_id")))
+
+
+async def _meta_pick_page(cl: "httpx.AsyncClient", token: str, page_id: str = "") -> Dict[str, Any]:
+    """Pages the token can see, and the one chosen (page_id, or the only/first one)."""
+    acc = await _mm.graph_get(cl, "me/accounts", token, fields="id,name,access_token,instagram_business_account", limit=50)
+    rows = acc.get("data") or []
+    if not rows:
+        raise _mm.GraphError("No Facebook Page came back. Choose the Denplex Page when Facebook asks which Pages to share.")
+    chosen = next((r for r in rows if str(r.get("id")) == str(page_id)), None) or rows[0]
+    ig_id = str(((chosen.get("instagram_business_account") or {}).get("id")) or "")
+    ig_username = ""
+    if ig_id:
+        try:
+            ig = await _mm.graph_get(cl, ig_id, chosen.get("access_token") or token, fields="username")
+            ig_username = ig.get("username", "")
+        except _mm.GraphError:
+            pass
+    return {
+        "pages": [{"id": str(r.get("id")), "name": r.get("name", "")} for r in rows],
+        "page_id": str(chosen.get("id")), "page_name": chosen.get("name", ""),
+        "page_token_encrypted": _enc(chosen.get("access_token") or token),
+        "ig_user_id": ig_id, "ig_username": ig_username,
+    }
+
+
+async def _meta_missing_perms(cl: "httpx.AsyncClient", token: str) -> List[Dict[str, str]]:
+    """Permissions the ERP asks for that this token doesn't hold (empty if Meta won't say)."""
+    try:
+        rows = (await _mm.graph_get(cl, "me/permissions", token)).get("data") or []
+    except _mm.GraphError:
+        return []
+    return _mm.missing_permissions(rows) if rows else []
+
+
+async def _meta_after_connect(user_name: str, how: str):
+    """Fresh numbers next time the dashboard opens, Page events switched on, and an audit line."""
+    await db.settings.delete_one({"_id": _MKT_CACHE_KEY})
+    env = await _meta_env()
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            await _mm.graph_post(cl, f'{env["page_id"]}/subscribed_apps', env["page_token"],
+                                 subscribed_fields=",".join(_mm.PAGE_WEBHOOK_FIELDS))
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {"$set": {"subscribe_error": ""}})
+    except Exception as e:
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {"$set": {"subscribe_error": str(e)[:300]}})
+    await write_audit(user_name, "meta_connect", "settings", env.get("page_id", ""), {"how": how})
+
+
+class MetaSettingsIn(BaseModel):
+    app_id: Optional[str] = None
+    login_config_id: Optional[str] = None
+    app_secret: Optional[str] = ""      # write-only; blank keeps what is saved
+    system_token: Optional[str] = ""    # write-only; blank keeps what is saved
+    page_id: Optional[str] = None       # switch to another Page the saved token can see
+
+
+@api.get("/settings/meta")
+async def get_meta_settings(user=Depends(require_roles("admin"))):
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    env = await _meta_env()
+    wh_secret = bool(((await get_setting("webhooks") or {}).get("meta") or {}).get("app_secret"))
+    return {
+        "app_id": cfg.get("app_id", ""), "login_config_id": cfg.get("login_config_id", ""),
+        "app_secret_set": bool(cfg.get("app_secret_encrypted")), "webhook_app_secret_set": wh_secret,
+        "redirect_uri": _meta_redirect_uri(),
+        "connected": _meta_connected(env), "source": env.get("source", ""),
+        "how": cfg.get("how", ""), "page": {"id": cfg.get("page_id", ""), "name": cfg.get("page_name", "")} if cfg.get("page_id") else None,
+        "instagram": {"id": cfg.get("ig_user_id", ""), "username": cfg.get("ig_username", "")} if cfg.get("ig_user_id") else None,
+        "pages": cfg.get("pages", []), "user_token_expires_at": cfg.get("user_token_expires_at", ""),
+        "connected_at": cfg.get("connected_at", ""), "connected_by": cfg.get("connected_by", ""),
+        "subscribe_error": cfg.get("subscribe_error", ""),
+        "missing_permissions": cfg.get("missing_permissions", []) if _meta_connected(env) and env.get("source") == "settings" else [],
+        "last_error": cfg.get("last_error", ""),
+    }
+
+
+@api.put("/settings/meta")
+async def put_meta_settings(body: MetaSettingsIn, user=Depends(require_roles("admin"))):
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    upd: Dict[str, Any] = {}
+    if body.app_id is not None:
+        upd["app_id"] = body.app_id.strip()
+    if body.login_config_id is not None:
+        upd["login_config_id"] = body.login_config_id.strip()
+    if (body.app_secret or "").strip():
+        upd["app_secret_encrypted"] = _enc(body.app_secret.strip())
+    token = (body.system_token or "").strip()
+    new_page = (body.page_id or "").strip()
+    if token or (new_page and new_page != cfg.get("page_id")):
+        if token:
+            use = token
+        elif cfg.get("system_token_encrypted"):
+            use = _dec(cfg["system_token_encrypted"])
+        elif cfg.get("user_token_encrypted"):
+            use = _dec(cfg["user_token_encrypted"])
+        else:
+            raise HTTPException(400, "Connect with Facebook first, then pick the Page")
+        try:
+            async with httpx.AsyncClient(timeout=20) as cl:
+                picked = await _meta_pick_page(cl, use, new_page)
+                if token:
+                    picked["missing_permissions"] = await _meta_missing_perms(cl, token)
+        except _mm.GraphError as e:
+            raise HTTPException(400, f"Meta didn't accept that: {e}")
+        upd.update(picked)
+        if token:
+            upd.update({"system_token_encrypted": _enc(token), "how": "system_user",
+                        "user_token_encrypted": "", "user_token_expires_at": ""})
+        upd.update({"connected_at": now_iso(), "connected_by": user["name"]})
+    if upd:
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {"$set": upd}, upsert=True)
+    if "page_token_encrypted" in upd:
+        await _meta_after_connect(user["name"], "system_user" if token else "page_change")
+    return await get_meta_settings(user)
+
+
+@api.get("/settings/meta/oauth/start")
+async def meta_oauth_start(user=Depends(require_roles("admin"))):
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    if not cfg.get("app_id"):
+        raise HTTPException(400, "Enter the Meta App ID first")
+    if not await _meta_app_secret(cfg):
+        raise HTTPException(400, "Enter the Meta App Secret first")
+    state = secrets.token_urlsafe(16)
+    await db.settings.update_one({"_id": _META_SETTINGS_KEY},
+                                 {"$set": {"oauth_state": state, "oauth_by": user["name"]}}, upsert=True)
+    return {"auth_url": _mm.oauth_dialog_url(cfg["app_id"], _meta_redirect_uri(), state, cfg.get("login_config_id", ""))}
+
+
+@api.get("/marketing/meta/oauth/callback")
+async def meta_oauth_callback(code: str = "", state: str = "", error: str = "", error_reason: str = ""):
+    from fastapi.responses import RedirectResponse
+    from urllib.parse import quote
+    back = f"{QR_BASE_URL}/app/settings?tab=meta&meta="
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    if error or not code:
+        return RedirectResponse(back + ("cancelled" if error_reason == "user_denied" else "error"))
+    if not state or state != cfg.get("oauth_state"):
+        return RedirectResponse(back + "error")
+    secret = await _meta_app_secret(cfg)
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            short = await _mm.oauth_token(cl, client_id=cfg.get("app_id", ""), client_secret=secret,
+                                          redirect_uri=_meta_redirect_uri(), code=code)
+            long = await _mm.oauth_token(cl, grant_type="fb_exchange_token", client_id=cfg.get("app_id", ""),
+                                         client_secret=secret, fb_exchange_token=short.get("access_token", ""))
+            user_token = long.get("access_token") or short.get("access_token") or ""
+            picked = await _meta_pick_page(cl, user_token, cfg.get("page_id", ""))
+            missing = await _meta_missing_perms(cl, user_token)
+    except _mm.GraphError as e:
+        await db.settings.update_one({"_id": _META_SETTINGS_KEY},
+                                     {"$set": {"last_error": str(e)[:300]}, "$unset": {"oauth_state": ""}})
+        return RedirectResponse(back + "error&reason=" + quote(str(e)[:160]))
+    expires = ""
+    if long.get("expires_in"):
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=int(long["expires_in"]))).isoformat()
+    who = cfg.get("oauth_by", "")
+    await db.settings.update_one({"_id": _META_SETTINGS_KEY}, {
+        "$set": {**picked, "user_token_encrypted": _enc(user_token), "user_token_expires_at": expires,
+                 "system_token_encrypted": "", "how": "facebook_login", "missing_permissions": missing,
+                 "connected_at": now_iso(), "connected_by": who, "last_error": ""},
+        "$unset": {"oauth_state": "", "oauth_by": ""}}, upsert=True)
+    await _meta_after_connect(who or "admin", "facebook_login")
+    return RedirectResponse(back + ("partial" if missing else "connected"))
+
+
+@api.post("/settings/meta/disconnect")
+async def meta_disconnect(user=Depends(require_roles("admin"))):
+    keep = ("app_id", "login_config_id", "app_secret_encrypted")
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    await db.settings.replace_one({"_id": _META_SETTINGS_KEY},
+                                  {"_id": _META_SETTINGS_KEY, **{k: cfg[k] for k in keep if k in cfg}}, upsert=True)
+    await db.settings.delete_one({"_id": _MKT_CACHE_KEY})
+    await write_audit(user["name"], "meta_disconnect", "settings", cfg.get("page_id", ""), {})
+    return {"ok": True}
+
+
+
+async def _record_marketing_events(body: Any):
+    """Store marketing events from one Meta webhook delivery. Runs after the webhook has been
+    acknowledged, so a failure here never makes Meta retry or disable the webhook."""
+    try:
+        rows = _mm.normalize_webhook(body)
+    except Exception as e:  # a payload shape we don't know must not break the PO capture
+        logging.warning("marketing webhook parse failed: %s", e)
+        return
+    for r in rows:
+        key = f'{r["channel"]}:{r["kind"]}:{r.get("ref") or new_id()}'
+        doc = {**r, "id": key, "received_at": now_iso()}
+        try:
+            res = await db.marketing_events.update_one({"id": key}, {"$setOnInsert": doc}, upsert=True)
+            if r["kind"] == "lead" and res.upserted_id is not None:
+                await _import_meta_lead(r)
+        except Exception as e:
+            logging.warning("marketing event %s not stored: %s", key, e)
+
+
+async def _import_meta_lead(ev: Dict[str, Any]):
+    """A Lead Ad form was filled: read the answers from the Graph API and add a NEW lead to Sales →
+    Leads (source meta_ads). Without a token only the event is kept; the lead can't be read."""
+    env = await _meta_env()
+    lead_id = (ev.get("extra") or {}).get("leadgen_id") or ""
+    if not _meta_connected(env) or not lead_id:
+        return
+    if await db.leads.find_one({"meta_leadgen_id": lead_id}, {"_id": 1}):
+        return
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            ids = await _mm.resolve_ids(cl, env)
+            lead = await _mm.graph_get(cl, lead_id, ids["page_token"],
+                                       fields="field_data,created_time,ad_name,campaign_name,form_id")
+    except _mm.GraphError as e:
+        await db.marketing_events.update_one({"id": f"facebook:lead:{lead_id}"}, {"$set": {"import_error": str(e)}})
+        logging.warning("Meta lead %s could not be read: %s", lead_id, e)
+        return
+    f = _mm.lead_fields(lead)
+    doc = Lead(name=f["name"], company=f["company"], phone=f["phone"], email=f["email"],
+               source="meta_ads", requirement=f["requirement"], notes=f["notes"]).model_dump()
+    doc["meta_leadgen_id"] = lead_id
+    await db.leads.insert_one(doc)
+    await db.marketing_events.update_one({"id": f"facebook:lead:{lead_id}"},
+                                         {"$set": {"who": f["name"], "lead_id": doc["id"]}})
+
+
+async def _marketing_snapshot(days: int, force: bool) -> Dict[str, Any]:
+    """Cached Graph API numbers. Returns {} when Meta isn't connected."""
+    env = await _meta_env()
+    if not _meta_connected(env):
+        return {}
+    cache = await get_setting(_MKT_CACHE_KEY)
+    fresh = False
+    if cache.get("fetched_at") and cache.get("days") == days:
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(cache["fetched_at"])).total_seconds()
+            fresh = age < MKT_REFRESH_SECONDS
+        except ValueError:
+            pass
+    if fresh and not force:
+        return cache
+    async with _mkt_lock:
+        cache = await get_setting(_MKT_CACHE_KEY)  # another request may have refreshed it
+        try:
+            snap = await _mm.fetch_snapshot(days, env=env)
+            snap["error"] = ""
+            await db.settings.update_one({"_id": _MKT_CACHE_KEY}, {"$set": snap}, upsert=True)
+            return snap
+        except _mm.GraphError as e:
+            # Keep showing the last good numbers, with the reason they are not current.
+            await db.settings.update_one({"_id": _MKT_CACHE_KEY}, {"$set": {"error": str(e), "error_at": now_iso()}}, upsert=True)
+            cache["error"] = str(e)
+            return cache
+        except Exception as e:
+            logging.warning("Meta snapshot failed: %s", e)
+            cache["error"] = "Could not reach Meta just now"
+            return cache
+
+
+@api.get("/marketing/dashboard")
+async def marketing_dashboard(days: int = 28, refresh: bool = False, user=Depends(get_current_user)):
+    days = max(7, min(int(days or 28), 30))
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(days=days)).isoformat()
+    events = await db.marketing_events.find({"at": {"$gte": since}}, {"_id": 0}).to_list(50000)
+    token_set = _meta_connected(await _meta_env())
+    if not token_set and not events:
+        # Nothing connected yet: show the layout with clearly labelled sample numbers.
+        return _mm.sample_dashboard(days, now)
+
+    snap = await _marketing_snapshot(days, force=bool(refresh) and user.get("role") in ("admin", "manager", "marketing"))
+    supplier_keys = {k for k in (_aisensy_norm_phone(s.get("phone")) for s in
+                     await db.suppliers.find({}, {"_id": 0, "phone": 1}).to_list(5000)) if k}
+    wa = _mm.whatsapp_summary(events, min(days, 7), now, supplier_keys)
+    wa["connected"] = any(e.get("channel") == "whatsapp" for e in events)
+
+    feed = [e for e in events if e.get("kind") not in ("wa_status", "wa_out")]
+    feed.sort(key=lambda e: e.get("at") or "", reverse=True)
+    activity = [{k: e.get(k) for k in ("channel", "kind", "at", "who", "detail", "extra", "lead_id")} for e in feed[:30]]
+    for a in activity:  # never send more of a WhatsApp number than its last four digits
+        if a.get("extra"):
+            a["extra"] = {k: v for k, v in a["extra"].items() if k in ("phone_tail", "status")}
+
+    meta_leads = await db.leads.find({"source": "meta_ads", "created_at": {"$gte": since}},
+                                     {"_id": 0, "id": 1, "name": 1, "company": 1, "status": 1, "created_at": 1}
+                                     ).sort("created_at", -1).to_list(500)
+    return {
+        "sample": False,
+        "token_set": token_set,
+        "facebook": snap.get("facebook") or {"connected": False},
+        "instagram": snap.get("instagram") or {"connected": False},
+        "whatsapp": wa,
+        "activity": activity,
+        "comments": sum(1 for e in events if e.get("kind") == "comment"),
+        "leads": {"meta_ads": len(meta_leads), "recent": meta_leads[:5]},
+        "error": snap.get("error", ""),
+        "days": days,
+        "fetched_at": snap.get("fetched_at") or "",
+        "refresh_seconds": MKT_REFRESH_SECONDS,
+        "server_time": now.isoformat(),
+    }
+
+
+@api.get("/marketing/meta/status")
+async def marketing_meta_status(user=Depends(require_roles("admin", "manager", "marketing"))):
+    env = await _meta_env()
+    meta_cfg = (await get_setting("webhooks") or {}).get("meta") or {}
+    out: Dict[str, Any] = {
+        "token_set": _meta_connected(env), "graph_version": env["version"], "source": env.get("source", ""),
+        "page": None, "instagram": None, "page_subscribed_fields": [],
+        "whatsapp": {"waba_id": meta_cfg.get("waba_id", ""), "webhook_enabled": meta_cfg.get("enabled", True),
+                     "app_secret_set": bool(meta_cfg.get("app_secret"))},
+        "webhook_url_set": bool(meta_cfg.get("secret")),
+        "last_event": {}, "error": "",
+    }
+    for ch in ("whatsapp", "facebook", "instagram"):
+        last = await db.marketing_events.find({"channel": ch}, {"_id": 0, "at": 1}).sort("at", -1).to_list(1)
+        out["last_event"][ch] = last[0]["at"] if last else ""
+    if _meta_connected(env):
+        try:
+            async with httpx.AsyncClient(timeout=20) as cl:
+                ids = await _mm.resolve_ids(cl, env)
+                out["page"] = {"id": ids["page_id"], "name": ids["page_name"]}
+                if ids["ig_user_id"]:
+                    ig = await _mm.graph_get(cl, ids["ig_user_id"], ids["page_token"], fields="username")
+                    out["instagram"] = {"id": ids["ig_user_id"], "username": ig.get("username", "")}
+                subs = await _mm.graph_get(cl, f'{ids["page_id"]}/subscribed_apps', ids["page_token"])
+                for app_row in (subs.get("data") or []):
+                    out["page_subscribed_fields"].extend(app_row.get("subscribed_fields") or [])
+        except _mm.GraphError as e:
+            out["error"] = str(e)
+    return out
+
+
+@api.post("/marketing/meta/subscribe-page")
+async def marketing_subscribe_page(user=Depends(require_roles("admin", "manager"))):
+    """Ask Meta to send this Page's comments, mentions and Lead Ads to the ERP's webhook. The app's
+    callback URL for the Page product must already be set in the Meta app dashboard."""
+    env = await _meta_env()
+    if not _meta_connected(env):
+        raise HTTPException(400, "Meta is not connected yet. An admin can connect it in Settings, Facebook and Instagram.")
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            ids = await _mm.resolve_ids(cl, env)
+            await _mm.graph_post(cl, f'{ids["page_id"]}/subscribed_apps', ids["page_token"],
+                                 subscribed_fields=",".join(_mm.PAGE_WEBHOOK_FIELDS))
+    except _mm.GraphError as e:
+        raise HTTPException(400, f"Meta refused: {e}")
+    await write_audit(user["name"], "meta_page_subscribe", "settings", ids["page_id"],
+                      {"fields": _mm.PAGE_WEBHOOK_FIELDS})
+    return {"ok": True, "page_id": ids["page_id"], "fields": _mm.PAGE_WEBHOOK_FIELDS}
 
 # ---------------- P1: Document Revisions (ISO 9001 etc.) ----------------
 @api.post("/documents/{did}/revisions")
@@ -8140,7 +8562,8 @@ class IntegrationSettingsIn(BaseModel):
     twilio_account_sid: Optional[str] = ""
     twilio_auth_token: Optional[str] = ""
     twilio_whatsapp_from: Optional[str] = ""
-    indiamart_crm_key: Optional[str] = ""
+    # indiamart_crm_key used to live here in plain text; it now lives encrypted in Settings,
+    # IndiaMART & TradeIndia (db.settings "marketplace_leads"), moved there at startup.
     tradeindia_webhook_secret: Optional[str] = ""
     company_name: Optional[str] = "Denplex Engineering Company"
     company_gstin: Optional[str] = ""
@@ -8203,6 +8626,7 @@ async def get_integrations(user=Depends(require_roles("admin"))):
     out["system_smtp_configured"] = bool(out.get("system_smtp_app_password_encrypted"))
     out["system_smtp_app_password"] = ""
     out.pop("system_smtp_app_password_encrypted", None)
+    out.pop("indiamart_crm_key", None)
     return out
 
 @api.put("/settings/integrations")
@@ -11442,46 +11866,365 @@ async def list_credit_notes(user=Depends(get_current_user)):
 async def credit_note_pdf(did: str, user=Depends(get_current_user)):
     return await _generic_doc_pdf(db.credit_notes, did, "Credit Note", "Bill To", "customer", db.customers, "credit_note")
 
-# ---------- Indiamart pull leads ----------
+# ---------- IndiaMART and TradeIndia: buyer enquiries into Sales > Leads ----------
+# Parsing and the marketplaces' own rules live in marketplace_leads.py. Here: settings, storage,
+# the background check and the routes.
+#
+# Settings live in db.settings _id "marketplace_leads", one sub-document per marketplace:
+#   indiamart:  key_encrypted, key_hint
+#   tradeindia: userid, profile_id, key_encrypted, key_hint
+# and for both: enabled, interval_min, connected_at, connected_by, last_call_at, last_ok_at,
+# synced_until, last_added, last_fetched, total_added, last_error, blocked_until.
+# Keys are encrypted with the same Fernet key as the mailbox passwords and never sent back to the
+# browser. Both APIs carry the key in the URL, so no URL is logged and every stored error goes
+# through _ml.redact().
+import marketplace_leads as _ml
+
+_ML_KEY = "marketplace_leads"
+_ML_SOURCES = ("indiamart", "tradeindia")
+
+
+def _ml_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ml_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _ml_parse(iso: Any) -> Optional[datetime]:
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _ml_has_creds(source: str, c: Dict[str, Any]) -> bool:
+    if source == "indiamart":
+        return bool(c.get("key_encrypted"))
+    return bool(c.get("key_encrypted") and c.get("userid") and c.get("profile_id"))
+
+
+def _ml_min_gap(source: str) -> timedelta:
+    return _ml.INDIAMART_MIN_GAP if source == "indiamart" else _ml.TRADEINDIA_MIN_GAP
+
+
+def _ml_public(source: str, c: Dict[str, Any]) -> Dict[str, Any]:
+    """What the browser may see. Never a key, only its first and last few characters."""
+    connected = _ml_has_creds(source, c)
+    interval = _ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN))
+    last_call = _ml_parse(c.get("last_call_at"))
+    next_at = ""
+    if connected and c.get("enabled", True):
+        base = last_call + timedelta(minutes=interval) if last_call else _ml_now()
+        blocked = _ml_parse(c.get("blocked_until"))
+        if blocked and blocked > base:
+            base = blocked
+        next_at = _ml_iso(base)
+    return {
+        "source": source, "label": _ml.SOURCE_LABELS[source],
+        "connected": connected, "enabled": bool(c.get("enabled", True)),
+        "interval_min": interval,
+        "key_hint": c.get("key_hint", ""),
+        "userid": c.get("userid", "") if source == "tradeindia" else None,
+        "profile_id": c.get("profile_id", "") if source == "tradeindia" else None,
+        "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
+        "last_call_at": c.get("last_call_at", ""), "last_ok_at": c.get("last_ok_at", ""),
+        "last_added": c.get("last_added", 0), "last_fetched": c.get("last_fetched", 0),
+        "total_added": c.get("total_added", 0),
+        "last_error": c.get("last_error", ""), "last_error_kind": c.get("last_error_kind", ""),
+        "blocked_until": c.get("blocked_until", ""),
+        "next_check_at": next_at,
+    }
+
+
+async def _ml_cfg() -> Dict[str, Any]:
+    return await get_setting(_ML_KEY) or {}
+
+
+async def _ml_claim(source: str, gap: timedelta) -> bool:
+    """Atomically take the right to call the marketplace now. Fails if a call was made less than
+    `gap` ago or the marketplace asked us to back off. Works across several server processes."""
+    now = _ml_now()
+    now_s = _ml_iso(now)
+    cutoff = _ml_iso(now - gap)
+    p = source
+    q = {"_id": _ML_KEY, "$and": [
+        {"$or": [{f"{p}.last_call_at": {"$exists": False}}, {f"{p}.last_call_at": ""},
+                 {f"{p}.last_call_at": {"$lt": cutoff}}]},
+        {"$or": [{f"{p}.blocked_until": {"$exists": False}}, {f"{p}.blocked_until": ""},
+                 {f"{p}.blocked_until": {"$lt": now_s}}]},
+    ]}
+    res = await db.settings.find_one_and_update(q, {"$set": {f"{p}.last_call_at": now_s}})
+    return res is not None
+
+
+async def _ml_store(norms: List[Dict[str, Any]]) -> int:
+    """Add enquiries as new leads. The marketplace's own enquiry id is the duplicate check, so the
+    same enquiry fetched twice (windows overlap on purpose) is only added once."""
+    added = 0
+    for n in norms:
+        if not n:
+            continue
+        legacy = n.get("legacy_external_id")
+        if legacy and await db.leads.find_one({"external_id": legacy, "source": n["source"]}, {"_id": 1}):
+            continue  # pulled earlier by the old Indiamart button, which stored the bare id
+        doc = _ml.lead_doc(n, new_id(), now_iso())
+        r = await db.leads.update_one({"external_id": doc["external_id"]}, {"$setOnInsert": doc}, upsert=True)
+        if r.upserted_id is not None:
+            added += 1
+    return added
+
+
+async def _ml_fetch_indiamart(c: Dict[str, Any], now: datetime, cl: "httpx.AsyncClient"):
+    key = _dec(c.get("key_encrypted", ""))
+    start, end = _ml.indiamart_window(now, _ml_parse(c.get("synced_until")))
+    r = await cl.get(_ml.INDIAMART_URL, params=_ml.indiamart_params(key, start, end))
+    if r.status_code == 429:
+        raise _ml.MarketplaceError("rate_limited", "IndiaMART asked the ERP to wait (it allows one check every 5 minutes). The next check will go through.")
+    try:
+        data = r.json()
+    except Exception:
+        raise _ml.MarketplaceError("server" if r.status_code >= 500 else "format",
+                                   f"IndiaMART sent back something the ERP couldn't read (HTTP {r.status_code}).")
+    rows = _ml.indiamart_rows(data)
+    return [_ml.normalize_indiamart(x) for x in rows], len(rows), end
+
+
+async def _ml_fetch_tradeindia(c: Dict[str, Any], now: datetime, cl: "httpx.AsyncClient"):
+    key = _dec(c.get("key_encrypted", ""))
+    today = now.astimezone(_ml.IST).date()
+    frm, to = _ml.tradeindia_dates(today, _ml_parse(c.get("synced_until")))
+    norms: List[Dict[str, Any]] = []
+    fetched = 0
+    complete = True
+    for page in range(1, _ml.TRADEINDIA_MAX_PAGES + 1):
+        r = await cl.get(_ml.TRADEINDIA_URL, params=_ml.tradeindia_params(c["userid"], c["profile_id"], key, frm, to, page))
+        if r.status_code == 429:
+            raise _ml.MarketplaceError("rate_limited", "TradeIndia asked the ERP to slow down. The next check will go through.")
+        if r.status_code >= 500:
+            raise _ml.MarketplaceError("server", "TradeIndia's server had a problem. The ERP will try again on the next check.")
+        text = (r.text or "").strip()
+        if not text:
+            rows = []
+        else:
+            try:
+                data = r.json()
+            except Exception:
+                raise _ml.MarketplaceError("format", f"TradeIndia sent back something the ERP couldn't read (HTTP {r.status_code}).")
+            rows = _ml.tradeindia_rows(data)
+        fetched += len(rows)
+        norms += [_ml.normalize_tradeindia(x) for x in rows]
+        if len(rows) < _ml.TRADEINDIA_PAGE_SIZE:
+            break
+        if page == _ml.TRADEINDIA_MAX_PAGES:
+            complete = False  # more pages left; keep the same start date for the next check
+    return norms, fetched, (now if complete else None)
+
+
+async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str, Any]:
+    """One check of one marketplace. Returns a result dict; never raises for marketplace errors."""
+    cfg = await _ml_cfg()
+    c = cfg.get(source) or {}
+    if not _ml_has_creds(source, c):
+        return {"source": source, "ok": False, "skipped": "not_connected",
+                "message": f"{_ml.SOURCE_LABELS[source]} isn't connected yet. Add it in Settings first."}
+    if not await _ml_claim(source, gap or _ml_min_gap(source)):
+        c = (await _ml_cfg()).get(source) or {}
+        pub = _ml_public(source, c)
+        wait_until = _ml_parse(c.get("blocked_until"))
+        last = _ml_parse(c.get("last_call_at"))
+        soonest = (last + _ml_min_gap(source)) if last else _ml_now()
+        if wait_until and wait_until > soonest:
+            soonest = wait_until
+        return {"source": source, "ok": True, "skipped": "too_soon", "added": 0, "fetched": 0,
+                "next_allowed_at": _ml_iso(soonest), "status": pub,
+                "message": f"{_ml.SOURCE_LABELS[source]} was checked a moment ago. It allows one check every 5 minutes."}
+    secrets_ = [_dec(c.get("key_encrypted", "")), c.get("userid", ""), c.get("profile_id", "")]
+    now = _ml_now()
+    upd: Dict[str, Any] = {}
+    result: Dict[str, Any] = {"source": source, "ok": False, "added": 0, "fetched": 0}
+    try:
+        async with httpx.AsyncClient(timeout=30) as cl:
+            if source == "indiamart":
+                norms, fetched, synced = await _ml_fetch_indiamart(c, now, cl)
+            else:
+                norms, fetched, synced = await _ml_fetch_tradeindia(c, now, cl)
+        added = await _ml_store(norms)
+        upd.update({"last_ok_at": _ml_iso(now), "last_added": added, "last_fetched": fetched,
+                    "last_error": "", "last_error_kind": "", "blocked_until": ""})
+        if synced:
+            upd["synced_until"] = _ml_iso(synced)
+        result.update({"ok": True, "added": added, "fetched": fetched})
+    except _ml.MarketplaceError as e:
+        upd.update({"last_error": _ml.redact(e.message, secrets_), "last_error_kind": e.kind})
+        if e.kind == "rate_limited":
+            upd["blocked_until"] = _ml_iso(now + _ml.BLOCK_AFTER_LIMIT)
+        result["message"] = upd["last_error"]
+    except Exception as e:  # network trouble etc.; httpx errors can include the URL, so redact
+        msg = _ml.redact(f"Couldn't reach {_ml.SOURCE_LABELS[source]}: {type(e).__name__}", secrets_)
+        upd.update({"last_error": msg, "last_error_kind": "network"})
+        result["message"] = msg
+    sets = {f"{source}.{k}": v for k, v in upd.items()}
+    inc = {f"{source}.total_added": result.get("added", 0)} if result.get("added") else {}
+    await db.settings.update_one({"_id": _ML_KEY}, {"$set": sets, **({"$inc": inc} if inc else {})})
+    if result.get("added") or by != "auto":
+        logging.info("marketplace leads %s by %s: fetched %s, added %s%s", source, by,
+                     result.get("fetched", 0), result.get("added", 0),
+                     "" if result["ok"] else f" ({upd.get('last_error_kind')})")
+    if by != "auto":
+        await write_audit(by, f"{source}_sync", "leads", None,
+                          {"added": result.get("added", 0), "fetched": result.get("fetched", 0), "ok": result["ok"]})
+    result["status"] = _ml_public(source, ((await _ml_cfg()).get(source) or {}))
+    return result
+
+
+async def _ml_loop():
+    """Checks each connected marketplace on its own interval (default every 15 minutes)."""
+    await asyncio.sleep(75)
+    while True:
+        try:
+            cfg = await _ml_cfg()
+            for source in _ML_SOURCES:
+                c = cfg.get(source) or {}
+                if not _ml_has_creds(source, c) or not c.get("enabled", True):
+                    continue
+                gap = timedelta(minutes=_ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN)))
+                await _ml_run(source, "auto", max(gap, _ml_min_gap(source)) - timedelta(seconds=30))
+        except Exception as e:
+            try: logging.warning("marketplace leads loop error: %s", type(e).__name__)
+            except Exception: pass
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def _ml_startup():
+    # Move a key saved by the old Settings > Indiamart tab (stored in plain text) into the new,
+    # encrypted settings, and take the plain copy out.
+    try:
+        old = (await get_setting("integrations") or {}).get("indiamart_crm_key") or ""
+        if old:
+            cfg = await _ml_cfg()
+            if not (cfg.get("indiamart") or {}).get("key_encrypted"):
+                await db.settings.update_one({"_id": _ML_KEY}, {"$set": {
+                    "indiamart.key_encrypted": _enc(old.strip()), "indiamart.key_hint": _ml.mask_secret(old),
+                    "indiamart.enabled": True, "indiamart.interval_min": _ml.DEFAULT_INTERVAL_MIN,
+                    "indiamart.connected_at": now_iso(), "indiamart.connected_by": "moved from old settings",
+                }}, upsert=True)
+            await db.settings.update_one({"_id": "integrations"}, {"$unset": {"indiamart_crm_key": ""}})
+    except Exception as e:
+        logging.warning("indiamart key move failed: %s", type(e).__name__)
+    try:
+        asyncio.create_task(_ml_loop())
+    except Exception:
+        pass
+
+
+class MarketplaceSettingsIn(BaseModel):
+    key: Optional[str] = ""          # write-only; blank keeps the saved key
+    userid: Optional[str] = None     # TradeIndia only
+    profile_id: Optional[str] = None # TradeIndia only
+    enabled: Optional[bool] = None
+    interval_min: Optional[int] = None
+
+
+def _ml_check_source(source: str):
+    if source not in _ML_SOURCES:
+        raise HTTPException(404, "Unknown marketplace")
+
+
+@api.get("/settings/marketplaces")
+async def get_marketplace_settings(user=Depends(require_roles("admin"))):
+    cfg = await _ml_cfg()
+    return {s: _ml_public(s, cfg.get(s) or {}) for s in _ML_SOURCES}
+
+
+@api.put("/settings/marketplaces/{source}")
+async def put_marketplace_settings(source: str, body: MarketplaceSettingsIn, user=Depends(require_roles("admin"))):
+    _ml_check_source(source)
+    c = (await _ml_cfg()).get(source) or {}
+    upd: Dict[str, Any] = {}
+    key = (body.key or "").strip()
+    new_creds = False
+    if source == "tradeindia":
+        for f in ("userid", "profile_id"):
+            v = getattr(body, f)
+            if v is not None and v.strip() != c.get(f, ""):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", v.strip()):
+                    raise HTTPException(400, f"The TradeIndia {'User ID' if f == 'userid' else 'Profile ID'} should be letters and numbers only")
+                upd[f] = v.strip()
+                new_creds = True
+    if key:
+        if len(key) < 8 or len(key) > 200 or re.search(r"\s", key):
+            raise HTTPException(400, "That key doesn't look right. Copy it again without spaces.")
+        upd.update({"key_encrypted": _enc(key), "key_hint": _ml.mask_secret(key)})
+        new_creds = True
+    if body.enabled is not None:
+        upd["enabled"] = bool(body.enabled)
+    if body.interval_min is not None:
+        upd["interval_min"] = _ml.clamp_interval(body.interval_min)
+    if new_creds:
+        upd.update({"connected_at": now_iso(), "connected_by": user["name"], "synced_until": "",
+                    "last_error": "", "last_error_kind": "", "blocked_until": "", "enabled": upd.get("enabled", True)})
+        upd.setdefault("interval_min", _ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN)))
+    if upd:
+        await db.settings.update_one({"_id": _ML_KEY}, {"$set": {f"{source}.{k}": v for k, v in upd.items()}}, upsert=True)
+    if new_creds:
+        await write_audit(user["name"], f"{source}_connect", "settings", source, {})
+        merged = {**c, **upd}
+        if _ml_has_creds(source, merged):
+            # Check the new details straight away, so a wrong key shows up now, not in 15 minutes.
+            res = await _ml_run(source, user["name"])
+            return {"status": res["status"], "test": {k: res.get(k) for k in ("ok", "added", "fetched", "skipped", "message", "next_allowed_at")}}
+    return {"status": _ml_public(source, ((await _ml_cfg()).get(source) or {})), "test": None}
+
+
+@api.post("/settings/marketplaces/{source}/disconnect")
+async def disconnect_marketplace(source: str, user=Depends(require_roles("admin"))):
+    _ml_check_source(source)
+    await db.settings.update_one({"_id": _ML_KEY}, {"$unset": {source: ""}}, upsert=True)
+    await write_audit(user["name"], f"{source}_disconnect", "settings", source, {})
+    return {"status": _ml_public(source, {})}
+
+
+@api.get("/leads/marketplaces")
+async def marketplace_leads_status(user=Depends(require_roles("admin", "manager", "sales", "marketing"))):
+    """For the Leads page: which marketplaces are connected and when they were last checked."""
+    cfg = await _ml_cfg()
+    out = {}
+    for s in _ML_SOURCES:
+        p = _ml_public(s, cfg.get(s) or {})
+        out[s] = {k: p[k] for k in ("label", "connected", "enabled", "last_ok_at", "last_added",
+                                    "last_error", "next_check_at", "interval_min")}
+    return out
+
+
+@api.post("/leads/marketplaces/sync")
+async def marketplace_leads_sync(source: str = Query("all"), user=Depends(require_roles("admin", "manager", "sales"))):
+    """Check IndiaMART and/or TradeIndia now instead of waiting for the next automatic check."""
+    sources = _ML_SOURCES if source == "all" else (source,)
+    for s in sources:
+        _ml_check_source(s)
+    results = []
+    for s in sources:
+        res = await _ml_run(s, user["name"])
+        res.pop("status", None)
+        results.append(res)
+    return {"results": results, "added": sum(r.get("added", 0) for r in results)}
+
+
 @api.post("/integrations/indiamart/sync")
 async def indiamart_sync(user=Depends(require_roles("admin", "manager", "sales"))):
-    cfg = await get_setting("integrations")
-    key = cfg.get("indiamart_crm_key")
-    if not key:
-        raise HTTPException(400, "Indiamart CRM key not set in Settings")
-    # Indiamart Lead Manager: pulls last 7 days by default
-    url = f"https://mapi.indiamart.com/wservce/crm/crmListing/v2/?glusr_crm_key={key}"
-    try:
-        async with httpx.AsyncClient(timeout=30) as cli:
-            r = await cli.get(url)
-        data = r.json()
-    except Exception as e:
-        raise HTTPException(502, f"Indiamart fetch failed: {e}")
-    if data.get("CODE") not in (200, "200"):
-        raise HTTPException(400, f"Indiamart: {data.get('MESSAGE', 'error')}")
-    rows = data.get("RESPONSE", []) or []
-    added = 0
-    for row in rows:
-        ext_id = str(row.get("UNIQUE_QUERY_ID") or row.get("QUERY_ID") or "")
-        if ext_id and await db.leads.find_one({"external_id": ext_id}):
-            continue
-        lead = {
-            "id": new_id(),
-            "external_id": ext_id,
-            "name": row.get("SENDER_NAME", "Unknown"),
-            "company": row.get("SENDER_COMPANY", ""),
-            "phone": row.get("SENDER_MOBILE", "") or row.get("SENDER_PHONE", ""),
-            "email": row.get("SENDER_EMAIL", ""),
-            "source": "indiamart",
-            "requirement": row.get("QUERY_PRODUCT_NAME", "") or row.get("QUERY_MESSAGE", ""),
-            "status": "new",
-            "notes": f"City: {row.get('SENDER_CITY','')}, State: {row.get('SENDER_STATE','')}",
-            "created_at": now_iso(),
-        }
-        await db.leads.insert_one(lead)
-        added += 1
-    await write_audit(user["name"], "indiamart_sync", "leads", None, {"added": added, "fetched": len(rows)})
-    return {"added": added, "fetched": len(rows)}
+    """Kept for older screens and scripts; same as checking IndiaMART from the Leads page."""
+    res = await _ml_run("indiamart", user["name"])
+    if res.get("skipped") == "not_connected":
+        raise HTTPException(400, "IndiaMART isn't connected. Add the key in Settings, IndiaMART & TradeIndia.")
+    if not res["ok"]:
+        raise HTTPException(400, res.get("message") or "IndiaMART check failed")
+    return {"added": res.get("added", 0), "fetched": res.get("fetched", 0), "skipped": res.get("skipped")}
 
 # ---------- TradeIndia webhook ----------
 class TradeIndiaLead(BaseModel):
@@ -17115,6 +17858,8 @@ async def party_statement_csv(pid: str, date_from: str = "", date_to: str = "", 
 # date sorting. Index creation is idempotent, so this is safe to re-run on every boot, and the
 # whole thing is wrapped so a single bad index can never stop the app from starting.
 _INDEX_PLAN = {
+    "marketing_events":  [["id"], ["channel", "at"], ["at"]],
+    "leads":             [["id"], ["external_id"], ["created_at"]],
     "customers":         [["id"], ["name"]],
     "suppliers":         [["id"], ["name"]],
     "invoices":          [["id"], ["code"], ["customer_id"], ["customer_name"], ["date"], ["status"]],
@@ -17370,6 +18115,10 @@ app.add_middleware(
 )
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+# httpx logs every request URL at INFO, and Graph API URLs carry access tokens and the
+# app secret as query parameters. Keep those keys out of the Railway logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
