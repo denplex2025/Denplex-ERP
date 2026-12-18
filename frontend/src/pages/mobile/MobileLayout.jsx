@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { MobileDataProvider, useMobileData } from "./MobileDataContext";
 import { Sheet, haptic, timeAgo, useTick, fmtDate } from "./mobileKit";
+import { useTiles } from "./koshixTiles";
 
 // Mobile-first shell for the Koshix app: sticky top bar + bottom tab nav.
 // Kept as a separate route tree (mounted at /m) from the desktop AppLayout so it can be
@@ -23,6 +24,9 @@ import { Sheet, haptic, timeAgo, useTick, fmtDate } from "./mobileKit";
 // Interaction pass (2026-12-18): one shared data load for all tabs (MobileDataContext), the bell
 // now opens what needs attention (overdue sales, bills falling due, low stock, cheques), and the
 // header says how fresh the numbers are.
+//
+// Daily-job tiles (2026-12-18): the bottom bar gets a fifth tab, the tile each person picks in
+// Menu (see koshixTiles.js).
 const TABS = [
   { to: "/m", label: "Home", icon: Home, end: true },
   { to: "/m/dashboard", label: "Dashboard", icon: LayoutGrid },
@@ -44,6 +48,12 @@ function Shell() {
   const [bellOpen, setBellOpen] = useState(false);
   useTick();
   const alertCount = data?.alerts?.count || 0;
+  // The middle tab is the daily-job tile each person picks in Menu > Daily jobs > Edit.
+  const { user } = useAuth();
+  const { tab: picked } = useTiles(user);
+  const tabs = picked && picked.to !== "/m/items"
+    ? [TABS[0], TABS[1], { to: picked.to, label: picked.label, icon: picked.icon }, TABS[2], TABS[3]]
+    : TABS;
 
   return (
     <div className="min-h-screen bg-[#F7F6F4] flex flex-col">
@@ -86,8 +96,8 @@ function Shell() {
         <Outlet />
       </main>
 
-      <nav className="fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur border-t border-neutral-200 grid grid-cols-4 z-30 max-w-xl mx-auto pb-[env(safe-area-inset-bottom)]">
-        {TABS.map((t) => (
+      <nav className={`fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur border-t border-neutral-200 grid ${tabs.length === 5 ? "grid-cols-5" : "grid-cols-4"} z-30 max-w-xl mx-auto pb-[env(safe-area-inset-bottom)]`}>
+        {tabs.map((t) => (
           <NavLink
             key={t.to}
             to={t.to}
@@ -102,7 +112,7 @@ function Shell() {
                 <span className={`flex items-center justify-center h-7 w-12 rounded-full mb-0.5 transition-all duration-200 ${isActive ? "bg-red-50 scale-100" : "scale-90"}`}>
                   <t.icon className="h-5 w-5" strokeWidth={isActive ? 2.4 : 2} />
                 </span>
-                {t.label}
+                <span className="truncate max-w-full px-0.5">{t.label}</span>
               </>
             )}
           </NavLink>
