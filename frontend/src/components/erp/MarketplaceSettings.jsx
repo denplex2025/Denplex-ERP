@@ -231,6 +231,137 @@ function SourceCard({ source, st, onChange }) {
   );
 }
 
+function EmailSourceCard({ st, onChange }) {
+  const [accounts, setAccounts] = useState(null);
+  const [pick, setPick] = useState("");
+  const [busy, setBusy] = useState("");
+  const [editing, setEditing] = useState(false);
+
+  useEffect(() => {
+    api.get("/email/accounts").then((r) => {
+      setAccounts(r.data || []);
+      const def = (r.data || []).find((a) => a.is_default) || (r.data || [])[0];
+      setPick(st?.account_id || def?.id || "");
+    }).catch(() => setAccounts([]));
+  }, [st?.account_id]);
+
+  const announce = (test) => {
+    if (!test) return;
+    if (test.ok) toast.success(test.added ? `${test.added} IndiaMART enquiries added to Leads.` : "Connected. No new IndiaMART emails right now.");
+    else if (test.skipped === "too_soon") toast.message(test.message);
+    else toast.error(test.message || "Couldn't read that mailbox");
+  };
+
+  const save = async () => {
+    if (!pick) { toast.error("Pick a mailbox first"); return; }
+    setBusy("save");
+    try {
+      const r = await api.put("/settings/marketplaces/indiamart_email", { account_id: pick });
+      onChange("indiamart_email", r.data.status); setEditing(false); announce(r.data.test);
+    } catch (e) { toast.error(e?.response?.data?.detail || "Could not save"); }
+    finally { setBusy(""); }
+  };
+
+  const patch = async (body) => {
+    setBusy("patch");
+    try { const r = await api.put("/settings/marketplaces/indiamart_email", body); onChange("indiamart_email", r.data.status); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Could not save"); }
+    finally { setBusy(""); }
+  };
+
+  const checkNow = async () => {
+    setBusy("check");
+    try {
+      const r = await api.post("/leads/marketplaces/sync?source=indiamart_email");
+      announce(r.data.results?.[0] || {});
+      const s = await api.get("/settings/marketplaces");
+      onChange("indiamart_email", s.data.indiamart_email);
+    } catch (e) { toast.error(e?.response?.data?.detail || "Could not check"); }
+    finally { setBusy(""); }
+  };
+
+  const disconnect = async () => {
+    if (!window.confirm("Stop reading IndiaMART emails? Leads already added stay in Sales, Leads.")) return;
+    setBusy("disconnect");
+    try { const r = await api.post("/settings/marketplaces/indiamart_email/disconnect"); onChange("indiamart_email", r.data.status); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Could not disconnect"); }
+    finally { setBusy(""); }
+  };
+
+  const showForm = !st?.connected || editing;
+
+  return (
+    <Card className="p-6" data-testid="ml-indiamart_email">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="max-w-2xl">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[15px] font-semibold text-slate-900">IndiaMART enquiry emails</h3>
+            {st?.connected ? (
+              <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> Reading {st.account_email}
+              </span>
+            ) : <span className="text-xs text-slate-500">Off</span>}
+          </div>
+          <p className="text-sm text-slate-600 mt-1">
+            For plans without the Pull API. IndiaMART emails every enquiry and every buy lead you buy; the ERP reads those
+            emails and adds the buyer, phone, product, quantity and city to Sales, Leads. Other IndiaMART mail is ignored,
+            and nothing in the mailbox is changed or marked as read.
+          </p>
+          <StatusLine st={st} />
+        </div>
+        {st?.connected ? (
+          <div className="flex flex-col items-end gap-3">
+            <div className="flex gap-2">
+              <Button variant="outline" className="rounded-sm" onClick={checkNow} disabled={!!busy} data-testid="ml-indiamart_email-check">
+                <RefreshCw className={`h-4 w-4 mr-1.5 ${busy === "check" ? "animate-spin" : ""}`} /> Check now
+              </Button>
+              <Button variant="outline" className="rounded-sm" onClick={() => setEditing((v) => !v)} disabled={!!busy}>
+                {editing ? "Cancel" : "Change mailbox"}
+              </Button>
+              <Button variant="outline" className="rounded-sm text-red-700" onClick={disconnect} disabled={!!busy}>Turn off</Button>
+            </div>
+            <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+              <Switch checked={!!st.enabled} onCheckedChange={(v) => patch({ enabled: v })} disabled={!!busy} />
+              Check automatically, {st.interval_min < 60 ? `every ${st.interval_min} min` : `every ${st.interval_min / 60} hr`}
+            </label>
+          </div>
+        ) : null}
+      </div>
+
+      {showForm ? (
+        <div className="mt-5 border-t border-slate-100 pt-5">
+          {accounts === null ? <p className="text-sm text-slate-500">Loading mailboxes…</p> : accounts.length === 0 ? (
+            <div className="text-sm text-slate-600 max-w-2xl">
+              <p className="font-medium text-slate-800">First add the mailbox that gets IndiaMART's emails</p>
+              <ol className="mt-2 space-y-1.5 list-decimal pl-5">
+                <li>For Gmail, make an app password: Google Account, Security, 2-Step Verification, App passwords.</li>
+                <li>Open the Email Accounts tab here, press Add account and use that app password.</li>
+                <li>Come back to this tab and pick the mailbox.</li>
+              </ol>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-end gap-3">
+              <Field label="Mailbox that gets IndiaMART's emails">
+                <select
+                  value={pick}
+                  onChange={(e) => setPick(e.target.value)}
+                  className="h-9 min-w-[16rem] rounded-sm border border-slate-300 bg-white px-2 text-sm"
+                  data-testid="ml-indiamart_email-account"
+                >
+                  {accounts.map((a) => <option key={a.id} value={a.id}>{a.email}</option>)}
+                </select>
+              </Field>
+              <Button onClick={save} disabled={!!busy || !pick} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="ml-indiamart_email-save">
+                {busy === "save" ? "Reading emails…" : "Read IndiaMART emails"}
+              </Button>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
 export default function MarketplaceSettings() {
   const [st, setSt] = useState(null);
 
@@ -248,10 +379,10 @@ export default function MarketplaceSettings() {
   return (
     <div className="space-y-4">
       <SourceCard source="indiamart" st={st.indiamart} onChange={onChange} />
+      <EmailSourceCard st={st.indiamart_email} onChange={onChange} />
       <SourceCard source="tradeindia" st={st.tradeindia} onChange={onChange} />
       <p className="text-xs text-slate-500">
-        Each enquiry is added once, with the buyer, company, phone, product, quantity and city. If a marketplace has no API on
-        your plan, its enquiry emails can still come in through Email Accounts, using Fetch leads from email on the Leads page.
+        Each enquiry is added once, with the buyer, company, phone, product, quantity and city.
       </p>
     </div>
   );

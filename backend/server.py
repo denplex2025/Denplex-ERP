@@ -11825,15 +11825,20 @@ async def credit_note_pdf(did: str, user=Depends(get_current_user)):
 # Settings live in db.settings _id "marketplace_leads", one sub-document per marketplace:
 #   indiamart:  key_encrypted, key_hint
 #   tradeindia: userid, profile_id, key_encrypted, key_hint
+#   indiamart_email: account_id, account_email (a mailbox from Settings > Email Accounts that gets
+#                    IndiaMART's enquiry emails; for plans without the Lead Manager API)
 # and for both: enabled, interval_min, connected_at, connected_by, last_call_at, last_ok_at,
 # synced_until, last_added, last_fetched, total_added, last_error, blocked_until.
 # Keys are encrypted with the same Fernet key as the mailbox passwords and never sent back to the
 # browser. Both APIs carry the key in the URL, so no URL is logged and every stored error goes
 # through _ml.redact().
 import marketplace_leads as _ml
+import indiamart_email as _ime
 
 _ML_KEY = "marketplace_leads"
-_ML_SOURCES = ("indiamart", "tradeindia")
+_ML_SOURCES = ("indiamart", "tradeindia", "indiamart_email")
+_IME_FIRST_LOOKBACK = timedelta(days=14)
+_IME_MAX_PER_CHECK = 150
 
 
 def _ml_now() -> datetime:
@@ -11857,10 +11862,14 @@ def _ml_parse(iso: Any) -> Optional[datetime]:
 def _ml_has_creds(source: str, c: Dict[str, Any]) -> bool:
     if source == "indiamart":
         return bool(c.get("key_encrypted"))
+    if source == "indiamart_email":
+        return bool(c.get("account_id"))
     return bool(c.get("key_encrypted") and c.get("userid") and c.get("profile_id"))
 
 
 def _ml_min_gap(source: str) -> timedelta:
+    if source == "indiamart_email":
+        return timedelta(minutes=2)
     return _ml.INDIAMART_MIN_GAP if source == "indiamart" else _ml.TRADEINDIA_MIN_GAP
 
 
@@ -11883,6 +11892,8 @@ def _ml_public(source: str, c: Dict[str, Any]) -> Dict[str, Any]:
         "key_hint": c.get("key_hint", ""),
         "userid": c.get("userid", "") if source == "tradeindia" else None,
         "profile_id": c.get("profile_id", "") if source == "tradeindia" else None,
+        "account_id": c.get("account_id", "") if source == "indiamart_email" else None,
+        "account_email": c.get("account_email", "") if source == "indiamart_email" else None,
         "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
         "last_call_at": c.get("last_call_at", ""), "last_ok_at": c.get("last_ok_at", ""),
         "last_added": c.get("last_added", 0), "last_fetched": c.get("last_fetched", 0),
@@ -11977,6 +11988,55 @@ async def _ml_fetch_tradeindia(c: Dict[str, Any], now: datetime, cl: "httpx.Asyn
     return norms, fetched, (now if complete else None)
 
 
+def _ime_fetch_sync(host: str, port: int, login: str, password: str, since: datetime) -> List[bytes]:
+    """IndiaMART emails in the mailbox's inbox since a date, newest last. Read-only: nothing is
+    marked as read or moved."""
+    out: List[bytes] = []
+    m = imaplib.IMAP4_SSL(host, int(port), timeout=40)
+    try:
+        m.login(login, password)
+        m.select("INBOX", readonly=True)
+        typ, data = m.search(None, "FROM", f'"{_ime.SEARCH_FROM}"', "SINCE", _ime.imap_since(since))
+        if typ != "OK" or not data or not data[0]:
+            return out
+        for mid in data[0].split()[-_IME_MAX_PER_CHECK:]:
+            typ, msg_data = m.fetch(mid, "(BODY.PEEK[])")
+            if typ != "OK" or not msg_data:
+                continue
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    out.append(bytes(part[1]))
+                    break
+    finally:
+        try:
+            m.logout()
+        except Exception:
+            pass
+    return out
+
+
+async def _ml_fetch_indiamart_email(c: Dict[str, Any], now: datetime):
+    a = await db.email_accounts.find_one({"id": c.get("account_id")})
+    if not a:
+        raise _ml.MarketplaceError("auth", "The mailbox chosen for IndiaMART emails was removed. Pick another one in Settings.")
+    last = _ml_parse(c.get("synced_until"))
+    since = (last - timedelta(days=1)) if last else (now - _IME_FIRST_LOOKBACK)
+    pw = _dec(a.get("encrypted_password", ""))
+    try:
+        raws = await asyncio.to_thread(_ime_fetch_sync, a["imap_host"], a["imap_port"], a["email"], pw, since)
+    except imaplib.IMAP4.error:
+        raise _ml.MarketplaceError("auth", f"Couldn't sign in to {a['email']}. Check the mailbox in Settings, Email Accounts.")
+    norms = []
+    for raw in raws:
+        try:
+            n = _ime.parse_indiamart_email(raw, a["email"])
+        except Exception:
+            n = None
+        if n:
+            norms.append(n)
+    return norms, len(norms), now
+
+
 async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str, Any]:
     """One check of one marketplace. Returns a result dict; never raises for marketplace errors."""
     cfg = await _ml_cfg()
@@ -11996,15 +12056,22 @@ async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None
                 "next_allowed_at": _ml_iso(soonest), "status": pub,
                 "message": f"{_ml.SOURCE_LABELS[source]} was checked a moment ago. It allows one check every 5 minutes."}
     secrets_ = [_dec(c.get("key_encrypted", "")), c.get("userid", ""), c.get("profile_id", "")]
+    if source == "indiamart_email":
+        _acct = await db.email_accounts.find_one({"id": c.get("account_id")}, {"encrypted_password": 1})
+        if _acct:
+            secrets_.append(_dec(_acct.get("encrypted_password", "")))
     now = _ml_now()
     upd: Dict[str, Any] = {}
     result: Dict[str, Any] = {"source": source, "ok": False, "added": 0, "fetched": 0}
     try:
-        async with httpx.AsyncClient(timeout=30) as cl:
-            if source == "indiamart":
-                norms, fetched, synced = await _ml_fetch_indiamart(c, now, cl)
-            else:
-                norms, fetched, synced = await _ml_fetch_tradeindia(c, now, cl)
+        if source == "indiamart_email":
+            norms, fetched, synced = await _ml_fetch_indiamart_email(c, now)
+        else:
+            async with httpx.AsyncClient(timeout=30) as cl:
+                if source == "indiamart":
+                    norms, fetched, synced = await _ml_fetch_indiamart(c, now, cl)
+                else:
+                    norms, fetched, synced = await _ml_fetch_tradeindia(c, now, cl)
         added = await _ml_store(norms)
         upd.update({"last_ok_at": _ml_iso(now), "last_added": added, "last_fetched": fetched,
                     "last_error": "", "last_error_kind": "", "blocked_until": ""})
@@ -12079,6 +12146,7 @@ class MarketplaceSettingsIn(BaseModel):
     key: Optional[str] = ""          # write-only; blank keeps the saved key
     userid: Optional[str] = None     # TradeIndia only
     profile_id: Optional[str] = None # TradeIndia only
+    account_id: Optional[str] = None # IndiaMART emails only: which mailbox to read
     enabled: Optional[bool] = None
     interval_min: Optional[int] = None
 
@@ -12109,7 +12177,13 @@ async def put_marketplace_settings(source: str, body: MarketplaceSettingsIn, use
                     raise HTTPException(400, f"The TradeIndia {'User ID' if f == 'userid' else 'Profile ID'} should be letters and numbers only")
                 upd[f] = v.strip()
                 new_creds = True
-    if key:
+    if source == "indiamart_email" and body.account_id is not None and body.account_id != c.get("account_id"):
+        acct = await db.email_accounts.find_one({"id": body.account_id, "user_id": user["id"]}, {"_id": 0, "email": 1})
+        if not acct:
+            raise HTTPException(400, "Pick one of your mailboxes from Settings, Email Accounts")
+        upd.update({"account_id": body.account_id, "account_email": acct["email"]})
+        new_creds = True
+    if key and source != "indiamart_email":
         if len(key) < 8 or len(key) > 200 or re.search(r"\s", key):
             raise HTTPException(400, "That key doesn't look right. Copy it again without spaces.")
         upd.update({"key_encrypted": _enc(key), "key_hint": _ml.mask_secret(key)})
@@ -12728,6 +12802,8 @@ async def _sync_one_account(user_id: str, a: Dict[str, Any], max_n: int = 25) ->
             continue
         if "noreply" in em_addr or "no-reply" in em_addr or "mailer-daemon" in em_addr:
             continue
+        if em_addr.endswith(("indiamart.com", "tradeindia.com")):
+            continue  # marketplace mail: enquiries come in through Settings, IndiaMART & TradeIndia
         ext = f"{a['email']}::{m.get('uid')}"
         if await db.leads.find_one({"external_id": ext}):
             continue
