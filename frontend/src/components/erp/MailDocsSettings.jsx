@@ -4,11 +4,11 @@ import api from "@/lib/api";
 import { toast } from "sonner";
 import { Card } from "@/components/erp/Primitives";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { RefreshCw } from "lucide-react";
+import MailboxPicker from "@/components/erp/MailboxPicker";
 
-// Settings > POs & Payments from Email. Picks the mailbox (from Email Accounts) that gets customer
+// Settings > POs & Payments from Email. Picks the mailboxes (from Email Accounts) that get customer
 // purchase orders, bank credit alerts and payment advices. The ERP reads it on its own, read-only,
 // and lists what it finds on Sales > POs & Payments from Email.
 
@@ -34,15 +34,12 @@ function Toggle({ label, hint, checked, onChange, disabled, testid }) {
 export default function MailDocsSettings() {
   const [st, setSt] = useState(null);
   const [accounts, setAccounts] = useState(null);
-  const [pick, setPick] = useState("");
   const [busy, setBusy] = useState("");
   const [editing, setEditing] = useState(false);
 
   useEffect(() => {
     Promise.all([api.get("/settings/mail-docs"), api.get("/email/accounts")]).then(([s, a]) => {
       setSt(s.data); setAccounts(a.data || []);
-      const def = (a.data || []).find((x) => x.is_default) || (a.data || [])[0];
-      setPick(s.data?.account_id || def?.id || "");
     }).catch((e) => setSt({ error: e?.response?.data?.detail || "Could not load these settings" }));
   }, []);
 
@@ -51,9 +48,10 @@ export default function MailDocsSettings() {
     try {
       const r = await api.put("/settings/mail-docs", body);
       setSt(r.data.status);
+      if (label === "save" && !r.data.test) { toast.success("Saved"); setEditing(false); }
       if (r.data.test) {
         const t = r.data.test;
-        if (t.ok) toast.success(t.found ? `Mailbox read. ${t.found} POs and payments listed on Sales, POs & Payments from Email.` : "Mailbox read. Nothing to list from the last 30 days.");
+        if (t.ok) toast.success(t.found ? `Read. ${t.found} POs and payments listed on Sales, POs & Payments from Email.` : "Read. Nothing new to list from the last 30 days.");
         else toast.error(t.message || "Couldn't read that mailbox");
         setEditing(false);
       }
@@ -74,7 +72,7 @@ export default function MailDocsSettings() {
   };
 
   const disconnect = async () => {
-    if (!window.confirm("Stop reading POs and payments from this mailbox? What was already found stays on Sales, POs & Payments from Email.")) return;
+    if (!window.confirm("Stop reading POs and payments from every mailbox? What was already found stays on Sales, POs & Payments from Email.")) return;
     setBusy("off");
     try { const r = await api.post("/settings/mail-docs/disconnect"); setSt(r.data.status); }
     catch (e) { toast.error(e?.response?.data?.detail || "Could not turn off"); }
@@ -101,11 +99,12 @@ export default function MailDocsSettings() {
               <h3 className="text-[15px] font-semibold text-slate-900">Customer POs and payments from email</h3>
               {st.connected ? (
                 <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> Reading {st.account_email}
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> Reading {(st.mailboxes || []).length > 1 ? `${st.mailboxes.length} mailboxes` : st.account_email}
                 </span>
               ) : <span className="text-xs text-slate-500">Off</span>}
             </div>
             <p className="text-sm text-slate-600 mt-1">
+              {(st.mailboxes || []).length > 1 ? <span className="block text-xs text-slate-500 mb-1">{st.account_email}</span> : null}
               The ERP reads purchase orders your customers email (the PDF: PO number, date, items, rates and GST),
               links each to its customer, and reads money received (bank credit alerts and customers' payment advices). Each one shows up on{" "}
               <Link to="/app/email-docs" className="underline text-slate-800">Sales, POs & Payments from Email</Link>. Nothing in the mailbox
@@ -130,7 +129,7 @@ export default function MailDocsSettings() {
                   <RefreshCw className={`h-4 w-4 mr-1.5 ${busy === "check" ? "animate-spin" : ""}`} /> Read now
                 </Button>
                 <Button variant="outline" className="rounded-sm" onClick={() => setEditing((v) => !v)} disabled={!!busy}>
-                  {editing ? "Cancel" : "Change mailbox"}
+                  {editing ? "Cancel" : "Add or remove mailboxes"}
                 </Button>
                 <Button variant="outline" className="rounded-sm text-red-700" onClick={disconnect} disabled={!!busy}>Turn off</Button>
               </div>
@@ -150,24 +149,19 @@ export default function MailDocsSettings() {
                 <ol className="mt-2 space-y-1.5 list-decimal pl-5">
                   <li>For Gmail, make an app password: Google Account, Security, 2-Step Verification, App passwords.</li>
                   <li>Open the Email Accounts tab here, press Add account and use that app password.</li>
-                  <li>Come back to this tab and pick the mailbox.</li>
+                  <li>Come back to this tab and tick the mailbox. You can tick more than one.</li>
                 </ol>
               </div>
             ) : (
-              <div className="flex flex-wrap items-end gap-3">
-                <div>
-                  <Label className="text-sm text-slate-700">Mailbox that gets POs and bank alerts</Label>
-                  <select value={pick} onChange={(e) => setPick(e.target.value)}
-                    className="mt-1 h-9 min-w-[16rem] rounded-sm border border-slate-300 bg-white px-2 text-sm" data-testid="mail-docs-account">
-                    {accounts.map((a) => <option key={a.id} value={a.id}>{a.email}</option>)}
-                  </select>
-                </div>
-                <Button onClick={() => save({ account_id: pick }, "save")} disabled={!!busy || !pick}
-                  className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="mail-docs-save">
-                  {busy === "save" ? "Reading the last 30 days…" : "Start reading"}
-                </Button>
-                <p className="text-xs text-slate-500 w-full">
-                  The first read lists the last 30 days. Payments found then are never recorded on their own.
+              <div>
+                <MailboxPicker accounts={accounts} selected={st.account_ids || []} status={st.mailboxes || []}
+                  onSave={(ids) => save({ account_ids: ids }, "save")} busy={busy}
+                  title="Mailboxes that get customer POs and bank alerts"
+                  saveLabel={st.connected ? "Save mailboxes" : "Start reading"}
+                  busyLabel="Reading the last 30 days…" testid="mail-docs-accounts" />
+                <p className="text-xs text-slate-500 mt-2">
+                  A newly ticked mailbox first lists its last 30 days. Payments found then are never recorded on their own.
+                  A PO sent to two of these mailboxes is listed once.
                 </p>
               </div>
             )}

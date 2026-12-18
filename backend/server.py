@@ -11874,8 +11874,9 @@ async def credit_note_pdf(did: str, user=Depends(get_current_user)):
 # Settings live in db.settings _id "marketplace_leads", one sub-document per marketplace:
 #   indiamart:  key_encrypted, key_hint
 #   tradeindia: userid, profile_id, key_encrypted, key_hint
-#   indiamart_email: account_id, account_email (a mailbox from Settings > Email Accounts that gets
-#                    IndiaMART's enquiry emails; for plans without the Lead Manager API)
+#   indiamart_email: boxes (the mailboxes from Settings > Email Accounts that get IndiaMART's
+#                    enquiry emails, each {id, email, synced_until, last_error}; for plans without
+#                    the Lead Manager API). Older settings hold one account_id/account_email.
 # and for both: enabled, interval_min, connected_at, connected_by, last_call_at, last_ok_at,
 # synced_until, last_added, last_fetched, total_added, last_error, blocked_until.
 # Keys are encrypted with the same Fernet key as the mailbox passwords and never sent back to the
@@ -11908,11 +11909,21 @@ def _ml_parse(iso: Any) -> Optional[datetime]:
         return None
 
 
+def _ime_boxes(c: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The mailboxes read for IndiaMART enquiry emails. Older settings kept a single one."""
+    if isinstance(c.get("boxes"), list):
+        return [b for b in c["boxes"] if b.get("id")]
+    if c.get("account_id"):
+        return [{"id": c["account_id"], "email": c.get("account_email", ""), "synced_until": c.get("synced_until", ""),
+                 "last_error": ""}]
+    return []
+
+
 def _ml_has_creds(source: str, c: Dict[str, Any]) -> bool:
     if source == "indiamart":
         return bool(c.get("key_encrypted"))
     if source == "indiamart_email":
-        return bool(c.get("account_id"))
+        return bool(_ime_boxes(c))
     return bool(c.get("key_encrypted") and c.get("userid") and c.get("profile_id"))
 
 
@@ -11941,8 +11952,10 @@ def _ml_public(source: str, c: Dict[str, Any]) -> Dict[str, Any]:
         "key_hint": c.get("key_hint", ""),
         "userid": c.get("userid", "") if source == "tradeindia" else None,
         "profile_id": c.get("profile_id", "") if source == "tradeindia" else None,
-        "account_id": c.get("account_id", "") if source == "indiamart_email" else None,
-        "account_email": c.get("account_email", "") if source == "indiamart_email" else None,
+        "account_ids": [b["id"] for b in _ime_boxes(c)] if source == "indiamart_email" else None,
+        "account_email": ", ".join(b.get("email", "") for b in _ime_boxes(c)) if source == "indiamart_email" else None,
+        "mailboxes": [{k: b.get(k, "") for k in ("id", "email", "last_error")} for b in _ime_boxes(c)]
+                     if source == "indiamart_email" else None,
         "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
         "last_call_at": c.get("last_call_at", ""), "last_ok_at": c.get("last_ok_at", ""),
         "last_added": c.get("last_added", 0), "last_fetched": c.get("last_fetched", 0),
@@ -12065,25 +12078,44 @@ def _ime_fetch_sync(host: str, port: int, login: str, password: str, since: date
 
 
 async def _ml_fetch_indiamart_email(c: Dict[str, Any], now: datetime):
-    a = await db.email_accounts.find_one({"id": c.get("account_id")})
-    if not a:
-        raise _ml.MarketplaceError("auth", "The mailbox chosen for IndiaMART emails was removed. Pick another one in Settings.")
-    last = _ml_parse(c.get("synced_until"))
-    since = (last - timedelta(days=1)) if last else (now - _IME_FIRST_LOOKBACK)
-    pw = _dec(a.get("encrypted_password", ""))
-    try:
-        raws = await asyncio.to_thread(_ime_fetch_sync, a["imap_host"], a["imap_port"], a["email"], pw, since)
-    except imaplib.IMAP4.error:
-        raise _ml.MarketplaceError("auth", f"Couldn't sign in to {a['email']}. Check the mailbox in Settings, Email Accounts.")
-    norms = []
-    for raw in raws:
+    """Reads every chosen mailbox. Returns the enquiries, how many, and each mailbox's new state
+    (saved only after the enquiries are stored, so a failed save reads the same mail again)."""
+    norms: List[Dict[str, Any]] = []
+    boxes = []
+    errs = []
+    for b in _ime_boxes(c):
+        b = dict(b)
+        a = await db.email_accounts.find_one({"id": b["id"]})
+        if not a:
+            b["last_error"] = f"{b.get('email') or 'A mailbox'} was removed from Email Accounts. Take it off here or add it back."
+            errs.append(b["last_error"])
+            boxes.append(b)
+            continue
+        b["email"] = a["email"]
+        last = _ml_parse(b.get("synced_until"))
+        since = (last - timedelta(days=1)) if last else (now - _IME_FIRST_LOOKBACK)
+        pw = _dec(a.get("encrypted_password", ""))
         try:
-            n = _ime.parse_indiamart_email(raw, a["email"])
-        except Exception:
-            n = None
-        if n:
-            norms.append(n)
-    return norms, len(norms), now
+            raws = await asyncio.to_thread(_ime_fetch_sync, a["imap_host"], a["imap_port"], a["email"], pw, since)
+        except imaplib.IMAP4.error:
+            b["last_error"] = f"Couldn't sign in to {a['email']}. Check the mailbox in Settings, Email Accounts."
+        except Exception as e:
+            b["last_error"] = _ml.redact(f"Couldn't read {a['email']}: {type(e).__name__}", [pw])
+        else:
+            for raw in raws:
+                try:
+                    n = _ime.parse_indiamart_email(raw, a["email"])
+                except Exception:
+                    n = None
+                if n:
+                    norms.append(n)
+            b.update({"synced_until": _ml_iso(now), "last_error": ""})
+        if b.get("last_error"):
+            errs.append(b["last_error"])
+        boxes.append(b)
+    if errs and len(errs) == len(boxes):
+        raise _ml.MarketplaceError("auth", " ".join(errs))
+    return norms, len(norms), boxes, errs
 
 
 async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str, Any]:
@@ -12106,15 +12138,18 @@ async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None
                 "message": f"{_ml.SOURCE_LABELS[source]} was checked a moment ago. It allows one check every 5 minutes."}
     secrets_ = [_dec(c.get("key_encrypted", "")), c.get("userid", ""), c.get("profile_id", "")]
     if source == "indiamart_email":
-        _acct = await db.email_accounts.find_one({"id": c.get("account_id")}, {"encrypted_password": 1})
-        if _acct:
-            secrets_.append(_dec(_acct.get("encrypted_password", "")))
+        for _b in _ime_boxes(c):
+            _acct = await db.email_accounts.find_one({"id": _b["id"]}, {"encrypted_password": 1})
+            if _acct:
+                secrets_.append(_dec(_acct.get("encrypted_password", "")))
     now = _ml_now()
     upd: Dict[str, Any] = {}
     result: Dict[str, Any] = {"source": source, "ok": False, "added": 0, "fetched": 0}
     try:
+        box_errs: List[str] = []
         if source == "indiamart_email":
-            norms, fetched, synced = await _ml_fetch_indiamart_email(c, now)
+            norms, fetched, new_boxes, box_errs = await _ml_fetch_indiamart_email(c, now)
+            synced = None
         else:
             async with httpx.AsyncClient(timeout=30) as cl:
                 if source == "indiamart":
@@ -12123,10 +12158,18 @@ async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None
                     norms, fetched, synced = await _ml_fetch_tradeindia(c, now, cl)
         added = await _ml_store(norms)
         upd.update({"last_ok_at": _ml_iso(now), "last_added": added, "last_fetched": fetched,
-                    "last_error": "", "last_error_kind": "", "blocked_until": ""})
+                    "last_error": " ".join(box_errs), "last_error_kind": "auth" if box_errs else "", "blocked_until": ""})
         if synced:
             upd["synced_until"] = _ml_iso(synced)
+        if source == "indiamart_email":
+            # Keep any mailbox added or taken off while this check ran.
+            done = {b["id"]: b for b in new_boxes}
+            cur = _ime_boxes(((await _ml_cfg()).get(source) or {}))
+            upd["boxes"] = [{**b, **{k: done[b["id"]].get(k, "") for k in ("email", "synced_until", "last_error")}}
+                            if b["id"] in done else b for b in cur]
         result.update({"ok": True, "added": added, "fetched": fetched})
+        if box_errs:
+            result["message"] = upd["last_error"]
     except _ml.MarketplaceError as e:
         upd.update({"last_error": _ml.redact(e.message, secrets_), "last_error_kind": e.kind})
         if e.kind == "rate_limited":
@@ -12138,7 +12181,10 @@ async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None
         result["message"] = msg
     sets = {f"{source}.{k}": v for k, v in upd.items()}
     inc = {f"{source}.total_added": result.get("added", 0)} if result.get("added") else {}
-    await db.settings.update_one({"_id": _ML_KEY}, {"$set": sets, **({"$inc": inc} if inc else {})})
+    uns = ({f"{source}.{k}": "" for k in ("account_id", "account_email", "synced_until")}
+           if source == "indiamart_email" and "boxes" in upd else {})
+    await db.settings.update_one({"_id": _ML_KEY}, {"$set": sets, **({"$inc": inc} if inc else {}),
+                                                    **({"$unset": uns} if uns else {})})
     if result.get("added") or by != "auto":
         logging.info("marketplace leads %s by %s: fetched %s, added %s%s", source, by,
                      result.get("fetched", 0), result.get("added", 0),
@@ -12195,7 +12241,8 @@ class MarketplaceSettingsIn(BaseModel):
     key: Optional[str] = ""          # write-only; blank keeps the saved key
     userid: Optional[str] = None     # TradeIndia only
     profile_id: Optional[str] = None # TradeIndia only
-    account_id: Optional[str] = None # IndiaMART emails only: which mailbox to read
+    account_id: Optional[str] = None # IndiaMART emails only, older screens: add this mailbox
+    account_ids: Optional[List[str]] = None  # IndiaMART emails only: every mailbox to read
     enabled: Optional[bool] = None
     interval_min: Optional[int] = None
 
@@ -12226,12 +12273,27 @@ async def put_marketplace_settings(source: str, body: MarketplaceSettingsIn, use
                     raise HTTPException(400, f"The TradeIndia {'User ID' if f == 'userid' else 'Profile ID'} should be letters and numbers only")
                 upd[f] = v.strip()
                 new_creds = True
-    if source == "indiamart_email" and body.account_id is not None and body.account_id != c.get("account_id"):
-        acct = await db.email_accounts.find_one({"id": body.account_id, "user_id": user["id"]}, {"_id": 0, "email": 1})
-        if not acct:
-            raise HTTPException(400, "Pick one of your mailboxes from Settings, Email Accounts")
-        upd.update({"account_id": body.account_id, "account_email": acct["email"]})
-        new_creds = True
+    unset: Dict[str, str] = {}
+    if source == "indiamart_email" and (body.account_ids is not None or body.account_id):
+        boxes = _ime_boxes(c)
+        have = {b["id"]: b for b in boxes}
+        if body.account_ids is not None:
+            want = list(dict.fromkeys(x for x in body.account_ids if x))
+        else:
+            want = [b["id"] for b in boxes] + ([body.account_id] if body.account_id not in have else [])
+        nb = []
+        for aid in want:
+            if aid in have:
+                nb.append(have[aid])
+                continue
+            acct = await db.email_accounts.find_one({"id": aid, "user_id": user["id"]}, {"_id": 0, "email": 1})
+            if not acct:
+                raise HTTPException(400, "Pick your mailboxes from Settings, Email Accounts")
+            nb.append({"id": aid, "email": acct["email"], "synced_until": "", "last_error": ""})
+            new_creds = True
+        if [b["id"] for b in nb] != [b["id"] for b in boxes] or "boxes" not in c:
+            upd["boxes"] = nb
+            unset = {f"{source}.{k}": "" for k in ("account_id", "account_email", "synced_until")}
     if key and source != "indiamart_email":
         if len(key) < 8 or len(key) > 200 or re.search(r"\s", key):
             raise HTTPException(400, "That key doesn't look right. Copy it again without spaces.")
@@ -12242,11 +12304,14 @@ async def put_marketplace_settings(source: str, body: MarketplaceSettingsIn, use
     if body.interval_min is not None:
         upd["interval_min"] = _ml.clamp_interval(body.interval_min)
     if new_creds:
-        upd.update({"connected_at": now_iso(), "connected_by": user["name"], "synced_until": "",
+        upd.update({"connected_at": now_iso(), "connected_by": user["name"],
                     "last_error": "", "last_error_kind": "", "blocked_until": "", "enabled": upd.get("enabled", True)})
+        if source != "indiamart_email":
+            upd["synced_until"] = ""
         upd.setdefault("interval_min", _ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN)))
     if upd:
-        await db.settings.update_one({"_id": _ML_KEY}, {"$set": {f"{source}.{k}": v for k, v in upd.items()}}, upsert=True)
+        await db.settings.update_one({"_id": _ML_KEY}, {"$set": {f"{source}.{k}": v for k, v in upd.items()},
+                                                        **({"$unset": unset} if unset else {})}, upsert=True)
     if new_creds:
         await write_audit(user["name"], f"{source}_connect", "settings", source, {})
         merged = {**c, **upd}
@@ -12342,10 +12407,12 @@ async def tradeindia_webhook(payload: TradeIndiaLead, token: str = Query(...)):
 # Parsing lives in mail_docs.py. Here: settings, the read-only IMAP read, storage, matching to
 # customers and invoices, linking each PO to its customer, and turning a payment into a Payment-In.
 #
-# Settings: db.settings _id "mail_docs": account_id, account_email, enabled, interval_min,
+# Settings: db.settings _id "mail_docs": boxes (one per mailbox read: id, email, connected_at,
+#   synced_until, last_ok_at, last_found, last_error), enabled, interval_min,
 #   read_pos, read_payments, auto_record_payments, skip_accounts (last 4 digits of
-#   bank accounts whose credits are not business receipts), connected_at, synced_until,
-#   last_call_at, last_ok_at, last_found, last_error, accounts_seen.
+#   bank accounts whose credits are not business receipts), last_call_at, accounts_seen.
+#   Settings saved before several mailboxes were allowed hold one account_id/account_email and
+#   their state at the top level; _md_boxes() reads that as a one-mailbox list.
 # Found mail: db.email_docs (one row per PO mail or payment), PDFs in db.email_doc_files, and
 # message ids already looked at in db.email_docs_seen so a mail is read once.
 #
@@ -12368,22 +12435,41 @@ _MD_FREE_MAIL = {"gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "out
                  "rediffmail.com", "live.com", "icloud.com"}
 
 
+def _md_boxes(c: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The mailboxes being read. Older settings kept a single mailbox at the top level."""
+    if isinstance(c.get("boxes"), list):
+        return [b for b in c["boxes"] if b.get("id")]
+    if c.get("account_id"):
+        return [{"id": c["account_id"], "email": c.get("account_email", ""), "connected_at": c.get("connected_at", ""),
+                 "connected_by": c.get("connected_by", ""), "synced_until": c.get("synced_until", ""),
+                 "last_ok_at": c.get("last_ok_at", ""), "last_found": c.get("last_found", 0),
+                 "last_error": c.get("last_error", "")}]
+    return []
+
+
 def _md_public(c: Dict[str, Any]) -> Dict[str, Any]:
-    connected = bool(c.get("account_id"))
+    boxes = _md_boxes(c)
+    connected = bool(boxes)
     interval = _ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN))
     last_call = _ml_parse(c.get("last_call_at"))
     next_at = ""
     if connected and c.get("enabled", True):
         next_at = _ml_iso((last_call + timedelta(minutes=interval)) if last_call else _ml_now())
+    oks = [b.get("last_ok_at") for b in boxes if b.get("last_ok_at")]
+    errs = [b["last_error"] for b in boxes if b.get("last_error")]
     return {
-        "connected": connected, "account_id": c.get("account_id", ""), "account_email": c.get("account_email", ""),
+        "connected": connected,
+        "mailboxes": [{k: b.get(k, "") for k in ("id", "email", "connected_at", "connected_by", "last_ok_at",
+                                                    "last_found", "last_error")} for b in boxes],
+        "account_ids": [b["id"] for b in boxes],
+        "account_email": ", ".join(b.get("email", "") for b in boxes),
         "enabled": bool(c.get("enabled", True)), "interval_min": interval,
         "read_pos": bool(c.get("read_pos", True)), "read_payments": bool(c.get("read_payments", True)),
         "auto_record_payments": bool(c.get("auto_record_payments", False)),
         "skip_accounts": c.get("skip_accounts", []), "accounts_seen": c.get("accounts_seen", []),
-        "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
-        "last_ok_at": c.get("last_ok_at", ""), "last_found": c.get("last_found", 0),
-        "last_error": c.get("last_error", ""), "next_check_at": next_at,
+        "last_ok_at": min(oks) if oks and len(oks) == len(boxes) else (max(oks) if oks else ""),
+        "last_found": sum(int(b.get("last_found") or 0) for b in boxes),
+        "last_error": " ".join(errs), "next_check_at": next_at,
     }
 
 
@@ -12732,45 +12818,45 @@ async def _md_handle(found: Dict[str, Any], cfg: Dict[str, Any], mailbox: str, a
         # A revised PO (rate or quantity changed after we asked) comes as a second mail: say so.
         prev = await db.email_docs.find_one({"kind": "customer_po", "po.po_number": po["po_number"],
                                              "customer_id": doc["customer_id"] or {"$exists": True}},
-                                            {"_id": 0, "id": 1}, sort=[("received_at", -1)])
+                                            {"_id": 0, "id": 1, "po": 1}, sort=[("received_at", -1)])
         if prev:
+            pp = prev.get("po") or {}
+            same = (pp.get("total") == po.get("total")
+                    and [(i.get("qty"), i.get("rate")) for i in pp.get("lines") or []]
+                    == [(i.get("qty"), i.get("rate")) for i in po.get("lines") or []])
+            if same:
+                # The same PO reached a second of our mailboxes (sent to both, or forwarded): one row.
+                await db.email_docs.update_one({"id": prev["id"]}, {"$addToSet": {"message_ids": found["message_id"]}})
+                return None
             doc["revision_of"] = prev["id"]
     await db.email_docs.insert_one(doc)
     return doc["status"]
 
 
-async def _md_run(by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str, Any]:
-    cfg = await _md_cfg()
-    if not cfg.get("account_id"):
-        return {"ok": False, "skipped": "not_connected", "message": "Pick the mailbox in Settings first."}
-    now = _ml_now()
-    cutoff = _ml_iso(now - (gap or timedelta(minutes=1)))
-    claimed = await db.settings.find_one_and_update(
-        {"_id": _MD_KEY, "$or": [{"last_call_at": {"$exists": False}}, {"last_call_at": ""}, {"last_call_at": {"$lt": cutoff}}]},
-        {"$set": {"last_call_at": _ml_iso(now)}})
-    if not claimed:
-        return {"ok": True, "skipped": "too_soon", "found": 0, "message": "The mailbox was read a moment ago."}
-    a = await db.email_accounts.find_one({"id": cfg["account_id"]})
+async def _md_run_box(box: Dict[str, Any], cfg: Dict[str, Any], own: Dict[str, Any],
+                      now: datetime, result: Dict[str, Any]) -> Dict[str, Any]:
+    """Read one mailbox. Returns the box with its state brought up to date."""
+    box = dict(box)
+    a = await db.email_accounts.find_one({"id": box["id"]})
     if not a:
-        await db.settings.update_one({"_id": _MD_KEY}, {"$set": {"last_error": "The mailbox chosen here was removed from Email Accounts. Pick another one."}})
-        return {"ok": False, "message": "The mailbox chosen here was removed from Email Accounts."}
+        box["last_error"] = f"{box.get('email') or 'A mailbox'} was removed from Email Accounts. Take it off here or add it back."
+        return box
+    box["email"] = a["email"]
     pw = _dec(a.get("encrypted_password", ""))
-    last = _ml_parse(cfg.get("synced_until"))
+    last = _ml_parse(box.get("synced_until"))
     first_read = last is None
     since = (last - _MD_OVERLAP) if last else (now - _MD_FIRST_LOOKBACK)
     seen_rows = await db.email_docs_seen.find({"mailbox": a["email"], "at": {"$gte": _ml_iso(since - timedelta(days=1))}},
                                               {"_id": 0, "mid": 1}).to_list(50000)
     seen = {r["mid"] for r in seen_rows}
-    async for r in db.email_docs.find({"mailbox": a["email"]}, {"_id": 0, "message_ids": 1}):
+    # A mail sent to two of our mailboxes has one Message-ID, so it is read once, whichever comes first.
+    async for r in db.email_docs.find({}, {"_id": 0, "message_ids": 1}):
         seen.update(r.get("message_ids") or [])
-    result: Dict[str, Any] = {"ok": False, "found": 0, "linked": 0, "payments": 0}
-    upd: Dict[str, Any] = {}
     try:
         raws = await asyncio.to_thread(_md_fetch_sync, a["imap_host"], a["imap_port"], a["email"], pw, since, seen,
                                        bool(cfg.get("read_pos", True)), bool(cfg.get("read_payments", True)))
-        own = await _md_own()
         want = tuple(x for x, on in (("po", cfg.get("read_pos", True)), ("payment", cfg.get("read_payments", True))) if on)
-        connected_at = _ml_parse(cfg.get("connected_at"))
+        connected_at = _ml_parse(box.get("connected_at"))
         found = 0
         for raw in raws:
             try:
@@ -12796,15 +12882,49 @@ async def _md_run(by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str
             if mid:
                 await db.email_docs_seen.update_one({"mailbox": a["email"], "mid": mid},
                                                     {"$setOnInsert": {"at": _ml_iso(now)}}, upsert=True)
-        result.update({"ok": True, "found": found, "read": len(raws)})
-        upd.update({"last_ok_at": _ml_iso(now), "last_found": found, "last_error": "", "synced_until": _ml_iso(now)})
+        result["found"] += found
+        result["read"] = result.get("read", 0) + len(raws)
+        box.update({"last_ok_at": _ml_iso(now), "last_found": found, "last_error": "", "synced_until": _ml_iso(now)})
     except imaplib.IMAP4.error:
-        upd["last_error"] = f"Couldn't sign in to {a['email']}. Check the app password in Settings, Email Accounts."
-        result["message"] = upd["last_error"]
+        box["last_error"] = f"Couldn't sign in to {a['email']}. Check the app password in Settings, Email Accounts."
     except Exception as e:
-        upd["last_error"] = _ml.redact(f"Couldn't read {a['email']}: {type(e).__name__}", [pw])
-        result["message"] = upd["last_error"]
-    await db.settings.update_one({"_id": _MD_KEY}, {"$set": upd})
+        box["last_error"] = _ml.redact(f"Couldn't read {a['email']}: {type(e).__name__}", [pw])
+    return box
+
+
+async def _md_run(by: str = "auto", gap: Optional[timedelta] = None, only: Optional[List[str]] = None) -> Dict[str, Any]:
+    cfg = await _md_cfg()
+    boxes = _md_boxes(cfg)
+    if not boxes:
+        return {"ok": False, "skipped": "not_connected", "message": "Pick the mailboxes in Settings first."}
+    now = _ml_now()
+    if not only:
+        cutoff = _ml_iso(now - (gap or timedelta(minutes=1)))
+        claimed = await db.settings.find_one_and_update(
+            {"_id": _MD_KEY, "$or": [{"last_call_at": {"$exists": False}}, {"last_call_at": ""}, {"last_call_at": {"$lt": cutoff}}]},
+            {"$set": {"last_call_at": _ml_iso(now)}})
+        if not claimed:
+            return {"ok": True, "skipped": "too_soon", "found": 0, "message": "The mailboxes were read a moment ago."}
+    own = await _md_own()
+    result: Dict[str, Any] = {"ok": False, "found": 0, "linked": 0, "payments": 0, "read": 0}
+    new_boxes = []
+    for b in boxes:
+        if only and b["id"] not in only:
+            new_boxes.append(b)
+            continue
+        new_boxes.append(await _md_run_box(b, cfg, own, now, result))
+    # Write back only the per-mailbox state, onto the list as it stands now (a mailbox may have been
+    # added or taken off while this read ran).
+    cur = _md_boxes(await _md_cfg())
+    by_id = {b["id"]: b for b in new_boxes}
+    merged = [{**b, **{k: by_id[b["id"]].get(k) for k in ("email", "synced_until", "last_ok_at", "last_found", "last_error")
+                       if k in by_id.get(b["id"], {})}} if b["id"] in by_id else b for b in cur]
+    await db.settings.update_one({"_id": _MD_KEY}, {"$set": {"boxes": merged},
+                                                    "$unset": {"account_id": "", "account_email": "", "synced_until": ""}})
+    errs = [b["last_error"] for b in new_boxes if b.get("last_error") and (not only or b["id"] in only)]
+    result["ok"] = not errs or result["read"] > 0
+    if errs:
+        result["message"] = " ".join(errs)
     if by != "auto":
         await write_audit(by, "mail_docs_read", "email_docs", None, {k: result.get(k) for k in ("found", "linked", "payments", "ok")})
     result["status"] = _md_public(await _md_cfg())
@@ -12816,7 +12936,7 @@ async def _md_loop():
     while True:
         try:
             c = await _md_cfg()
-            if c.get("account_id") and c.get("enabled", True):
+            if _md_boxes(c) and c.get("enabled", True):
                 gap = timedelta(minutes=_ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN)))
                 await _md_run("auto", gap - timedelta(seconds=30))
         except Exception as e:
@@ -12842,7 +12962,8 @@ async def _md_startup():
 
 
 class MailDocsSettingsIn(BaseModel):
-    account_id: Optional[str] = None
+    account_id: Optional[str] = None          # older screens: add this one mailbox
+    account_ids: Optional[List[str]] = None   # the full list of mailboxes to read
     enabled: Optional[bool] = None
     interval_min: Optional[int] = None
     read_pos: Optional[bool] = None
@@ -12860,14 +12981,27 @@ async def get_mail_docs_settings(user=Depends(require_roles("admin"))):
 async def put_mail_docs_settings(body: MailDocsSettingsIn, user=Depends(require_roles("admin"))):
     c = await _md_cfg()
     upd: Dict[str, Any] = {}
-    new_box = False
-    if body.account_id is not None and body.account_id != c.get("account_id"):
-        acct = await db.email_accounts.find_one({"id": body.account_id, "user_id": user["id"]}, {"_id": 0, "email": 1})
-        if not acct:
-            raise HTTPException(400, "Pick one of your mailboxes from Settings, Email Accounts")
-        upd.update({"account_id": body.account_id, "account_email": acct["email"], "connected_at": now_iso(),
-                    "connected_by": user["name"], "synced_until": "", "last_call_at": "", "last_error": ""})
-        new_box = True
+    boxes = _md_boxes(c)
+    want_ids = None
+    if body.account_ids is not None:
+        want_ids = list(dict.fromkeys(x for x in body.account_ids if x))
+    elif body.account_id:
+        want_ids = [b["id"] for b in boxes] + ([body.account_id] if body.account_id not in [b["id"] for b in boxes] else [])
+    added: List[str] = []
+    if want_ids is not None:
+        have = {b["id"]: b for b in boxes}
+        nb = []
+        for aid in want_ids:
+            if aid in have:
+                nb.append(have[aid])
+                continue
+            acct = await db.email_accounts.find_one({"id": aid, "user_id": user["id"]}, {"_id": 0, "email": 1})
+            if not acct:
+                raise HTTPException(400, "Pick your mailboxes from Settings, Email Accounts")
+            nb.append({"id": aid, "email": acct["email"], "connected_at": now_iso(), "connected_by": user["name"],
+                       "synced_until": "", "last_ok_at": "", "last_found": 0, "last_error": ""})
+            added.append(aid)
+        upd["boxes"] = nb
     for f in ("enabled", "read_pos", "read_payments", "auto_record_payments"):
         v = getattr(body, f)
         if v is not None:
@@ -12877,17 +13011,20 @@ async def put_mail_docs_settings(body: MailDocsSettingsIn, user=Depends(require_
     if body.skip_accounts is not None:
         upd["skip_accounts"] = sorted({re.sub(r"\D", "", x)[-4:] for x in body.skip_accounts if re.sub(r"\D", "", x)})
     if upd:
-        await db.settings.update_one({"_id": _MD_KEY}, {"$set": upd}, upsert=True)
-        await write_audit(user["name"], "mail_docs_settings", "settings", _MD_KEY, {k: v for k, v in upd.items() if k != "account_id"})
-    if new_box:
-        res = await _md_run(user["name"])
+        unset = {"account_id": "", "account_email": "", "synced_until": ""} if "boxes" in upd else {}
+        await db.settings.update_one({"_id": _MD_KEY}, {"$set": upd, **({"$unset": unset} if unset else {})}, upsert=True)
+        await write_audit(user["name"], "mail_docs_settings", "settings", _MD_KEY,
+                          {k: ([b["email"] for b in v] if k == "boxes" else v) for k, v in upd.items()})
+    if added:
+        res = await _md_run(user["name"], only=added)
         return {"status": res["status"], "test": {k: res.get(k) for k in ("ok", "found", "message", "skipped")}}
     return {"status": _md_public(await _md_cfg()), "test": None}
 
 
 @api.post("/settings/mail-docs/disconnect")
 async def disconnect_mail_docs(user=Depends(require_roles("admin"))):
-    await db.settings.update_one({"_id": _MD_KEY}, {"$set": {"account_id": "", "account_email": "", "synced_until": ""}}, upsert=True)
+    await db.settings.update_one({"_id": _MD_KEY}, {"$set": {"boxes": []},
+                                                    "$unset": {"account_id": "", "account_email": "", "synced_until": ""}}, upsert=True)
     await write_audit(user["name"], "mail_docs_disconnect", "settings", _MD_KEY, {})
     return {"status": _md_public(await _md_cfg())}
 
