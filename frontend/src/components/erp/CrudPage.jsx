@@ -42,6 +42,7 @@ export function CrudPage({
   defaults = {},
   rolesCanCreate,   // optional array
   extraTopActions,  // optional jsx
+  aboveTable,       // optional jsx shown between the header and the table
   emptyLabel,
   whatsappField,    // field name to enable click-to-WhatsApp
   onAfterChange,    // optional callback
@@ -98,6 +99,7 @@ export function CrudPage({
         }
       />
 
+      {aboveTable}
       <Card>
         {items.length === 0 ? (
           <Empty label={emptyLabel || "No records yet."} />

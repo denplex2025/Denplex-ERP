@@ -831,6 +831,11 @@ class Lead(BaseModel):
     requirement: Optional[str] = ""
     status: Literal["new", "contacted", "qualified", "converted", "lost"] = "new"
     notes: Optional[str] = ""
+    # Filled for enquiries pulled from IndiaMART / TradeIndia (marketplace_leads.py); editable too.
+    product: Optional[str] = None
+    quantity: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
     created_at: str = Field(default_factory=now_iso)
 
 class Supplier(BaseModel):
@@ -2773,7 +2778,9 @@ async def list_leads(user=Depends(get_current_user)):
 
 @api.put("/leads/{lid}")
 async def update_lead(lid: str, l: Lead, user=Depends(require_roles("admin", "manager", "sales"))):
-    data = l.model_dump(); data.pop("id", None); data.pop("created_at", None)
+    # exclude_none: the marketplace fields (product, quantity, city, state) stay as they are when a
+    # screen that doesn't know about them saves the lead.
+    data = l.model_dump(exclude_none=True); data.pop("id", None); data.pop("created_at", None)
     await db.leads.update_one({"id": lid}, {"$set": data})
     return {"ok": True}
 
@@ -8554,7 +8561,8 @@ class IntegrationSettingsIn(BaseModel):
     twilio_account_sid: Optional[str] = ""
     twilio_auth_token: Optional[str] = ""
     twilio_whatsapp_from: Optional[str] = ""
-    indiamart_crm_key: Optional[str] = ""
+    # indiamart_crm_key used to live here in plain text; it now lives encrypted in Settings,
+    # IndiaMART & TradeIndia (db.settings "marketplace_leads"), moved there at startup.
     tradeindia_webhook_secret: Optional[str] = ""
     company_name: Optional[str] = "Denplex Engineering Company"
     company_gstin: Optional[str] = ""
@@ -8617,6 +8625,7 @@ async def get_integrations(user=Depends(require_roles("admin"))):
     out["system_smtp_configured"] = bool(out.get("system_smtp_app_password_encrypted"))
     out["system_smtp_app_password"] = ""
     out.pop("system_smtp_app_password_encrypted", None)
+    out.pop("indiamart_crm_key", None)
     return out
 
 @api.put("/settings/integrations")
@@ -11809,46 +11818,365 @@ async def list_credit_notes(user=Depends(get_current_user)):
 async def credit_note_pdf(did: str, user=Depends(get_current_user)):
     return await _generic_doc_pdf(db.credit_notes, did, "Credit Note", "Bill To", "customer", db.customers, "credit_note")
 
-# ---------- Indiamart pull leads ----------
+# ---------- IndiaMART and TradeIndia: buyer enquiries into Sales > Leads ----------
+# Parsing and the marketplaces' own rules live in marketplace_leads.py. Here: settings, storage,
+# the background check and the routes.
+#
+# Settings live in db.settings _id "marketplace_leads", one sub-document per marketplace:
+#   indiamart:  key_encrypted, key_hint
+#   tradeindia: userid, profile_id, key_encrypted, key_hint
+# and for both: enabled, interval_min, connected_at, connected_by, last_call_at, last_ok_at,
+# synced_until, last_added, last_fetched, total_added, last_error, blocked_until.
+# Keys are encrypted with the same Fernet key as the mailbox passwords and never sent back to the
+# browser. Both APIs carry the key in the URL, so no URL is logged and every stored error goes
+# through _ml.redact().
+import marketplace_leads as _ml
+
+_ML_KEY = "marketplace_leads"
+_ML_SOURCES = ("indiamart", "tradeindia")
+
+
+def _ml_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ml_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _ml_parse(iso: Any) -> Optional[datetime]:
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _ml_has_creds(source: str, c: Dict[str, Any]) -> bool:
+    if source == "indiamart":
+        return bool(c.get("key_encrypted"))
+    return bool(c.get("key_encrypted") and c.get("userid") and c.get("profile_id"))
+
+
+def _ml_min_gap(source: str) -> timedelta:
+    return _ml.INDIAMART_MIN_GAP if source == "indiamart" else _ml.TRADEINDIA_MIN_GAP
+
+
+def _ml_public(source: str, c: Dict[str, Any]) -> Dict[str, Any]:
+    """What the browser may see. Never a key, only its first and last few characters."""
+    connected = _ml_has_creds(source, c)
+    interval = _ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN))
+    last_call = _ml_parse(c.get("last_call_at"))
+    next_at = ""
+    if connected and c.get("enabled", True):
+        base = last_call + timedelta(minutes=interval) if last_call else _ml_now()
+        blocked = _ml_parse(c.get("blocked_until"))
+        if blocked and blocked > base:
+            base = blocked
+        next_at = _ml_iso(base)
+    return {
+        "source": source, "label": _ml.SOURCE_LABELS[source],
+        "connected": connected, "enabled": bool(c.get("enabled", True)),
+        "interval_min": interval,
+        "key_hint": c.get("key_hint", ""),
+        "userid": c.get("userid", "") if source == "tradeindia" else None,
+        "profile_id": c.get("profile_id", "") if source == "tradeindia" else None,
+        "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
+        "last_call_at": c.get("last_call_at", ""), "last_ok_at": c.get("last_ok_at", ""),
+        "last_added": c.get("last_added", 0), "last_fetched": c.get("last_fetched", 0),
+        "total_added": c.get("total_added", 0),
+        "last_error": c.get("last_error", ""), "last_error_kind": c.get("last_error_kind", ""),
+        "blocked_until": c.get("blocked_until", ""),
+        "next_check_at": next_at,
+    }
+
+
+async def _ml_cfg() -> Dict[str, Any]:
+    return await get_setting(_ML_KEY) or {}
+
+
+async def _ml_claim(source: str, gap: timedelta) -> bool:
+    """Atomically take the right to call the marketplace now. Fails if a call was made less than
+    `gap` ago or the marketplace asked us to back off. Works across several server processes."""
+    now = _ml_now()
+    now_s = _ml_iso(now)
+    cutoff = _ml_iso(now - gap)
+    p = source
+    q = {"_id": _ML_KEY, "$and": [
+        {"$or": [{f"{p}.last_call_at": {"$exists": False}}, {f"{p}.last_call_at": ""},
+                 {f"{p}.last_call_at": {"$lt": cutoff}}]},
+        {"$or": [{f"{p}.blocked_until": {"$exists": False}}, {f"{p}.blocked_until": ""},
+                 {f"{p}.blocked_until": {"$lt": now_s}}]},
+    ]}
+    res = await db.settings.find_one_and_update(q, {"$set": {f"{p}.last_call_at": now_s}})
+    return res is not None
+
+
+async def _ml_store(norms: List[Dict[str, Any]]) -> int:
+    """Add enquiries as new leads. The marketplace's own enquiry id is the duplicate check, so the
+    same enquiry fetched twice (windows overlap on purpose) is only added once."""
+    added = 0
+    for n in norms:
+        if not n:
+            continue
+        legacy = n.get("legacy_external_id")
+        if legacy and await db.leads.find_one({"external_id": legacy, "source": n["source"]}, {"_id": 1}):
+            continue  # pulled earlier by the old Indiamart button, which stored the bare id
+        doc = _ml.lead_doc(n, new_id(), now_iso())
+        r = await db.leads.update_one({"external_id": doc["external_id"]}, {"$setOnInsert": doc}, upsert=True)
+        if r.upserted_id is not None:
+            added += 1
+    return added
+
+
+async def _ml_fetch_indiamart(c: Dict[str, Any], now: datetime, cl: "httpx.AsyncClient"):
+    key = _dec(c.get("key_encrypted", ""))
+    start, end = _ml.indiamart_window(now, _ml_parse(c.get("synced_until")))
+    r = await cl.get(_ml.INDIAMART_URL, params=_ml.indiamart_params(key, start, end))
+    if r.status_code == 429:
+        raise _ml.MarketplaceError("rate_limited", "IndiaMART asked the ERP to wait (it allows one check every 5 minutes). The next check will go through.")
+    try:
+        data = r.json()
+    except Exception:
+        raise _ml.MarketplaceError("server" if r.status_code >= 500 else "format",
+                                   f"IndiaMART sent back something the ERP couldn't read (HTTP {r.status_code}).")
+    rows = _ml.indiamart_rows(data)
+    return [_ml.normalize_indiamart(x) for x in rows], len(rows), end
+
+
+async def _ml_fetch_tradeindia(c: Dict[str, Any], now: datetime, cl: "httpx.AsyncClient"):
+    key = _dec(c.get("key_encrypted", ""))
+    today = now.astimezone(_ml.IST).date()
+    frm, to = _ml.tradeindia_dates(today, _ml_parse(c.get("synced_until")))
+    norms: List[Dict[str, Any]] = []
+    fetched = 0
+    complete = True
+    for page in range(1, _ml.TRADEINDIA_MAX_PAGES + 1):
+        r = await cl.get(_ml.TRADEINDIA_URL, params=_ml.tradeindia_params(c["userid"], c["profile_id"], key, frm, to, page))
+        if r.status_code == 429:
+            raise _ml.MarketplaceError("rate_limited", "TradeIndia asked the ERP to slow down. The next check will go through.")
+        if r.status_code >= 500:
+            raise _ml.MarketplaceError("server", "TradeIndia's server had a problem. The ERP will try again on the next check.")
+        text = (r.text or "").strip()
+        if not text:
+            rows = []
+        else:
+            try:
+                data = r.json()
+            except Exception:
+                raise _ml.MarketplaceError("format", f"TradeIndia sent back something the ERP couldn't read (HTTP {r.status_code}).")
+            rows = _ml.tradeindia_rows(data)
+        fetched += len(rows)
+        norms += [_ml.normalize_tradeindia(x) for x in rows]
+        if len(rows) < _ml.TRADEINDIA_PAGE_SIZE:
+            break
+        if page == _ml.TRADEINDIA_MAX_PAGES:
+            complete = False  # more pages left; keep the same start date for the next check
+    return norms, fetched, (now if complete else None)
+
+
+async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str, Any]:
+    """One check of one marketplace. Returns a result dict; never raises for marketplace errors."""
+    cfg = await _ml_cfg()
+    c = cfg.get(source) or {}
+    if not _ml_has_creds(source, c):
+        return {"source": source, "ok": False, "skipped": "not_connected",
+                "message": f"{_ml.SOURCE_LABELS[source]} isn't connected yet. Add it in Settings first."}
+    if not await _ml_claim(source, gap or _ml_min_gap(source)):
+        c = (await _ml_cfg()).get(source) or {}
+        pub = _ml_public(source, c)
+        wait_until = _ml_parse(c.get("blocked_until"))
+        last = _ml_parse(c.get("last_call_at"))
+        soonest = (last + _ml_min_gap(source)) if last else _ml_now()
+        if wait_until and wait_until > soonest:
+            soonest = wait_until
+        return {"source": source, "ok": True, "skipped": "too_soon", "added": 0, "fetched": 0,
+                "next_allowed_at": _ml_iso(soonest), "status": pub,
+                "message": f"{_ml.SOURCE_LABELS[source]} was checked a moment ago. It allows one check every 5 minutes."}
+    secrets_ = [_dec(c.get("key_encrypted", "")), c.get("userid", ""), c.get("profile_id", "")]
+    now = _ml_now()
+    upd: Dict[str, Any] = {}
+    result: Dict[str, Any] = {"source": source, "ok": False, "added": 0, "fetched": 0}
+    try:
+        async with httpx.AsyncClient(timeout=30) as cl:
+            if source == "indiamart":
+                norms, fetched, synced = await _ml_fetch_indiamart(c, now, cl)
+            else:
+                norms, fetched, synced = await _ml_fetch_tradeindia(c, now, cl)
+        added = await _ml_store(norms)
+        upd.update({"last_ok_at": _ml_iso(now), "last_added": added, "last_fetched": fetched,
+                    "last_error": "", "last_error_kind": "", "blocked_until": ""})
+        if synced:
+            upd["synced_until"] = _ml_iso(synced)
+        result.update({"ok": True, "added": added, "fetched": fetched})
+    except _ml.MarketplaceError as e:
+        upd.update({"last_error": _ml.redact(e.message, secrets_), "last_error_kind": e.kind})
+        if e.kind == "rate_limited":
+            upd["blocked_until"] = _ml_iso(now + _ml.BLOCK_AFTER_LIMIT)
+        result["message"] = upd["last_error"]
+    except Exception as e:  # network trouble etc.; httpx errors can include the URL, so redact
+        msg = _ml.redact(f"Couldn't reach {_ml.SOURCE_LABELS[source]}: {type(e).__name__}", secrets_)
+        upd.update({"last_error": msg, "last_error_kind": "network"})
+        result["message"] = msg
+    sets = {f"{source}.{k}": v for k, v in upd.items()}
+    inc = {f"{source}.total_added": result.get("added", 0)} if result.get("added") else {}
+    await db.settings.update_one({"_id": _ML_KEY}, {"$set": sets, **({"$inc": inc} if inc else {})})
+    if result.get("added") or by != "auto":
+        logging.info("marketplace leads %s by %s: fetched %s, added %s%s", source, by,
+                     result.get("fetched", 0), result.get("added", 0),
+                     "" if result["ok"] else f" ({upd.get('last_error_kind')})")
+    if by != "auto":
+        await write_audit(by, f"{source}_sync", "leads", None,
+                          {"added": result.get("added", 0), "fetched": result.get("fetched", 0), "ok": result["ok"]})
+    result["status"] = _ml_public(source, ((await _ml_cfg()).get(source) or {}))
+    return result
+
+
+async def _ml_loop():
+    """Checks each connected marketplace on its own interval (default every 15 minutes)."""
+    await asyncio.sleep(75)
+    while True:
+        try:
+            cfg = await _ml_cfg()
+            for source in _ML_SOURCES:
+                c = cfg.get(source) or {}
+                if not _ml_has_creds(source, c) or not c.get("enabled", True):
+                    continue
+                gap = timedelta(minutes=_ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN)))
+                await _ml_run(source, "auto", max(gap, _ml_min_gap(source)) - timedelta(seconds=30))
+        except Exception as e:
+            try: logging.warning("marketplace leads loop error: %s", type(e).__name__)
+            except Exception: pass
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def _ml_startup():
+    # Move a key saved by the old Settings > Indiamart tab (stored in plain text) into the new,
+    # encrypted settings, and take the plain copy out.
+    try:
+        old = (await get_setting("integrations") or {}).get("indiamart_crm_key") or ""
+        if old:
+            cfg = await _ml_cfg()
+            if not (cfg.get("indiamart") or {}).get("key_encrypted"):
+                await db.settings.update_one({"_id": _ML_KEY}, {"$set": {
+                    "indiamart.key_encrypted": _enc(old.strip()), "indiamart.key_hint": _ml.mask_secret(old),
+                    "indiamart.enabled": True, "indiamart.interval_min": _ml.DEFAULT_INTERVAL_MIN,
+                    "indiamart.connected_at": now_iso(), "indiamart.connected_by": "moved from old settings",
+                }}, upsert=True)
+            await db.settings.update_one({"_id": "integrations"}, {"$unset": {"indiamart_crm_key": ""}})
+    except Exception as e:
+        logging.warning("indiamart key move failed: %s", type(e).__name__)
+    try:
+        asyncio.create_task(_ml_loop())
+    except Exception:
+        pass
+
+
+class MarketplaceSettingsIn(BaseModel):
+    key: Optional[str] = ""          # write-only; blank keeps the saved key
+    userid: Optional[str] = None     # TradeIndia only
+    profile_id: Optional[str] = None # TradeIndia only
+    enabled: Optional[bool] = None
+    interval_min: Optional[int] = None
+
+
+def _ml_check_source(source: str):
+    if source not in _ML_SOURCES:
+        raise HTTPException(404, "Unknown marketplace")
+
+
+@api.get("/settings/marketplaces")
+async def get_marketplace_settings(user=Depends(require_roles("admin"))):
+    cfg = await _ml_cfg()
+    return {s: _ml_public(s, cfg.get(s) or {}) for s in _ML_SOURCES}
+
+
+@api.put("/settings/marketplaces/{source}")
+async def put_marketplace_settings(source: str, body: MarketplaceSettingsIn, user=Depends(require_roles("admin"))):
+    _ml_check_source(source)
+    c = (await _ml_cfg()).get(source) or {}
+    upd: Dict[str, Any] = {}
+    key = (body.key or "").strip()
+    new_creds = False
+    if source == "tradeindia":
+        for f in ("userid", "profile_id"):
+            v = getattr(body, f)
+            if v is not None and v.strip() != c.get(f, ""):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", v.strip()):
+                    raise HTTPException(400, f"The TradeIndia {'User ID' if f == 'userid' else 'Profile ID'} should be letters and numbers only")
+                upd[f] = v.strip()
+                new_creds = True
+    if key:
+        if len(key) < 8 or len(key) > 200 or re.search(r"\s", key):
+            raise HTTPException(400, "That key doesn't look right. Copy it again without spaces.")
+        upd.update({"key_encrypted": _enc(key), "key_hint": _ml.mask_secret(key)})
+        new_creds = True
+    if body.enabled is not None:
+        upd["enabled"] = bool(body.enabled)
+    if body.interval_min is not None:
+        upd["interval_min"] = _ml.clamp_interval(body.interval_min)
+    if new_creds:
+        upd.update({"connected_at": now_iso(), "connected_by": user["name"], "synced_until": "",
+                    "last_error": "", "last_error_kind": "", "blocked_until": "", "enabled": upd.get("enabled", True)})
+        upd.setdefault("interval_min", _ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN)))
+    if upd:
+        await db.settings.update_one({"_id": _ML_KEY}, {"$set": {f"{source}.{k}": v for k, v in upd.items()}}, upsert=True)
+    if new_creds:
+        await write_audit(user["name"], f"{source}_connect", "settings", source, {})
+        merged = {**c, **upd}
+        if _ml_has_creds(source, merged):
+            # Check the new details straight away, so a wrong key shows up now, not in 15 minutes.
+            res = await _ml_run(source, user["name"])
+            return {"status": res["status"], "test": {k: res.get(k) for k in ("ok", "added", "fetched", "skipped", "message", "next_allowed_at")}}
+    return {"status": _ml_public(source, ((await _ml_cfg()).get(source) or {})), "test": None}
+
+
+@api.post("/settings/marketplaces/{source}/disconnect")
+async def disconnect_marketplace(source: str, user=Depends(require_roles("admin"))):
+    _ml_check_source(source)
+    await db.settings.update_one({"_id": _ML_KEY}, {"$unset": {source: ""}}, upsert=True)
+    await write_audit(user["name"], f"{source}_disconnect", "settings", source, {})
+    return {"status": _ml_public(source, {})}
+
+
+@api.get("/leads/marketplaces")
+async def marketplace_leads_status(user=Depends(require_roles("admin", "manager", "sales", "marketing"))):
+    """For the Leads page: which marketplaces are connected and when they were last checked."""
+    cfg = await _ml_cfg()
+    out = {}
+    for s in _ML_SOURCES:
+        p = _ml_public(s, cfg.get(s) or {})
+        out[s] = {k: p[k] for k in ("label", "connected", "enabled", "last_ok_at", "last_added",
+                                    "last_error", "next_check_at", "interval_min")}
+    return out
+
+
+@api.post("/leads/marketplaces/sync")
+async def marketplace_leads_sync(source: str = Query("all"), user=Depends(require_roles("admin", "manager", "sales"))):
+    """Check IndiaMART and/or TradeIndia now instead of waiting for the next automatic check."""
+    sources = _ML_SOURCES if source == "all" else (source,)
+    for s in sources:
+        _ml_check_source(s)
+    results = []
+    for s in sources:
+        res = await _ml_run(s, user["name"])
+        res.pop("status", None)
+        results.append(res)
+    return {"results": results, "added": sum(r.get("added", 0) for r in results)}
+
+
 @api.post("/integrations/indiamart/sync")
 async def indiamart_sync(user=Depends(require_roles("admin", "manager", "sales"))):
-    cfg = await get_setting("integrations")
-    key = cfg.get("indiamart_crm_key")
-    if not key:
-        raise HTTPException(400, "Indiamart CRM key not set in Settings")
-    # Indiamart Lead Manager: pulls last 7 days by default
-    url = f"https://mapi.indiamart.com/wservce/crm/crmListing/v2/?glusr_crm_key={key}"
-    try:
-        async with httpx.AsyncClient(timeout=30) as cli:
-            r = await cli.get(url)
-        data = r.json()
-    except Exception as e:
-        raise HTTPException(502, f"Indiamart fetch failed: {e}")
-    if data.get("CODE") not in (200, "200"):
-        raise HTTPException(400, f"Indiamart: {data.get('MESSAGE', 'error')}")
-    rows = data.get("RESPONSE", []) or []
-    added = 0
-    for row in rows:
-        ext_id = str(row.get("UNIQUE_QUERY_ID") or row.get("QUERY_ID") or "")
-        if ext_id and await db.leads.find_one({"external_id": ext_id}):
-            continue
-        lead = {
-            "id": new_id(),
-            "external_id": ext_id,
-            "name": row.get("SENDER_NAME", "Unknown"),
-            "company": row.get("SENDER_COMPANY", ""),
-            "phone": row.get("SENDER_MOBILE", "") or row.get("SENDER_PHONE", ""),
-            "email": row.get("SENDER_EMAIL", ""),
-            "source": "indiamart",
-            "requirement": row.get("QUERY_PRODUCT_NAME", "") or row.get("QUERY_MESSAGE", ""),
-            "status": "new",
-            "notes": f"City: {row.get('SENDER_CITY','')}, State: {row.get('SENDER_STATE','')}",
-            "created_at": now_iso(),
-        }
-        await db.leads.insert_one(lead)
-        added += 1
-    await write_audit(user["name"], "indiamart_sync", "leads", None, {"added": added, "fetched": len(rows)})
-    return {"added": added, "fetched": len(rows)}
+    """Kept for older screens and scripts; same as checking IndiaMART from the Leads page."""
+    res = await _ml_run("indiamart", user["name"])
+    if res.get("skipped") == "not_connected":
+        raise HTTPException(400, "IndiaMART isn't connected. Add the key in Settings, IndiaMART & TradeIndia.")
+    if not res["ok"]:
+        raise HTTPException(400, res.get("message") or "IndiaMART check failed")
+    return {"added": res.get("added", 0), "fetched": res.get("fetched", 0), "skipped": res.get("skipped")}
 
 # ---------- TradeIndia webhook ----------
 class TradeIndiaLead(BaseModel):
@@ -17483,6 +17811,7 @@ async def party_statement_csv(pid: str, date_from: str = "", date_to: str = "", 
 # whole thing is wrapped so a single bad index can never stop the app from starting.
 _INDEX_PLAN = {
     "marketing_events":  [["id"], ["channel", "at"], ["at"]],
+    "leads":             [["id"], ["external_id"], ["created_at"]],
     "customers":         [["id"], ["name"]],
     "suppliers":         [["id"], ["name"]],
     "invoices":          [["id"], ["code"], ["customer_id"], ["customer_name"], ["date"], ["status"]],
