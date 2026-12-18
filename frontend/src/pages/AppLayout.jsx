@@ -7,7 +7,7 @@ import {
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, Wallet, Sparkles, BookOpen,
-  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug
+  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
@@ -91,6 +91,7 @@ const NAV_GROUPS = [
       { to: "/app/proforma", label: "Proforma Invoice", icon: FileText, testid: "nav-proforma" },
       { to: "/app/docs/sale-orders", label: "Sale Orders", icon: FileText, testid: "nav-sale-orders" },
       { to: "/app/sale-orders/new", label: "New Sale Order", icon: FileText, testid: "nav-so-new", end: true },
+      { to: "/app/email-docs", label: "POs & Payments from Email", icon: MailCheck, testid: "nav-email-docs" },
       { to: "/app/docs/delivery-challans", label: "Delivery Challans", icon: Truck, testid: "nav-delivery-challans" },
       { to: "/app/invoices", label: "Sale Invoices", icon: ReceiptIcon, testid: "nav-invoices" },
       { to: "/app/invoices/new", label: "New Sale Invoice", icon: ReceiptIcon, testid: "nav-invoice-new", end: true },
