@@ -20,6 +20,7 @@ import secrets
 import pyotp
 import phonenumbers
 import httpx
+import bank_accounts   # which of OUR accounts a statement belongs to; rules live in that module
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 from typing import List, Optional, Literal, Any, Dict
@@ -1565,6 +1566,13 @@ class PaymentIn(BaseModel):
     payment_type: Literal["Cash", "Bank Transfer", "UPI", "Cheque", "Card", "Other"] = "Cash"
     ref_no: Optional[str] = ""                   # cheque no / UPI ref / txn id
     bank_name: Optional[str] = ""
+    # WHICH of our own bank accounts the money actually landed in. Deliberately blank by default
+    # and never set by the Vyapar importer: Vyapar carries only one bank account, so every bank
+    # receipt imports under that one name regardless of where it really went. A reconciled bank
+    # statement is the only source that knows, so this is filled in when a statement row is
+    # approved against this payment. Blank means "not yet reconciled", never "cash".
+    account_id: Optional[str] = ""               # -> fin_accounts.id
+    account_name: Optional[str] = ""             # denormalised for listing without a join
     notes: Optional[str] = ""
     allocations: List[PaymentAllocation] = []
     status: Literal["Unused", "Partially Used", "Used"] = "Unused"
@@ -1583,6 +1591,8 @@ class PaymentOut(BaseModel):
     payment_type: Literal["Cash", "Bank Transfer", "UPI", "Cheque", "Card", "Other"] = "Cash"
     ref_no: Optional[str] = ""
     bank_name: Optional[str] = ""
+    account_id: Optional[str] = ""               # which of our accounts paid it — see PaymentIn
+    account_name: Optional[str] = ""
     notes: Optional[str] = ""
     allocations: List[PaymentAllocation] = []
     status: Literal["Unused", "Partially Used", "Used"] = "Unused"
@@ -3716,7 +3726,11 @@ def _bank_rows_from_table(table: List[List[Any]], column_map: Optional[Dict[str,
     headers = [str(x or "") for x in table[header_idx]]
     return out, {"header_row": header_idx, "columns": {k: headers[v] if v < len(headers) else ""
                                                        for k, v in cols.items()},
-                 "available_columns": headers}, ""
+                 "available_columns": headers,
+                 # The preamble above the header is where the bank prints the account number. Carried
+                 # out of the (sync, DB-less) parser so the endpoint can match it against our own
+                 # registered accounts and pre-select the right one.
+                 "preamble": bank_accounts.preamble_text(table, header_idx)}, ""
 
 
 # Reference tokens inside a narration: UTR numbers, IFSC codes, long digit strings. These are
@@ -4032,10 +4046,16 @@ async def parse_bank_statement(body: BankStatementParseIn,
             opening = prev.get("closing_balance")
     opening_date = body.opening_date or (prev.get("period_to") if prev else "")
     ok, tc, td, note = _bank_reconcile(rows, opening, closing)
+    # Which of our own accounts is this? Matched on the account number printed in the statement's
+    # own preamble, against the numbers saved in Bank & Cash. A suggestion only — the upload screen
+    # still asks, because tagging a whole statement to the wrong account is invisible afterwards.
+    _accts = await db.fin_accounts.find({}, {"_id": 0, "id": 1, "name": 1, "account_no": 1}).to_list(200)
+    detected = bank_accounts.detect_account((meta or {}).get("preamble", ""), _accts)
     return {
         "rows": rows,
         "opening_date": opening_date,
         "suggested_opening": suggested,
+        "detected_account": detected,
         "meta": meta,
         "period_from": rows[0]["date"],
         "period_to": rows[-1]["date"],
@@ -4698,8 +4718,17 @@ async def approve_bank_match(sid: str, tid: str, body: BankApproveIn,
                                      "against another bank row. Unlink it there first — one "
                                      "payment cannot answer two rows.")
     rec = next((r for r in recs if r.get("id") == mid), recs[0])
-    await coll.update_many({"id": {"$in": mids}},
-                           {"$set": {"bank_txn_id": tid, "reconciled_on": t.get("date", "")}})
+    # Stamp WHICH of our accounts the money moved through. Vyapar knows only one bank account, so
+    # every imported bank payment arrives labelled with that one name whatever account it really
+    # hit; the statement is the only record that knows. Approving the match is therefore also the
+    # tagging — there is no separate step and nothing for anyone to key in by hand.
+    stamp: Dict[str, Any] = {"bank_txn_id": tid, "reconciled_on": t.get("date", "")}
+    acct_id = (t.get("account_id") or "").strip()
+    if acct_id:
+        acct = await db.fin_accounts.find_one({"id": acct_id}, {"_id": 0, "name": 1})
+        stamp["account_id"] = acct_id
+        stamp["account_name"] = (acct or {}).get("name", "")
+    await coll.update_many({"id": {"$in": mids}}, {"$set": stamp})
     pname = body.party_name or rec.get("party_name") or rec.get("vendor") or t.get("party_name") or ""
     await db.bank_txns.update_one({"id": tid}, {"$set": {
         "status": "approved", "match_type": mtype, "match_id": mid,
@@ -4745,8 +4774,12 @@ class BankCreateEntryIn(BaseModel):
 
 
 def _bank_entry_doc(kind: str, t: Dict[str, Any], body: "BankCreateEntryIn",
-                    code: str, user: Dict[str, Any]) -> tuple:
-    """Build the ERP document for one bank row. Returns (collection, doc)."""
+                    code: str, user: Dict[str, Any], acct_name: str = "") -> tuple:
+    """Build the ERP document for one bank row. Returns (collection, doc).
+
+    acct_name is resolved by the caller: this is sync, and the name needs a lookup. The row's own
+    account_id is authoritative for WHICH account — a row cannot exist without a statement, and a
+    statement cannot be committed without one."""
     amount = round(float(t.get("debit") or 0) or float(t.get("credit") or 0), 2)
     date = t.get("date") or ""
     who = body.party_name or t.get("party_name") or t.get("counterparty") or ""
@@ -4758,6 +4791,10 @@ def _bank_entry_doc(kind: str, t: Dict[str, Any], body: "BankCreateEntryIn",
         # amortise anything. Named here so nobody later mistakes it for loan accounting.
         cat = body.category or ("Loan & Interest" if kind == "loan_repayment"
                                 else (t.get("category") or "general"))
+        # Expenses are NOT account-tagged yet, on purpose: the Expense model is mid-rework on
+        # branch fix/expenses-195 (two classes being merged into one), and adding a field to a
+        # class that branch deletes would collide for no gain. Payments are what a statement
+        # actually proves. Add account_id/account_name here once that branch lands.
         return db.expenses, Expense(
             date=date, category=cat, description=body.description or narration or who,
             vendor=who, amount=amount, gst_rate=0, gst_amount=0, total=amount,
@@ -4767,7 +4804,10 @@ def _bank_entry_doc(kind: str, t: Dict[str, Any], body: "BankCreateEntryIn",
     return (db.payments_in if kind == "payment_in" else db.payments_out), model(
         code=code, party_id=body.party_id or t.get("party_id") or "", party_name=who,
         date=date, amount=amount, payment_type="Bank Transfer",
-        ref_no=(t.get("ref") or "")[:40], bank_name=t.get("account_name") or "",
+        # bank_name read t["account_name"], which bank_txns rows do not carry — the name lives on
+        # the statement, not the row — so every entry created here was left with a blank bank.
+        ref_no=(t.get("ref") or "")[:40], bank_name=acct_name,
+        account_id=t.get("account_id") or "", account_name=acct_name,
         notes=note,
     ).model_dump()
 
@@ -4812,6 +4852,14 @@ async def create_entry_from_bank_txn(sid: str, tid: str, body: BankCreateEntryIn
             raise HTTPException(400, f"{t.get('date')} {amount} is money paid out — "
                                      "record it as a payment or expense, not a receipt.")
 
+    # Every row here belongs to one statement, so it belongs to one account — resolve the name
+    # once rather than per row.
+    _acct_id = next((str(r.get("account_id") or "") for r in rows if r.get("account_id")), "")
+    _acct_name = ""
+    if _acct_id:
+        _a = await db.fin_accounts.find_one({"id": _acct_id}, {"_id": 0, "name": 1})
+        _acct_name = (_a or {}).get("name", "")
+
     created, ops, rule_key = [], [], ""
     for t in rows:
         amount = round(float(t.get("debit") or 0) or float(t.get("credit") or 0), 2)
@@ -4820,7 +4868,7 @@ async def create_entry_from_bank_txn(sid: str, tid: str, body: BankCreateEntryIn
             code = await gen_code("PMT-IN", "payment_in")
         elif kind == "payment_out":
             code = await gen_code("PMT-OUT", "payment_out")
-        coll, doc = _bank_entry_doc(kind, t, body, code, user)
+        coll, doc = _bank_entry_doc(kind, t, body, code, user, _acct_name)
         doc["bank_txn_id"] = t["id"]
         doc["reconciled_on"] = t.get("date", "")
         # Tag it. Everything else on the reconcile screen is reversible, and this was not: Unlink
@@ -13373,6 +13421,42 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
     except Exception:
         pass
 
+    # Which payment method each transaction used. Newer Vyapar records this in
+    # txn_payment_mapping and leaves kb_transactions.txn_payment_type_id NULL; only older rows
+    # carry the column. Reading the column alone meant 1,314 of Denplex's 1,773 payments came
+    # through with no method — and _map_ptype_payment turns an unknown into "Cash", so
+    # Rs 10.5 crore of IndusInd bank transfers were imported into the ERP as cash. Neel spotted
+    # it from the ERP, not from the data: "99% of our payments comes through bank account only".
+    #
+    # Measured on the 11-12-2026 backup: all 1,314 untyped payments DO have a mapping row, every
+    # payment maps to exactly one method (no splits to resolve), and where both sources exist they
+    # agree 459 times and disagree none. The real split is 1,690 bank / 76 cash / 7 cheque —
+    # 99.3% by value through the bank, exactly as he said.
+    # Only rows where money actually moved (amount > 0) describe a real method. Vyapar writes a
+    # mapping row for nearly EVERY transaction, including unpaid credit invoices, carrying a
+    # default account and amount 0. Taking those at face value would stamp "Bank Transfer" on
+    # 2,290 credit documents that were never paid at creation and are correctly labelled "Credit".
+    # Measured: of 2,963 document mapping rows only 8 have amount > 0 — exactly the documents that
+    # took money on the spot — while all 1,773 payment rows do.
+    ptype_by_txn: Dict[int, int] = {}
+    try:
+        cur.execute('SELECT txn_id, payment_id, amount FROM "txn_payment_mapping" '
+                    'WHERE payment_id IS NOT NULL AND COALESCE(amount, 0) > 0.01')
+        for r in cur.fetchall():
+            ptype_by_txn[int(r["txn_id"])] = int(r["payment_id"])
+    except Exception:
+        pass   # older backups have no such table; the column fallback below still works
+
+    def _ptype_id(row):
+        """The payment method for a transaction row: mapping table first, column as fallback."""
+        try:
+            pid = ptype_by_txn.get(int(row["txn_id"]))
+            if pid is not None:
+                return pid
+        except Exception:
+            pass
+        return row["txn_payment_type_id"]
+
     def _map_ptype(pid):
         if pid is None:
             return "Credit"
@@ -13587,7 +13671,7 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
             "po_date": str(r["txn_po_date"] or "")[:10],
             "po_number": (r["txn_po_ref_number"] or "").strip(),
             "purchaser_name": purchaser_name_lookup.get(int(r["txn_id"]), ""),
-            "payment_mode": _map_ptype(r["txn_payment_type_id"]),
+            "payment_mode": _map_ptype(_ptype_id(r)),
             "ship_to_address": (r["txn_shipping_address"] or "").strip(),
         }
         if tds_amt:
@@ -13675,11 +13759,24 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
             if cur_bal > 0.01:
                 # ERP will show: total - (cash-on-doc payment) - later allocations = starts at bal
                 inv_open[int(r["txn_id"])] = [party_kind, party_name, bal]
-            if cash > 0.01 and bal > 0.01:
-                # Cash taken on the doc itself must become a payment record, else ERP overstates outstanding
+            if cash > 0.01:
+                # Cash taken on the doc itself must become a payment record, else ERP overstates
+                # outstanding — and, for a document paid ENTIRELY in cash, shows it as unpaid forever.
+                #
+                # This used to read `cash > 0.01 and bal > 0.01`, i.e. only PARTIAL cash. A document
+                # settled in full at the counter has txn_balance_amount = 0, so it fell through: no
+                # synthetic payment, therefore no allocation, therefore _refresh_*_paid_status found
+                # nothing covering it and set it back to unpaid. Vyapar creates no separate payment
+                # transaction for these either, so there was no kb_txn_links row to find — they were
+                # simply invisible. Seven bills from 2022 (Rs 68,414) reappeared in every dry run
+                # because of it; none since, as Denplex stopped paying bills fully in cash.
+                #
+                # Safe against double-counting: `outstanding` is written from cur_bal directly, never
+                # from allocations, and a fully-cash document has cur_bal = 0 so it is not added to
+                # inv_open either. The synthetic payment settles the document and changes no total.
                 cash_on_doc.append({"is_in": t == 1, "party": party_name,
                                     "date": str(r["txn_date"] or "")[:10] or now_iso()[:10],
-                                    "amount": round(cash, 2), "ptype_id": r["txn_payment_type_id"],
+                                    "amount": round(cash, 2), "ptype_id": _ptype_id(r),
                                     "doc_id": doc["id"], "doc_code": doc["code"], "txn_id": int(r["txn_id"])})
         # The counter key comes straight from TYPE_ROUTES rather than a parallel if/elif chain.
         # That chain was a second place to remember every type, and it silently under-reported
@@ -13761,7 +13858,7 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
                 "party_id": _party_id_for("customer" if is_in else "supplier", party),
                 "party_name": party,
                 "date": str(r["txn_date"] or "")[:10] or now_iso()[:10], "amount": round(amt, 2),
-                "allocated_amount": allocated, "payment_type": _map_ptype_payment(r["txn_payment_type_id"]),
+                "allocated_amount": allocated, "payment_type": _map_ptype_payment(_ptype_id(r)),
                 "ref_no": (r["txn_ref_number_char"] or "").strip(), "bank_name": "", "allocations": allocs,
                 "notes": (r["txn_description"] or "").strip(), "vyapar_id": str(r["txn_id"]), "source": "vyapar",
                 "created_at": str(r["txn_date_created"] or now_iso())}
@@ -13842,7 +13939,7 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
                     "party_id": "", "party_name": "",
                     "date": str(r["txn_date"] or "")[:19] or now_iso(),
                     "amount": round(e_cash + e_bal, 2), "paid_amount": round(e_cash, 2),
-                    "payment_type": _map_ptype_payment(r["txn_payment_type_id"]),
+                    "payment_type": _map_ptype_payment(_ptype_id(r)),
                     "ref_no": (r["txn_ref_number_char"] or "").strip(),
                     "notes": (r["txn_description"] or "").strip(),
                     "status": "Paid" if e_bal <= 0.01 else ("Partial" if e_cash > 0.01 else "Unpaid"),
@@ -14190,6 +14287,20 @@ async def vyapar_backfill_outstanding(payload: _VyaparBackfillIn, user=Depends(r
             if "CARD" in nmu: return "Card"
             return "Bank Transfer" if nm else "Credit"
 
+        # Same mapping-table lookup as the main importer. Without it this endpoint would quietly
+        # undo the fix: newer Vyapar leaves txn_payment_type_id NULL and records the method in
+        # txn_payment_mapping, so running this backfill would rewrite every modern document's
+        # payment_mode back to "Credit". One fixed path and one unfixed path is how the status
+        # vocabulary bug survived as long as it did.
+        ptype_by_txn_bf: Dict[int, int] = {}
+        try:
+            cur.execute('SELECT txn_id, payment_id, amount FROM "txn_payment_mapping" '
+                        'WHERE payment_id IS NOT NULL AND COALESCE(amount, 0) > 0.01')
+            for r in cur.fetchall():
+                ptype_by_txn_bf[int(r["txn_id"])] = int(r["payment_id"])
+        except Exception:
+            pass
+
         cur.execute("""SELECT txn_id, txn_type, txn_current_balance, txn_po_date, txn_po_ref_number,
                               txn_shipping_address, txn_payment_type_id
                        FROM kb_transactions WHERE txn_type IN (1,2)""")
@@ -14203,7 +14314,7 @@ async def vyapar_backfill_outstanding(payload: _VyaparBackfillIn, user=Depends(r
                 "po_number": (r["txn_po_ref_number"] or "").strip(),
                 "ship_to_address": (r["txn_shipping_address"] or "").strip(),
                 "purchaser_name": purchaser_lookup.get(txn_id, ""),
-                "payment_mode": map_ptype(r["txn_payment_type_id"]),
+                "payment_mode": map_ptype(ptype_by_txn_bf.get(txn_id, r["txn_payment_type_id"])),
             })
         con.close()
         return out_rows
