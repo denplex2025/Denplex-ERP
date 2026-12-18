@@ -18,6 +18,8 @@ const SOURCE_OPTIONS = [
   { value: "meta_ads", label: "Facebook / Instagram ad" },
 ];
 const SOURCE_LABEL = Object.fromEntries(SOURCE_OPTIONS.map((o) => [o.value, o.label]));
+// Set by the WhatsApp welcome (Settings, IndiaMART & TradeIndia). Skipped leads show nothing.
+const WA_LABEL = { sent: "WhatsApp sent", sending: "WhatsApp sending", failed: "WhatsApp not sent" };
 
 const fields = [
   { name: "name", label: "Name", required: true },
@@ -48,7 +50,17 @@ const cols = [
   { key: "product", label: "Product", render: (r) => <span className="line-clamp-2 max-w-[16rem]">{r.product || r.requirement || "—"}</span> },
   { key: "quantity", label: "Qty", render: (r) => r.quantity || "—" },
   { key: "city", label: "City", render: (r) => r.city || r.location || "—" },
-  { key: "phone", label: "Phone", render: (r) => <span className="whitespace-nowrap">{r.phone || "—"}</span> },
+  { key: "phone", label: "Phone", render: (r) => (
+      <div className="whitespace-nowrap">
+        <div>{r.phone || "—"}</div>
+        {WA_LABEL[r.whatsapp_welcome?.status] ? (
+          <div className={`text-xs ${r.whatsapp_welcome.status === "failed" ? "text-amber-700" : "text-slate-500"}`}
+               title={r.whatsapp_welcome.error || ""}>
+            {WA_LABEL[r.whatsapp_welcome.status]}
+          </div>
+        ) : null}
+      </div>
+    ) },
   { key: "status", label: "Status", render: (r) => <StatusBadge status={r.status} /> },
 ];
 
