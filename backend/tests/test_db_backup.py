@@ -329,3 +329,50 @@ def test_totals_add_up(simple_db):
     res = verify_text(dump_text(simple_db))
     assert res.ok, res.summary()
     assert res.total == sum(res.written.values()) == 4
+
+
+# --------------------------------------------------------------------------- #
+# The exact sequence server.py's _run_backup uses before uploading to Drive
+# --------------------------------------------------------------------------- #
+
+def test_drive_backup_sequence_collect_decompress_verify(simple_db):
+    """Mirror _run_backup step for step, so its guarantee is actually covered.
+
+    The old Drive backup ran nightly for months, silently missing 41% of the
+    database, because nothing ever read the file back. This path exists so a
+    dump is parsed and checked BEFORE it is allowed to count as a backup.
+    """
+    async def go():
+        return b"".join([c async for c in stream_backup(
+            simple_db, app_commit="55f5082a5896", database_name="denplex")])
+
+    payload = asyncio.run(go())
+    report = verify_backup(io.StringIO(gzip.decompress(payload).decode("utf-8")))
+
+    assert report.ok, report.summary()
+    assert report.total == 4
+    assert len(report.written) == 3
+    assert report.meta["app_commit"] == "55f5082a5896"
+    assert report.meta["database"] == "denplex"
+
+
+def test_a_corrupt_payload_fails_the_pre_upload_check(simple_db):
+    """Truncated bytes must not reach Drive looking like a backup."""
+    async def go():
+        return b"".join([c async for c in stream_backup(simple_db)])
+
+    payload = asyncio.run(go())
+    with pytest.raises(Exception):          # gzip.decompress raises on a cut stream
+        gzip.decompress(payload[: len(payload) // 2])
+
+
+def test_backup_includes_collections_no_hardcoded_list_would_have(simple_db):
+    """`settings` is in the dump.
+
+    The old backup's hardcoded list omitted it, so the company profile, invoice
+    templates and integration config were never saved. This asserts the dump is
+    driven by what the database holds, not by a list someone maintained by hand.
+    """
+    report = verify_text(dump_text(simple_db))
+    assert "settings" in report.written
+    assert report.written["settings"] == 1

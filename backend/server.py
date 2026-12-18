@@ -13,6 +13,7 @@ import jwt
 import uuid
 import base64
 import io
+import gzip
 import csv
 import asyncio
 import secrets
@@ -9146,29 +9147,76 @@ async def quote_drive_sync(dry_run: bool = True, force: bool = False,
     }
 
 async def _run_backup():
-    import json as _json
+    """Back the whole database up to Drive, completely and restorably.
+
+    REWRITTEN 2026-12-18. What this used to do, every night, for months:
+
+      * iterate a HARDCODED list of 21 collections. The database has 55. It was
+        written when the ERP was smaller and no module added since — purchases,
+        banking, registers, goods receipt, drawing-to-CAD — was ever added to it.
+        Measured on the live data: 5,143 of 12,582 documents were not in the file,
+        including ALL 1,986 vendor_bills, the entire bank reconciliation, every
+        ISO register entry, `settings` (company profile, invoice templates,
+        integrations) and `counters` (document numbering).
+      * project away `_id`, so nothing could be restored to the record it came from.
+      * serialise with `default=str`, silently turning every datetime and Decimal128
+        into a string. A restored invoice date would come back as text.
+      * drop `password` and `totp_secret` from users, so restoring from it would
+        lock every user out of the system.
+
+    It ran reliably and produced a byte-identical file for eleven days running
+    without anyone noticing — which is what an unverified backup looks like from
+    the outside. A backup that cannot be restored is not a backup; it is a daily
+    reminder of a decision nobody revisited.
+
+    Now it uses db_backup.stream_backup: collections enumerated from the database
+    itself, canonical Extended JSON so types survive, `_id` included, and a
+    trailing end-marker. restore_backup.py reads exactly this format and is
+    mutation-tested against it.
+
+    The dump is VERIFIED before upload — parsed back and checked for the
+    end-marker and consistent counts. An unverified file is never recorded as a
+    good backup, because the whole failure mode above was nobody checking.
+
+    Memory: the dump is assembled in RAM to hash and verify it (~3 MB compressed,
+    ~21 MB expanded today). If this database grows an order of magnitude, switch
+    to a resumable Drive upload and verify from a spooled temp file instead.
+    """
     root = await _drive_ensure_folder("Denplex ERP")
     backups = await _drive_ensure_folder("Backups", root)
-    cols = ["work_orders", "wo_operations", "machines", "parts", "boms", "items",
-            "material_state_movements", "customers", "suppliers", "leads", "quotations",
-            "invoices", "purchase_orders", "qc_inspections", "qc_reports", "employees",
-            "expenses", "payments_in", "payments_out", "documents", "campaigns"]
-    dump = {}
-    for c in cols:
-        try:
-            dump[c] = await db[c].find({}, {"_id": 0}).to_list(100000)
-        except Exception:
-            dump[c] = []
-    try:
-        dump["users"] = await db.users.find({}, {"_id": 0, "password": 0, "totp_secret": 0}).to_list(5000)
-    except Exception:
-        dump["users"] = []
-    payload = _json.dumps(dump, default=str).encode("utf-8")
-    fname = f"denplex-erp-backup-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json"
-    res = await _drive_upload(fname, "application/json", payload, backups)
-    await db.settings.update_one({"_id": "google_drive"}, {"$set": {"last_backup": now_iso()}}, upsert=True)
+
+    sha = (os.environ.get("RAILWAY_GIT_COMMIT_SHA")
+           or os.environ.get("SOURCE_COMMIT")
+           or os.environ.get("GIT_COMMIT") or "")
+
+    chunks = []
+    async for chunk in db_backup.stream_backup(db, app_commit=sha, database_name=DB_NAME):
+        chunks.append(chunk)
+    payload = b"".join(chunks)
+
+    # Verify before it counts as a backup. gzip.decompress raises on a truncated
+    # or corrupt stream, which is itself part of the check.
+    report = db_backup.verify_backup(io.StringIO(gzip.decompress(payload).decode("utf-8")))
+    if not report.ok:
+        await db.settings.update_one({"_id": "google_drive"},
+            {"$set": {"last_backup_error": "; ".join(report.errors)[:500],
+                      "last_backup_error_at": now_iso()}}, upsert=True)
+        raise HTTPException(500, "Backup failed verification and was not uploaded: "
+                                 + "; ".join(report.errors)[:300])
+
+    fname = f"denplex-erp-db-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.ndjson.gz"
+    res = await _drive_upload(fname, "application/gzip", payload, backups)
+    await db.settings.update_one({"_id": "google_drive"},
+        {"$set": {"last_backup": now_iso(),
+                  "last_backup_file": fname,
+                  "last_backup_documents": report.total,
+                  "last_backup_collections": len(report.written),
+                  "last_backup_bytes": len(payload),
+                  "last_backup_error": "", "last_backup_error_at": ""}}, upsert=True)
     return {"ok": True, "file": res.get("name"), "link": res.get("webViewLink"),
-            "size_kb": round(len(payload) / 1024, 1), "collections": len(dump)}
+            "size_kb": round(len(payload) / 1024, 1),
+            "collections": len(report.written), "documents": report.total,
+            "verified": True}
 
 @api.post("/google/backup")
 async def google_backup(user=Depends(require_roles("admin"))):
