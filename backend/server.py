@@ -20,6 +20,7 @@ import secrets
 import pyotp
 import phonenumbers
 import httpx
+import bank_accounts   # which of OUR accounts a statement belongs to; rules live in that module
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 from typing import List, Optional, Literal, Any, Dict
@@ -1566,6 +1567,13 @@ class PaymentIn(BaseModel):
     payment_type: Literal["Cash", "Bank Transfer", "UPI", "Cheque", "Card", "Other"] = "Cash"
     ref_no: Optional[str] = ""                   # cheque no / UPI ref / txn id
     bank_name: Optional[str] = ""
+    # WHICH of our own bank accounts the money actually landed in. Deliberately blank by default
+    # and never set by the Vyapar importer: Vyapar carries only one bank account, so every bank
+    # receipt imports under that one name regardless of where it really went. A reconciled bank
+    # statement is the only source that knows, so this is filled in when a statement row is
+    # approved against this payment. Blank means "not yet reconciled", never "cash".
+    account_id: Optional[str] = ""               # -> fin_accounts.id
+    account_name: Optional[str] = ""             # denormalised for listing without a join
     notes: Optional[str] = ""
     allocations: List[PaymentAllocation] = []
     status: Literal["Unused", "Partially Used", "Used"] = "Unused"
@@ -1584,6 +1592,8 @@ class PaymentOut(BaseModel):
     payment_type: Literal["Cash", "Bank Transfer", "UPI", "Cheque", "Card", "Other"] = "Cash"
     ref_no: Optional[str] = ""
     bank_name: Optional[str] = ""
+    account_id: Optional[str] = ""               # which of our accounts paid it — see PaymentIn
+    account_name: Optional[str] = ""
     notes: Optional[str] = ""
     allocations: List[PaymentAllocation] = []
     status: Literal["Unused", "Partially Used", "Used"] = "Unused"
@@ -3717,7 +3727,11 @@ def _bank_rows_from_table(table: List[List[Any]], column_map: Optional[Dict[str,
     headers = [str(x or "") for x in table[header_idx]]
     return out, {"header_row": header_idx, "columns": {k: headers[v] if v < len(headers) else ""
                                                        for k, v in cols.items()},
-                 "available_columns": headers}, ""
+                 "available_columns": headers,
+                 # The preamble above the header is where the bank prints the account number. Carried
+                 # out of the (sync, DB-less) parser so the endpoint can match it against our own
+                 # registered accounts and pre-select the right one.
+                 "preamble": bank_accounts.preamble_text(table, header_idx)}, ""
 
 
 # Reference tokens inside a narration: UTR numbers, IFSC codes, long digit strings. These are
@@ -4033,10 +4047,16 @@ async def parse_bank_statement(body: BankStatementParseIn,
             opening = prev.get("closing_balance")
     opening_date = body.opening_date or (prev.get("period_to") if prev else "")
     ok, tc, td, note = _bank_reconcile(rows, opening, closing)
+    # Which of our own accounts is this? Matched on the account number printed in the statement's
+    # own preamble, against the numbers saved in Bank & Cash. A suggestion only — the upload screen
+    # still asks, because tagging a whole statement to the wrong account is invisible afterwards.
+    _accts = await db.fin_accounts.find({}, {"_id": 0, "id": 1, "name": 1, "account_no": 1}).to_list(200)
+    detected = bank_accounts.detect_account((meta or {}).get("preamble", ""), _accts)
     return {
         "rows": rows,
         "opening_date": opening_date,
         "suggested_opening": suggested,
+        "detected_account": detected,
         "meta": meta,
         "period_from": rows[0]["date"],
         "period_to": rows[-1]["date"],
@@ -4699,8 +4719,17 @@ async def approve_bank_match(sid: str, tid: str, body: BankApproveIn,
                                      "against another bank row. Unlink it there first — one "
                                      "payment cannot answer two rows.")
     rec = next((r for r in recs if r.get("id") == mid), recs[0])
-    await coll.update_many({"id": {"$in": mids}},
-                           {"$set": {"bank_txn_id": tid, "reconciled_on": t.get("date", "")}})
+    # Stamp WHICH of our accounts the money moved through. Vyapar knows only one bank account, so
+    # every imported bank payment arrives labelled with that one name whatever account it really
+    # hit; the statement is the only record that knows. Approving the match is therefore also the
+    # tagging — there is no separate step and nothing for anyone to key in by hand.
+    stamp: Dict[str, Any] = {"bank_txn_id": tid, "reconciled_on": t.get("date", "")}
+    acct_id = (t.get("account_id") or "").strip()
+    if acct_id:
+        acct = await db.fin_accounts.find_one({"id": acct_id}, {"_id": 0, "name": 1})
+        stamp["account_id"] = acct_id
+        stamp["account_name"] = (acct or {}).get("name", "")
+    await coll.update_many({"id": {"$in": mids}}, {"$set": stamp})
     pname = body.party_name or rec.get("party_name") or rec.get("vendor") or t.get("party_name") or ""
     await db.bank_txns.update_one({"id": tid}, {"$set": {
         "status": "approved", "match_type": mtype, "match_id": mid,
@@ -4746,8 +4775,12 @@ class BankCreateEntryIn(BaseModel):
 
 
 def _bank_entry_doc(kind: str, t: Dict[str, Any], body: "BankCreateEntryIn",
-                    code: str, user: Dict[str, Any]) -> tuple:
-    """Build the ERP document for one bank row. Returns (collection, doc)."""
+                    code: str, user: Dict[str, Any], acct_name: str = "") -> tuple:
+    """Build the ERP document for one bank row. Returns (collection, doc).
+
+    acct_name is resolved by the caller: this is sync, and the name needs a lookup. The row's own
+    account_id is authoritative for WHICH account — a row cannot exist without a statement, and a
+    statement cannot be committed without one."""
     amount = round(float(t.get("debit") or 0) or float(t.get("credit") or 0), 2)
     date = t.get("date") or ""
     who = body.party_name or t.get("party_name") or t.get("counterparty") or ""
@@ -4759,6 +4792,10 @@ def _bank_entry_doc(kind: str, t: Dict[str, Any], body: "BankCreateEntryIn",
         # amortise anything. Named here so nobody later mistakes it for loan accounting.
         cat = body.category or ("Loan & Interest" if kind == "loan_repayment"
                                 else (t.get("category") or "general"))
+        # Expenses are NOT account-tagged yet, on purpose: the Expense model is mid-rework on
+        # branch fix/expenses-195 (two classes being merged into one), and adding a field to a
+        # class that branch deletes would collide for no gain. Payments are what a statement
+        # actually proves. Add account_id/account_name here once that branch lands.
         return db.expenses, Expense(
             date=date, category=cat, description=body.description or narration or who,
             vendor=who, amount=amount, gst_rate=0, gst_amount=0, total=amount,
@@ -4768,7 +4805,10 @@ def _bank_entry_doc(kind: str, t: Dict[str, Any], body: "BankCreateEntryIn",
     return (db.payments_in if kind == "payment_in" else db.payments_out), model(
         code=code, party_id=body.party_id or t.get("party_id") or "", party_name=who,
         date=date, amount=amount, payment_type="Bank Transfer",
-        ref_no=(t.get("ref") or "")[:40], bank_name=t.get("account_name") or "",
+        # bank_name read t["account_name"], which bank_txns rows do not carry — the name lives on
+        # the statement, not the row — so every entry created here was left with a blank bank.
+        ref_no=(t.get("ref") or "")[:40], bank_name=acct_name,
+        account_id=t.get("account_id") or "", account_name=acct_name,
         notes=note,
     ).model_dump()
 
@@ -4813,6 +4853,14 @@ async def create_entry_from_bank_txn(sid: str, tid: str, body: BankCreateEntryIn
             raise HTTPException(400, f"{t.get('date')} {amount} is money paid out — "
                                      "record it as a payment or expense, not a receipt.")
 
+    # Every row here belongs to one statement, so it belongs to one account — resolve the name
+    # once rather than per row.
+    _acct_id = next((str(r.get("account_id") or "") for r in rows if r.get("account_id")), "")
+    _acct_name = ""
+    if _acct_id:
+        _a = await db.fin_accounts.find_one({"id": _acct_id}, {"_id": 0, "name": 1})
+        _acct_name = (_a or {}).get("name", "")
+
     created, ops, rule_key = [], [], ""
     for t in rows:
         amount = round(float(t.get("debit") or 0) or float(t.get("credit") or 0), 2)
@@ -4821,7 +4869,7 @@ async def create_entry_from_bank_txn(sid: str, tid: str, body: BankCreateEntryIn
             code = await gen_code("PMT-IN", "payment_in")
         elif kind == "payment_out":
             code = await gen_code("PMT-OUT", "payment_out")
-        coll, doc = _bank_entry_doc(kind, t, body, code, user)
+        coll, doc = _bank_entry_doc(kind, t, body, code, user, _acct_name)
         doc["bank_txn_id"] = t["id"]
         doc["reconciled_on"] = t.get("date", "")
         # Tag it. Everything else on the reconcile screen is reversible, and this was not: Unlink
@@ -11987,9 +12035,10 @@ async def _ml_claim(source: str, gap: timedelta) -> bool:
     return res is not None
 
 
-async def _ml_store(norms: List[Dict[str, Any]]) -> int:
+async def _ml_store(norms: List[Dict[str, Any]], new_docs: Optional[List[Dict[str, Any]]] = None) -> int:
     """Add enquiries as new leads. The marketplace's own enquiry id is the duplicate check, so the
-    same enquiry fetched twice (windows overlap on purpose) is only added once."""
+    same enquiry fetched twice (windows overlap on purpose) is only added once. Leads that were
+    really added are appended to new_docs, for the WhatsApp welcome."""
     added = 0
     for n in norms:
         if not n:
@@ -12001,6 +12050,8 @@ async def _ml_store(norms: List[Dict[str, Any]]) -> int:
         r = await db.leads.update_one({"external_id": doc["external_id"]}, {"$setOnInsert": doc}, upsert=True)
         if r.upserted_id is not None:
             added += 1
+            if new_docs is not None:
+                new_docs.append(doc)
     return added
 
 
@@ -12156,7 +12207,10 @@ async def _ml_run(source: str, by: str = "auto", gap: Optional[timedelta] = None
                     norms, fetched, synced = await _ml_fetch_indiamart(c, now, cl)
                 else:
                     norms, fetched, synced = await _ml_fetch_tradeindia(c, now, cl)
-        added = await _ml_store(norms)
+        new_docs: List[Dict[str, Any]] = []
+        added = await _ml_store(norms, new_docs)
+        if new_docs:
+            _lw_queue(new_docs)
         upd.update({"last_ok_at": _ml_iso(now), "last_added": added, "last_fetched": fetched,
                     "last_error": " ".join(box_errs), "last_error_kind": "auth" if box_errs else "", "blocked_until": ""})
         if synced:
@@ -12365,6 +12419,234 @@ async def indiamart_sync(user=Depends(require_roles("admin", "manager", "sales")
     if not res["ok"]:
         raise HTTPException(400, res.get("message") or "IndiaMART check failed")
     return {"added": res.get("added", 0), "fetched": res.get("fetched", 0), "skipped": res.get("skipped")}
+
+# ---------- WhatsApp welcome to new IndiaMART / TradeIndia leads, through AiSensy ----------
+# The wording, the blanks and AiSensy's rules live in lead_whatsapp.py. Here: settings, the send,
+# and the routes for Settings > IndiaMART & TradeIndia > WhatsApp welcome.
+#
+# Settings live in db.settings _id "lead_whatsapp":
+#   api_key_encrypted, key_hint, campaign_name, enabled (False until Neel switches it on),
+#   enabled_at, sources, daily_limit, connected_at, connected_by,
+#   last_sent_at, total_sent, last_error, last_error_at.
+# Each lead that is considered gets lead.whatsapp_welcome = {status: sending|sent|failed|skipped,
+# at, phone, reason, error, message_id}. A lead is claimed before the send, so it is never sent
+# twice, even with several server processes, and a failed send is never retried on its own.
+import lead_whatsapp as _lw
+
+_LW_KEY = "lead_whatsapp"
+_lw_tasks: set = set()
+
+
+async def _lw_cfg() -> Dict[str, Any]:
+    return await get_setting(_LW_KEY) or {}
+
+
+def _lw_ist_day_start(now: datetime) -> datetime:
+    ist = now.astimezone(_ml.IST)
+    return ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
+async def _lw_sent_today(now: datetime) -> int:
+    return await db.leads.count_documents({
+        "whatsapp_welcome.status": {"$in": ["sent", "sending"]},
+        "whatsapp_welcome.at": {"$gte": _ml_iso(_lw_ist_day_start(now))},
+    })
+
+
+def _lw_public(c: Dict[str, Any], sent_today: int = 0) -> Dict[str, Any]:
+    """What the browser may see. Never the key, only its first and last few characters."""
+    sources = c.get("sources")
+    return {
+        "connected": bool(c.get("api_key_encrypted") and c.get("campaign_name")),
+        "key_hint": c.get("key_hint", ""),
+        "campaign_name": c.get("campaign_name", ""),
+        "enabled": bool(c.get("enabled", False)),
+        "enabled_at": c.get("enabled_at", ""),
+        "sources": list(_lw.SOURCES if sources is None else sources),
+        "daily_limit": _lw.clamp_daily_limit(c.get("daily_limit", _lw.DEFAULT_DAILY_LIMIT)),
+        "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
+        "last_sent_at": c.get("last_sent_at", ""), "total_sent": c.get("total_sent", 0),
+        "sent_today": sent_today,
+        "last_error": c.get("last_error", ""), "last_error_at": c.get("last_error_at", ""),
+        "template": {
+            "name": _lw.SUGGESTED_TEMPLATE_NAME, "body": _lw.SUGGESTED_TEMPLATE_BODY,
+            "footer": _lw.SUGGESTED_TEMPLATE_FOOTER, "params": _lw.TEMPLATE_PARAM_COUNT,
+            "sample": ["Rakesh", "Hydraulic Fixture", "IndiaMART"],
+        },
+    }
+
+
+async def _lw_post(api_key: str, campaign: str, phone: str, lead: Dict[str, Any]) -> Dict[str, Any]:
+    """One message through AiSensy. Raises _lw.SendError; the key never reaches the message."""
+    body = _lw.request_body(api_key, campaign, phone, lead)
+    try:
+        async with httpx.AsyncClient(timeout=20) as cl:
+            r = await cl.post(_lw.AISENSY_URL, json=body)
+    except Exception as e:
+        raise _lw.SendError("network", f"Couldn't reach AiSensy: {type(e).__name__}")
+    try:
+        data = r.json()
+    except Exception:
+        data = None
+    try:
+        return _lw.read_answer(r.status_code, data, r.text or "")
+    except _lw.SendError as e:
+        e.message = _lw.redact(e.message, [api_key])
+        raise
+
+
+async def _lw_mark(lid: str, welcome: Dict[str, Any]):
+    await db.leads.update_one({"id": lid}, {"$set": {"whatsapp_welcome": welcome}})
+
+
+async def _lw_welcome(leads: List[Dict[str, Any]]):
+    """Sends the welcome to each lead that qualifies. Never raises."""
+    try:
+        c = await _lw_cfg()
+        if not c.get("enabled") or not c.get("api_key_encrypted") or not c.get("campaign_name"):
+            return
+        api_key = _dec(c.get("api_key_encrypted", ""))
+        campaign = c["campaign_name"]
+        limit = _lw.clamp_daily_limit(c.get("daily_limit", _lw.DEFAULT_DAILY_LIMIT))
+        for lead in leads:
+            now = _ml_now()
+            reason, phone = _lw.skip_reason(lead, c, now)
+            if reason in ("switched_off", "source_off", "before_switch_on"):
+                continue  # leave the lead untouched
+            if not reason:
+                cutoff = _ml_iso(now - _lw.REPEAT_WINDOW)
+                if await db.leads.find_one({"id": {"$ne": lead["id"]}, "whatsapp_welcome.phone": phone,
+                                            "whatsapp_welcome.status": {"$in": ["sent", "sending"]},
+                                            "whatsapp_welcome.at": {"$gte": cutoff}}, {"_id": 1}):
+                    reason = "repeat"
+                elif await _lw_sent_today(now) >= limit:
+                    reason = "daily_limit"
+            if reason:
+                await db.leads.update_one({"id": lead["id"], "whatsapp_welcome": {"$exists": False}},
+                                          {"$set": {"whatsapp_welcome": {"status": "skipped", "reason": reason,
+                                                                         "at": _ml_iso(now)}}})
+                continue
+            claim = await db.leads.update_one(
+                {"id": lead["id"], "whatsapp_welcome": {"$exists": False}},
+                {"$set": {"whatsapp_welcome": {"status": "sending", "phone": phone, "at": _ml_iso(now)}}})
+            if claim.modified_count != 1:
+                continue  # another process has it
+            try:
+                res = await _lw_post(api_key, campaign, phone, lead)
+                await _lw_mark(lead["id"], {"status": "sent", "phone": phone, "at": _ml_iso(_ml_now()),
+                                            "message_id": res.get("id", "")})
+                await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_sent_at": _ml_iso(_ml_now()),
+                                                                          "last_error": "", "last_error_at": ""},
+                                                                 "$inc": {"total_sent": 1}})
+            except _lw.SendError as e:
+                await _lw_mark(lead["id"], {"status": "failed", "phone": phone, "at": _ml_iso(_ml_now()),
+                                            "error": e.message, "kind": e.kind})
+                await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_error": e.message,
+                                                                          "last_error_at": _ml_iso(_ml_now())}})
+                logging.warning("lead whatsapp welcome failed (%s)", e.kind)
+    except Exception as e:
+        try: logging.warning("lead whatsapp welcome error: %s", type(e).__name__)
+        except Exception: pass
+
+
+def _lw_queue(leads: List[Dict[str, Any]]):
+    """Send the welcomes in the background, so a marketplace check isn't held up by AiSensy."""
+    try:
+        t = asyncio.get_running_loop().create_task(_lw_welcome([dict(x) for x in leads]))
+        _lw_tasks.add(t)
+        t.add_done_callback(_lw_tasks.discard)
+    except RuntimeError:
+        pass
+
+
+class LeadWhatsAppIn(BaseModel):
+    api_key: Optional[str] = ""          # write-only; blank keeps the saved key
+    campaign_name: Optional[str] = None
+    enabled: Optional[bool] = None
+    sources: Optional[List[str]] = None
+    daily_limit: Optional[int] = None
+
+
+class LeadWhatsAppTestIn(BaseModel):
+    phone: str
+    name: Optional[str] = ""
+
+
+@api.get("/settings/lead-whatsapp")
+async def get_lead_whatsapp(user=Depends(require_roles("admin"))):
+    return _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))
+
+
+@api.put("/settings/lead-whatsapp")
+async def put_lead_whatsapp(body: LeadWhatsAppIn, user=Depends(require_roles("admin"))):
+    c = await _lw_cfg()
+    upd: Dict[str, Any] = {}
+    key = (body.api_key or "").strip()
+    if key:
+        if len(key) < 16 or len(key) > 2000 or re.search(r"\s", key):
+            raise HTTPException(400, "That API key doesn't look right. Copy it again from AiSensy without spaces.")
+        upd.update({"api_key_encrypted": _enc(key), "key_hint": _lw.mask_secret(key)})
+    if body.campaign_name is not None:
+        if not _lw.valid_campaign_name(body.campaign_name):
+            raise HTTPException(400, "Type the API campaign's name exactly as AiSensy shows it")
+        upd["campaign_name"] = body.campaign_name.strip()
+    if key or body.campaign_name is not None:
+        upd.update({"connected_at": now_iso(), "connected_by": user["name"], "last_error": "", "last_error_at": ""})
+    if body.sources is not None:
+        bad = [x for x in body.sources if x not in _lw.SOURCES]
+        if bad:
+            raise HTTPException(400, "Unknown marketplace")
+        upd["sources"] = list(dict.fromkeys(body.sources))
+    if body.daily_limit is not None:
+        upd["daily_limit"] = _lw.clamp_daily_limit(body.daily_limit)
+    if body.enabled is not None:
+        merged = {**c, **upd}
+        if body.enabled and not (merged.get("api_key_encrypted") and merged.get("campaign_name")):
+            raise HTTPException(400, "Save the AiSensy API key and campaign name first")
+        upd["enabled"] = bool(body.enabled)
+        if body.enabled and not c.get("enabled"):
+            upd["enabled_at"] = now_iso()  # only leads that come in from now on
+    if upd:
+        await db.settings.update_one({"_id": _LW_KEY}, {"$set": upd}, upsert=True)
+        audit = {k: v for k, v in upd.items() if k in ("campaign_name", "enabled", "sources", "daily_limit")}
+        if key:
+            audit["api_key"] = "changed"
+        await write_audit(user["name"], "lead_whatsapp_settings", "settings", _LW_KEY, audit)
+    return _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))
+
+
+@api.post("/settings/lead-whatsapp/test")
+async def test_lead_whatsapp(body: LeadWhatsAppTestIn, user=Depends(require_roles("admin"))):
+    """Sends the welcome once to a number the admin types, e.g. their own, to check the key and the
+    campaign. Works while the automatic send is off. AiSensy charges for it like any message."""
+    c = await _lw_cfg()
+    if not (c.get("api_key_encrypted") and c.get("campaign_name")):
+        raise HTTPException(400, "Save the AiSensy API key and campaign name first")
+    phone = _lw.india_mobile(body.phone)
+    if not phone:
+        raise HTTPException(400, "Type an Indian mobile number, like 98765 43210")
+    lead = {"name": body.name or user.get("name") or "", "product": "Hydraulic Fixture", "source": "indiamart"}
+    api_key = _dec(c.get("api_key_encrypted", ""))
+    try:
+        res = await _lw_post(api_key, c["campaign_name"], phone, lead)
+    except _lw.SendError as e:
+        await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_error": e.message, "last_error_at": now_iso()}})
+        await write_audit(user["name"], "lead_whatsapp_test", "settings", _LW_KEY, {"ok": False, "kind": e.kind})
+        raise HTTPException(400, e.message)
+    await db.settings.update_one({"_id": _LW_KEY}, {"$set": {"last_error": "", "last_error_at": ""}})
+    await write_audit(user["name"], "lead_whatsapp_test", "settings", _LW_KEY, {"ok": True, "to": phone[-4:]})
+    return {"ok": True, "to": phone, "message_id": res.get("id", ""),
+            "status": _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))}
+
+
+@api.post("/settings/lead-whatsapp/disconnect")
+async def disconnect_lead_whatsapp(user=Depends(require_roles("admin"))):
+    c = await _lw_cfg()
+    keep = {k: c[k] for k in ("total_sent", "sources", "daily_limit") if k in c}
+    await db.settings.replace_one({"_id": _LW_KEY}, {"_id": _LW_KEY, **keep}, upsert=True)
+    await write_audit(user["name"], "lead_whatsapp_disconnect", "settings", _LW_KEY, {})
+    return _lw_public(await _lw_cfg(), await _lw_sent_today(_ml_now()))
+
 
 # ---------- TradeIndia webhook ----------
 class TradeIndiaLead(BaseModel):
@@ -14311,6 +14593,42 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
     except Exception:
         pass
 
+    # Which payment method each transaction used. Newer Vyapar records this in
+    # txn_payment_mapping and leaves kb_transactions.txn_payment_type_id NULL; only older rows
+    # carry the column. Reading the column alone meant 1,314 of Denplex's 1,773 payments came
+    # through with no method — and _map_ptype_payment turns an unknown into "Cash", so
+    # Rs 10.5 crore of IndusInd bank transfers were imported into the ERP as cash. Neel spotted
+    # it from the ERP, not from the data: "99% of our payments comes through bank account only".
+    #
+    # Measured on the 11-12-2026 backup: all 1,314 untyped payments DO have a mapping row, every
+    # payment maps to exactly one method (no splits to resolve), and where both sources exist they
+    # agree 459 times and disagree none. The real split is 1,690 bank / 76 cash / 7 cheque —
+    # 99.3% by value through the bank, exactly as he said.
+    # Only rows where money actually moved (amount > 0) describe a real method. Vyapar writes a
+    # mapping row for nearly EVERY transaction, including unpaid credit invoices, carrying a
+    # default account and amount 0. Taking those at face value would stamp "Bank Transfer" on
+    # 2,290 credit documents that were never paid at creation and are correctly labelled "Credit".
+    # Measured: of 2,963 document mapping rows only 8 have amount > 0 — exactly the documents that
+    # took money on the spot — while all 1,773 payment rows do.
+    ptype_by_txn: Dict[int, int] = {}
+    try:
+        cur.execute('SELECT txn_id, payment_id, amount FROM "txn_payment_mapping" '
+                    'WHERE payment_id IS NOT NULL AND COALESCE(amount, 0) > 0.01')
+        for r in cur.fetchall():
+            ptype_by_txn[int(r["txn_id"])] = int(r["payment_id"])
+    except Exception:
+        pass   # older backups have no such table; the column fallback below still works
+
+    def _ptype_id(row):
+        """The payment method for a transaction row: mapping table first, column as fallback."""
+        try:
+            pid = ptype_by_txn.get(int(row["txn_id"]))
+            if pid is not None:
+                return pid
+        except Exception:
+            pass
+        return row["txn_payment_type_id"]
+
     def _map_ptype(pid):
         if pid is None:
             return "Credit"
@@ -14525,7 +14843,7 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
             "po_date": str(r["txn_po_date"] or "")[:10],
             "po_number": (r["txn_po_ref_number"] or "").strip(),
             "purchaser_name": purchaser_name_lookup.get(int(r["txn_id"]), ""),
-            "payment_mode": _map_ptype(r["txn_payment_type_id"]),
+            "payment_mode": _map_ptype(_ptype_id(r)),
             "ship_to_address": (r["txn_shipping_address"] or "").strip(),
         }
         if tds_amt:
@@ -14613,11 +14931,24 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
             if cur_bal > 0.01:
                 # ERP will show: total - (cash-on-doc payment) - later allocations = starts at bal
                 inv_open[int(r["txn_id"])] = [party_kind, party_name, bal]
-            if cash > 0.01 and bal > 0.01:
-                # Cash taken on the doc itself must become a payment record, else ERP overstates outstanding
+            if cash > 0.01:
+                # Cash taken on the doc itself must become a payment record, else ERP overstates
+                # outstanding — and, for a document paid ENTIRELY in cash, shows it as unpaid forever.
+                #
+                # This used to read `cash > 0.01 and bal > 0.01`, i.e. only PARTIAL cash. A document
+                # settled in full at the counter has txn_balance_amount = 0, so it fell through: no
+                # synthetic payment, therefore no allocation, therefore _refresh_*_paid_status found
+                # nothing covering it and set it back to unpaid. Vyapar creates no separate payment
+                # transaction for these either, so there was no kb_txn_links row to find — they were
+                # simply invisible. Seven bills from 2022 (Rs 68,414) reappeared in every dry run
+                # because of it; none since, as Denplex stopped paying bills fully in cash.
+                #
+                # Safe against double-counting: `outstanding` is written from cur_bal directly, never
+                # from allocations, and a fully-cash document has cur_bal = 0 so it is not added to
+                # inv_open either. The synthetic payment settles the document and changes no total.
                 cash_on_doc.append({"is_in": t == 1, "party": party_name,
                                     "date": str(r["txn_date"] or "")[:10] or now_iso()[:10],
-                                    "amount": round(cash, 2), "ptype_id": r["txn_payment_type_id"],
+                                    "amount": round(cash, 2), "ptype_id": _ptype_id(r),
                                     "doc_id": doc["id"], "doc_code": doc["code"], "txn_id": int(r["txn_id"])})
         # The counter key comes straight from TYPE_ROUTES rather than a parallel if/elif chain.
         # That chain was a second place to remember every type, and it silently under-reported
@@ -14699,7 +15030,7 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
                 "party_id": _party_id_for("customer" if is_in else "supplier", party),
                 "party_name": party,
                 "date": str(r["txn_date"] or "")[:10] or now_iso()[:10], "amount": round(amt, 2),
-                "allocated_amount": allocated, "payment_type": _map_ptype_payment(r["txn_payment_type_id"]),
+                "allocated_amount": allocated, "payment_type": _map_ptype_payment(_ptype_id(r)),
                 "ref_no": (r["txn_ref_number_char"] or "").strip(), "bank_name": "", "allocations": allocs,
                 "notes": (r["txn_description"] or "").strip(), "vyapar_id": str(r["txn_id"]), "source": "vyapar",
                 "created_at": str(r["txn_date_created"] or now_iso())}
@@ -14780,7 +15111,7 @@ async def _do_import_sqlite(path: Path, opts: VyaparImportIn, auto_seed_company:
                     "party_id": "", "party_name": "",
                     "date": str(r["txn_date"] or "")[:19] or now_iso(),
                     "amount": round(e_cash + e_bal, 2), "paid_amount": round(e_cash, 2),
-                    "payment_type": _map_ptype_payment(r["txn_payment_type_id"]),
+                    "payment_type": _map_ptype_payment(_ptype_id(r)),
                     "ref_no": (r["txn_ref_number_char"] or "").strip(),
                     "notes": (r["txn_description"] or "").strip(),
                     "status": "Paid" if e_bal <= 0.01 else ("Partial" if e_cash > 0.01 else "Unpaid"),
@@ -15128,6 +15459,20 @@ async def vyapar_backfill_outstanding(payload: _VyaparBackfillIn, user=Depends(r
             if "CARD" in nmu: return "Card"
             return "Bank Transfer" if nm else "Credit"
 
+        # Same mapping-table lookup as the main importer. Without it this endpoint would quietly
+        # undo the fix: newer Vyapar leaves txn_payment_type_id NULL and records the method in
+        # txn_payment_mapping, so running this backfill would rewrite every modern document's
+        # payment_mode back to "Credit". One fixed path and one unfixed path is how the status
+        # vocabulary bug survived as long as it did.
+        ptype_by_txn_bf: Dict[int, int] = {}
+        try:
+            cur.execute('SELECT txn_id, payment_id, amount FROM "txn_payment_mapping" '
+                        'WHERE payment_id IS NOT NULL AND COALESCE(amount, 0) > 0.01')
+            for r in cur.fetchall():
+                ptype_by_txn_bf[int(r["txn_id"])] = int(r["payment_id"])
+        except Exception:
+            pass
+
         cur.execute("""SELECT txn_id, txn_type, txn_current_balance, txn_po_date, txn_po_ref_number,
                               txn_shipping_address, txn_payment_type_id
                        FROM kb_transactions WHERE txn_type IN (1,2)""")
@@ -15141,7 +15486,7 @@ async def vyapar_backfill_outstanding(payload: _VyaparBackfillIn, user=Depends(r
                 "po_number": (r["txn_po_ref_number"] or "").strip(),
                 "ship_to_address": (r["txn_shipping_address"] or "").strip(),
                 "purchaser_name": purchaser_lookup.get(txn_id, ""),
-                "payment_mode": map_ptype(r["txn_payment_type_id"]),
+                "payment_mode": map_ptype(ptype_by_txn_bf.get(txn_id, r["txn_payment_type_id"])),
             })
         con.close()
         return out_rows

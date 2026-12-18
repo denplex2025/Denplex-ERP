@@ -238,7 +238,10 @@ function AccountModal({ acct, onClose, onSaved }) {
 // and the reconciliation check tells you whether to trust it.
 function UploadStatementModal({ accts, onClose, onSaved }) {
   const bankAccts = (accts || []).filter(a => a.type === "bank");
-  const [acctId, setAcctId] = useState(bankAccts.find(a => a.is_default)?.id || bankAccts[0]?.id || "");
+  // Starts EMPTY on purpose. With several accounts, defaulting to one means the common mistake —
+  // uploading this month's HDFC statement while the box still reads IndusInd — produces a
+  // perfectly plausible screen. The statement names its own account; let it answer.
+  const [acctId, setAcctId] = useState("");
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState(null);
@@ -251,7 +254,8 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
   };
 
   const doParse = async () => {
-    if (!acctId) { toast.error("Pick which bank account this statement belongs to"); return; }
+    // No longer requires an account up front: the statement names its own account number, so the
+    // parse reads it and selects the match. Commit still requires one — see doSave.
     if (!file) { toast.error("Choose a file first"); return; }
     setBusy(true);
     try {
@@ -267,6 +271,16 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
         opening_date: openDate || "",
       });
       setPreview(r.data);
+      // The statement's own account number decides which account this is. Select it when nothing
+      // was chosen; when something WAS chosen and the statement disagrees, say so rather than
+      // quietly overriding — a statement filed against the wrong account leaves no trace.
+      const det = r.data.detected_account;
+      if (det?.account_id) {
+        if (!acctId) setAcctId(det.account_id);
+        else if (acctId !== det.account_id) {
+          toast.warning(`This looks like the ${det.account_name} statement, not the account you picked.`);
+        }
+      }
       if (r.data.opening_balance != null && openBal === "") setOpenBal(String(r.data.opening_balance));
       if (r.data.opening_date && !openDate) setOpenDate(r.data.opening_date);
       if (!r.data.reconciled) toast.warning("Parsed, but the totals do not tally — check before saving");
@@ -277,6 +291,7 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
   };
 
   const doSave = async () => {
+    if (!acctId) { toast.error("Pick which bank account this statement belongs to"); return; }
     setBusy(true);
     try {
       await api.post("/bank-statements", {
@@ -305,7 +320,9 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
             <Fld label="Bank Account *">
               <select value={acctId} onChange={e => { setAcctId(e.target.value); setPreview(null); }}
                       className="w-full h-9 text-sm border border-slate-200 rounded-sm px-2 bg-white">
-                {bankAccts.length === 0 && <option value="">No bank accounts — add one first</option>}
+                {bankAccts.length === 0
+                  ? <option value="">No bank accounts — add one first</option>
+                  : <option value="">— read it from the statement —</option>}
                 {bankAccts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
               </select>
             </Fld>
@@ -324,6 +341,25 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
               <Input type="date" value={openDate} onChange={e => setOpenDate(e.target.value)} />
             </Fld>
           </div>
+          {preview?.detected_account?.reason && (() => {
+            const d = preview.detected_account;
+            const mismatch = d.account_id && acctId && acctId !== d.account_id;
+            const tone = mismatch ? "text-red-700 bg-red-50 border-red-200"
+                       : d.account_id ? "text-slate-600 bg-slate-50 border-slate-200"
+                       : "text-amber-800 bg-amber-50 border-amber-200";
+            return (
+              <div className={`text-[11px] border rounded-sm p-2 ${tone}`}>
+                {mismatch
+                  ? <>The statement says <strong>{d.account_name}</strong>, but <strong>
+                      {bankAccts.find(a => a.id === acctId)?.name || "another account"}</strong> is
+                      selected. One of the two is wrong — check before you save.</>
+                  : d.account_id
+                    ? <>Matched to <strong>{d.account_name}</strong>
+                        {d.confidence < 100 && " (from a masked number — worth a glance)"}.</>
+                    : d.reason}
+              </div>
+            );
+          })()}
           {preview?.suggested_opening && (
             <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-sm p-2">
               Previous statement for this account closed at{" "}
@@ -346,7 +382,7 @@ function UploadStatementModal({ accts, onClose, onSaved }) {
           </p>
 
           {!preview && (
-            <Button onClick={doParse} disabled={busy || !file || !acctId} className="rounded-sm bg-slate-800 hover:bg-slate-900">
+            <Button onClick={doParse} disabled={busy || !file} className="rounded-sm bg-slate-800 hover:bg-slate-900">
               <FileSpreadsheet className="h-4 w-4 mr-1" /> {busy ? "Reading…" : "Read statement"}
             </Button>
           )}
