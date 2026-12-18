@@ -369,6 +369,7 @@ MODULE_PATHS = [
     ("/api/credit-notes", "sales"),
     ("/api/sale-returns", "sales"),
     ("/api/payments-in", "sales"),
+    ("/api/email-docs", "sales"),
     # accounts
     ("/api/accounting", "accounts"),
     ("/api/accounts", "accounts"),
@@ -12335,6 +12336,707 @@ async def tradeindia_webhook(payload: TradeIndiaLead, token: str = Query(...)):
         "created_at": now_iso(),
     }
     await db.leads.insert_one(lead)
+    return {"ok": True}
+
+# ---------- Customer POs and payments received, read from a mailbox ----------
+# Parsing lives in mail_docs.py. Here: settings, the read-only IMAP read, storage, matching to
+# customers and invoices, linking each PO to its customer, and turning a payment into a Payment-In.
+#
+# Settings: db.settings _id "mail_docs": account_id, account_email, enabled, interval_min,
+#   read_pos, read_payments, auto_record_payments, skip_accounts (last 4 digits of
+#   bank accounts whose credits are not business receipts), connected_at, synced_until,
+#   last_call_at, last_ok_at, last_found, last_error, accounts_seen.
+# Found mail: db.email_docs (one row per PO mail or payment), PDFs in db.email_doc_files, and
+# message ids already looked at in db.email_docs_seen so a mail is read once.
+#
+# What happens without a person:
+#   - a PO is linked to its customer (by GSTIN, then email domain, then name) and kept with its PDF.
+#     No sale order is made: Neel asked for the POs to be linked to customers only. A PO whose
+#     customer isn't known waits for a person to pick or add the customer.
+#   - a payment is only listed. With auto_record_payments (off by default) one whose customer is
+#     certain becomes a Payment-In. Off by default because the same money may also arrive through
+#     the Vyapar import or the bank statement screen, and a payment counted twice is worse than
+#     one that waits a day for a click.
+# Payments found on the very first read (the last 30 days) are only listed, never recorded.
+import mail_docs as _md
+
+_MD_KEY = "mail_docs"
+_MD_FIRST_LOOKBACK = timedelta(days=30)
+_MD_OVERLAP = timedelta(days=2)
+_MD_MAX_FETCH = 200
+_MD_FREE_MAIL = {"gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "outlook.com", "hotmail.com",
+                 "rediffmail.com", "live.com", "icloud.com"}
+
+
+def _md_public(c: Dict[str, Any]) -> Dict[str, Any]:
+    connected = bool(c.get("account_id"))
+    interval = _ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN))
+    last_call = _ml_parse(c.get("last_call_at"))
+    next_at = ""
+    if connected and c.get("enabled", True):
+        next_at = _ml_iso((last_call + timedelta(minutes=interval)) if last_call else _ml_now())
+    return {
+        "connected": connected, "account_id": c.get("account_id", ""), "account_email": c.get("account_email", ""),
+        "enabled": bool(c.get("enabled", True)), "interval_min": interval,
+        "read_pos": bool(c.get("read_pos", True)), "read_payments": bool(c.get("read_payments", True)),
+        "auto_record_payments": bool(c.get("auto_record_payments", False)),
+        "skip_accounts": c.get("skip_accounts", []), "accounts_seen": c.get("accounts_seen", []),
+        "connected_at": c.get("connected_at", ""), "connected_by": c.get("connected_by", ""),
+        "last_ok_at": c.get("last_ok_at", ""), "last_found": c.get("last_found", 0),
+        "last_error": c.get("last_error", ""), "next_check_at": next_at,
+    }
+
+
+async def _md_cfg() -> Dict[str, Any]:
+    return await get_setting(_MD_KEY) or {}
+
+
+async def _md_own() -> Dict[str, Any]:
+    s = await get_setting("integrations") or {}
+    names = [n for n in (s.get("company_name"), "Denplex Engineering Company") if n]
+    return {"gstin": (s.get("company_gstin") or "24AALFD1671P1Z2").upper().strip(), "names": names}
+
+
+def _md_all_mail_folder(m: imaplib.IMAP4_SSL) -> str:
+    """Gmail files most business mail under labels and out of the inbox (POs, bank alerts and
+    payment advices all skip it), so read the All Mail folder where the server has one."""
+    try:
+        typ, data = m.list()
+        for row in (data or []):
+            s = row.decode("utf-8", "replace") if isinstance(row, bytes) else str(row)
+            if "\\All" in s:
+                mm = re.search(r'"([^"]+)"\s*$', s) or re.search(r"\s(\S+)$", s)
+                if mm:
+                    return mm.group(1)
+    except Exception:
+        pass
+    return "INBOX"
+
+
+_MD_HDR = re.compile(rb"^(From|Subject|Message-ID|Date):\s*(.*(?:\r?\n[ \t].*)*)", re.I | re.M)
+
+
+def _md_wanted_header(frm: str, subject: str, read_pos: bool, read_payments: bool) -> bool:
+    addr = parseaddr(frm)[1].lower()
+    if read_payments and (_md.is_bank_sender(addr) or _md._SUBJ_ADVICE.search(subject or "")):
+        return True
+    if read_pos and _md._SUBJ_PO.search(subject or "") and not re.search(r"quot", subject or "", re.I):
+        return True
+    return False
+
+
+def _md_fetch_sync(host: str, port: int, login: str, password: str, since: datetime, seen: set,
+                   read_pos: bool, read_payments: bool) -> List[bytes]:
+    """Read-only: the folder is opened read-only and every fetch uses BODY.PEEK, so nothing is
+    marked as read, moved or labelled. Headers first, then full mails only for the few that can
+    be a PO or a payment."""
+    out: List[bytes] = []
+    m = imaplib.IMAP4_SSL(host, int(port), timeout=60)
+    try:
+        m.login(login, password)
+        folder = _md_all_mail_folder(m)
+        typ, _ = m.select(f'"{folder}"' if " " in folder and not folder.startswith('"') else folder, readonly=True)
+        if typ != "OK":
+            m.select("INBOX", readonly=True)
+        typ, data = m.search(None, "SINCE", _md.imap_since(since))
+        if typ != "OK" or not data or not data[0]:
+            return out
+        ids = data[0].split()
+        wanted: List[bytes] = []
+        for i in range(0, len(ids), 300):
+            chunk = b",".join(ids[i:i + 300])
+            typ, rows = m.fetch(chunk, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE)])")
+            if typ != "OK":
+                continue
+            for part in rows or []:
+                if not (isinstance(part, tuple) and len(part) >= 2):
+                    continue
+                num = part[0].split()[0]
+                hdr = {k.decode().lower(): v for k, v in
+                       ((mm.group(1), mm.group(2)) for mm in _MD_HDR.finditer(part[1] or b""))}
+                mid = _md.decode_str(hdr.get("message-id", b"").decode("utf-8", "replace")).strip().strip("<>")
+                if mid and mid in seen:
+                    continue
+                frm = _md.decode_str(hdr.get("from", b"").decode("utf-8", "replace"))
+                subj = _md.decode_str(re.sub(rb"\r?\n[ \t]+", b" ", hdr.get("subject", b"")).decode("utf-8", "replace"))
+                if parseaddr(frm)[1].lower() == login.lower():
+                    continue
+                if _md_wanted_header(frm, subj, read_pos, read_payments):
+                    wanted.append(num)
+        for num in wanted[-_MD_MAX_FETCH:]:
+            typ, msg_data = m.fetch(num, "(BODY.PEEK[])")
+            if typ != "OK" or not msg_data:
+                continue
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    out.append(bytes(part[1]))
+                    break
+    finally:
+        try:
+            m.logout()
+        except Exception:
+            pass
+    return out
+
+
+async def _md_customers() -> List[Dict[str, Any]]:
+    return await db.customers.find({}, {"_id": 0, "id": 1, "name": 1, "gstin": 1, "email": 1, "created_at": 1}).to_list(20000)
+
+
+def _md_pick_branch(cands: List[Dict[str, Any]], hint: str) -> Dict[str, Any]:
+    """Several customer records can share one GSTIN or name ("ASTRAL LIMITED (Dholka)", ...).
+    Prefer the one whose bracketed branch appears in the PO's ship-to text."""
+    hint_u = (hint or "").upper()
+    for c in cands:
+        br = re.findall(r"\(([^)]+)\)", c.get("name") or "")
+        if br and any(b.strip().upper() and b.strip().upper() in hint_u for b in br):
+            return c
+    return sorted(cands, key=lambda c: c.get("created_at") or "")[0]
+
+
+async def _md_match_po_customer(po: Dict[str, Any], from_email: str, custs: List[Dict[str, Any]]):
+    """(customer, how) for a PO, or (None, '')."""
+    hint = f"{po.get('ship_to', '')} {po.get('buyer_name', '')}"
+    for g in po.get("buyer_gstins") or []:
+        cands = [c for c in custs if (c.get("gstin") or "").upper().strip() == g]
+        if cands:
+            return _md_pick_branch(cands, hint), f"GSTIN {g}"
+    dom = _md.domain_of(from_email)
+    if dom and dom not in _MD_FREE_MAIL:
+        cands = [c for c in custs if _md.domain_of(c.get("email") or "") == dom]
+        if cands:
+            return _md_pick_branch(cands, hint), f"email domain {dom}"
+    if po.get("buyer_name"):
+        cands = [c for c in custs if _md.names_match(po["buyer_name"], c.get("name") or "")]
+        if cands:
+            return _md_pick_branch(cands, hint), "company name"
+    return None, ""
+
+
+async def _md_settled_open_invoices(customer_ids: List[str]) -> List[Dict[str, Any]]:
+    invs = await db.invoices.find({"customer_id": {"$in": customer_ids}},
+                                  {"_id": 0, "id": 1, "code": 1, "date": 1, "total": 1, "customer_id": 1,
+                                   "customer_name": 1}).to_list(20000)
+    settled = await _settled_per_invoice([i["id"] for i in invs]) if invs else {}
+    out = []
+    for i in invs:
+        bal = round(float(i.get("total") or 0) - settled.get(i["id"], 0), 2)
+        out.append({**i, "outstanding": bal})
+    return out
+
+
+async def _md_match_payment(p: Dict[str, Any], custs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Who paid and which invoices it settles. Returns customer_id/name, how, candidates and a
+    suggested allocation; nothing is written."""
+    amount = float(p.get("amount") or 0)
+    res: Dict[str, Any] = {"customer_id": "", "customer_name": "", "match_reason": "", "candidates": [],
+                           "allocations": [], "certain": False}
+    # 1. Invoice numbers in a payment advice name the invoices, and so the customer.
+    refs = [_md.invoice_key(r) for r in p.get("invoice_refs") or [] if _md.invoice_key(r)]
+    if refs:
+        invs = await db.invoices.find({}, {"_id": 0, "id": 1, "code": 1, "customer_id": 1, "customer_name": 1,
+                                           "total": 1, "date": 1}).to_list(50000)
+        hits = []
+        for i in invs:
+            k = _md.invoice_key(i.get("code") or "")
+            if k and any(k == r or (len(k) >= len(r) and k[-len(r):] == r) or (len(r) > len(k) and r[-len(k):] == k and len(k) >= 2) for r in refs):
+                hits.append(i)
+        if hits and len({h["customer_id"] for h in hits}) == 1:
+            open_ = {i["id"]: i for i in await _md_settled_open_invoices([hits[0]["customer_id"]])}
+            left = amount
+            for h in hits:
+                bal = open_.get(h["id"], {}).get("outstanding", 0)
+                if bal > 0.01 and left > 0.01:
+                    a = round(min(bal, left), 2)
+                    res["allocations"].append({"document_id": h["id"], "document_code": h.get("code", ""),
+                                               "document_type": "invoice", "amount": a, "tds_amount": 0})
+                    left -= a
+            res.update({"customer_id": hits[0]["customer_id"], "customer_name": hits[0].get("customer_name", ""),
+                        "match_reason": "invoice " + ", ".join(h.get("code", "") for h in hits), "certain": True})
+            return res
+    # 2. A bank-reconciliation rule already ties this narration name to a customer.
+    payer = p.get("payer") or ""
+    cands: List[Dict[str, Any]] = []
+    how = ""
+    if payer and "*" not in payer:
+        rule = await db.bank_rules.find_one({"key": _bank_name_key(payer), "party_type": "customer"}, {"_id": 0})
+        if rule and rule.get("party_id"):
+            c = next((c for c in custs if c["id"] == rule["party_id"]), None)
+            if c:
+                cands, how = [c], "saved bank rule"
+    # 3. The payer's name (banks cut it short; HSBC masks it).
+    if not cands and payer:
+        if "*" in payer:
+            cands = [c for c in custs if _md.masked_name_matches(payer, c.get("name") or "")]
+        else:
+            cands = [c for c in custs if _md.names_match(payer, c.get("name") or "")]
+        how = "payer name"
+    if not cands:
+        return res
+    open_invs = [i for i in await _md_settled_open_invoices([c["id"] for c in cands]) if i["outstanding"] > 0.01]
+    exact = [i for i in open_invs if abs(i["outstanding"] - amount) <= 1.0]
+    res["candidates"] = [{"id": c["id"], "name": c.get("name", "")} for c in cands[:8]]
+    if len(exact) == 1:
+        i = exact[0]
+        res.update({"customer_id": i["customer_id"], "customer_name": i.get("customer_name", ""),
+                    "match_reason": f"{how}, and invoice {i.get('code', '')} is open for this amount", "certain": True,
+                    "allocations": [{"document_id": i["id"], "document_code": i.get("code", ""), "document_type": "invoice",
+                                     "amount": round(min(i["outstanding"], amount), 2), "tds_amount": 0}]})
+    elif len(cands) == 1:
+        res.update({"customer_id": cands[0]["id"], "customer_name": cands[0].get("name", ""),
+                    "match_reason": how, "certain": how == "saved bank rule" or len(_md.name_key(payer)) >= 8})
+    return res
+
+
+async def _md_store_file(name: str, data: bytes) -> str:
+    if not data:
+        return ""
+    fid = new_id()
+    await db.email_doc_files.insert_one({"id": fid, "name": name or "attachment.pdf", "data": data,
+                                         "size": len(data), "created_at": now_iso()})
+    return fid
+
+
+async def _md_po_on_file(customer_id: str, po_number: str) -> Dict[str, str]:
+    """Where this customer's PO number already shows in the ERP (a sale order or an invoice), for
+    the list to show. Nothing is changed."""
+    out: Dict[str, str] = {}
+    if not po_number:
+        return out
+    so = await db.sale_orders.find_one({"customer_id": customer_id, "po_number": po_number}, {"_id": 0, "code": 1})
+    if so:
+        out["on_sale_order_code"] = so.get("code", "")
+    inv = await db.invoices.find_one({"customer_id": customer_id, "po_number": po_number}, {"_id": 0, "code": 1})
+    if inv:
+        out["on_invoice_code"] = inv.get("code", "")
+    return out
+
+
+async def _md_record_payment(d: Dict[str, Any], party_id: str, party_name: str,
+                             allocations: List[Dict[str, Any]], by: str) -> Dict[str, Any]:
+    p = d.get("payment") or {}
+    ref = (p.get("ref") or "")[:40]
+    if ref:
+        dup = await db.payments_in.find_one({"ref_no": ref}, {"_id": 0, "id": 1, "code": 1})
+        if dup:
+            return {"duplicate": True, **dup}
+    bits = [f"{p.get('bank') or 'Bank'} {'credit alert' if p.get('source') == 'bank_alert' else 'payment advice'}"]
+    if p.get("account_last4"):
+        bits.append(f"into account ending {p['account_last4']}")
+    if p.get("narration"):
+        bits.append(f"({p['narration']})")
+    if p.get("invoice_refs"):
+        bits.append("for " + ", ".join(p["invoice_refs"]))
+    pay = PaymentIn(party_id=party_id, party_name=party_name, date=p.get("date") or str(d.get("received_at", ""))[:10],
+                    amount=float(p.get("amount") or 0), payment_type="UPI" if p.get("mode") == "UPI" else "Bank Transfer",
+                    ref_no=ref, bank_name=p.get("bank") or "", notes="From email: " + " ".join(bits),
+                    allocations=[PaymentAllocation(**a) for a in allocations or []])
+    doc = pay.model_dump()
+    doc["code"] = await gen_code("PMT-IN", "payment_in")
+    _recalc_payment_status(doc)
+    doc.update({"source": "email", "email_doc_id": d["id"]})
+    await db.payments_in.insert_one(doc)
+    await _refresh_invoice_paid_status([a.get("document_id") for a in doc.get("allocations") or [] if a.get("document_type") == "invoice"])
+    await write_audit(by, "payment_in_from_email", "payment_in", doc["id"], {"amount": doc["amount"], "party": party_name})
+    return doc
+
+
+async def _md_merge_payment(new: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A bank alert and the payer's advice describe one payment. Same amount, within 3 days, and a
+    payer name that fits -> the same row, so the advice's invoice numbers sit with the bank's
+    reference."""
+    p = new["payment"]
+    other = "advice" if p["source"] == "bank_alert" else "bank_alert"
+    d0 = _ml_parse(p.get("date") or "") or _ml_now()
+    lo, hi = (d0 - timedelta(days=3)).date().isoformat(), (d0 + timedelta(days=3)).date().isoformat()
+    rows = await db.email_docs.find({"kind": "payment", "payment.amount": p["amount"], "sources": {"$ne": p["source"]},
+                                     "payment.date": {"$gte": lo, "$lte": hi}}, {"_id": 0}).to_list(20)
+    for r in rows:
+        rp = r.get("payment") or {}
+        if other not in (r.get("sources") or [rp.get("source")]):
+            continue
+        a, b = (p.get("payer") or ""), (rp.get("payer") or "")
+        if a and b:
+            ok = (_md.masked_name_matches(a, b) if "*" in a else _md.masked_name_matches(b, a) if "*" in b else _md.names_match(a, b))
+            if not ok:
+                continue
+        return r
+    return None
+
+
+async def _md_handle(found: Dict[str, Any], cfg: Dict[str, Any], mailbox: str, act: bool) -> Optional[str]:
+    """Store one parsed mail and, where allowed, act on it. Returns the new row's status or None."""
+    kind = found["kind"]
+    if await db.email_docs.find_one({"message_ids": found["message_id"]}, {"_id": 1}):
+        return None
+    now = now_iso()
+    custs = await _md_customers()
+    base = {k: found.get(k) for k in ("from_email", "from_name", "subject", "received_at")}
+    if kind == "payment":
+        p = found["payment"]
+        last4 = p.get("account_last4") or ""
+        if last4 and last4 in (cfg.get("skip_accounts") or []):
+            return None
+        if last4 and last4 not in (cfg.get("accounts_seen") or []):
+            await db.settings.update_one({"_id": _MD_KEY}, {"$addToSet": {"accounts_seen": last4}})
+        ref = (p.get("ref") or "").upper()
+        if ref and await db.email_docs.find_one({"kind": "payment", "refs": ref}, {"_id": 1}):
+            # IndusInd sends two alerts for one credit; same reference, same money.
+            await db.email_docs.update_one({"refs": ref}, {"$addToSet": {"message_ids": found["message_id"]}})
+            return None
+        fid = await _md_store_file(found.get("pdf_name", ""), found.get("pdf_bytes") or b"")
+        twin = await _md_merge_payment(found)
+        if twin:
+            tp = dict(twin.get("payment") or {})
+            if p["source"] == "bank_alert":   # the bank's own reference and name win
+                tp.update({k: p[k] for k in ("bank", "account_last4", "mode", "ref", "ifsc", "payer", "narration", "date") if p.get(k)})
+            else:
+                tp["invoice_refs"] = p.get("invoice_refs") or []
+                tp["advice_ref"] = p.get("advice_ref", "")
+                tp["advice_payer"] = p.get("payer", "")
+            upd = {"payment": tp, "updated_at": now}
+            if fid:
+                upd["file_id"] = fid
+            if twin.get("status") == "needs_review":
+                upd.update(await _md_match_payment(tp, custs))
+            await db.email_docs.update_one({"id": twin["id"]}, {"$set": upd, "$addToSet": {
+                "message_ids": found["message_id"], "sources": p["source"], **({"refs": ref} if ref else {})}})
+            return None
+        m = await _md_match_payment(p, custs)
+        doc = {"id": new_id(), "kind": "payment", "status": "needs_review", **base, "mailbox": mailbox,
+               "message_ids": [found["message_id"]], "sources": [p["source"]], "refs": [ref] if ref else [],
+               "payment": p, "file_id": fid, **m, "found_on_first_read": not act, "created_at": now, "updated_at": now}
+        if ref:
+            dup = await db.payments_in.find_one({"ref_no": ref[:40]}, {"_id": 0, "id": 1, "code": 1})
+            if dup:
+                doc.update({"status": "already_in_erp", "payment_in_id": dup["id"], "payment_in_code": dup.get("code", "")})
+        if doc["status"] == "needs_review" and act and cfg.get("auto_record_payments") and m.get("certain") and m.get("customer_id"):
+            pay = await _md_record_payment(doc, m["customer_id"], m["customer_name"], m.get("allocations") or [], "email (automatic)")
+            doc.update({"status": "already_in_erp" if pay.get("duplicate") else "recorded",
+                        "payment_in_id": pay["id"], "payment_in_code": pay.get("code", ""), "done_by": "automatic"})
+        await db.email_docs.insert_one(doc)
+        return doc["status"]
+
+    po = found["po"]
+    fid = await _md_store_file(found.get("pdf_name", ""), found.get("pdf_bytes") or b"")
+    cust, how = await _md_match_po_customer(po, found.get("from_email", ""), custs)
+    doc = {"id": new_id(), "kind": "customer_po", "status": "linked" if cust else "needs_review", **base,
+           "mailbox": mailbox, "message_ids": [found["message_id"]], "po": po, "readable": bool(found.get("readable")),
+           "file_id": fid, "pdf_name": found.get("pdf_name", ""),
+           "customer_id": cust["id"] if cust else "", "customer_name": cust.get("name", "") if cust else "",
+           "match_reason": how, "done_by": "automatic" if cust else "", "found_on_first_read": not act,
+           "created_at": now, "updated_at": now}
+    if cust and po.get("po_number"):
+        doc.update(await _md_po_on_file(cust["id"], po["po_number"]))
+    if po.get("po_number"):
+        # A revised PO (rate or quantity changed after we asked) comes as a second mail: say so.
+        prev = await db.email_docs.find_one({"kind": "customer_po", "po.po_number": po["po_number"],
+                                             "customer_id": doc["customer_id"] or {"$exists": True}},
+                                            {"_id": 0, "id": 1}, sort=[("received_at", -1)])
+        if prev:
+            doc["revision_of"] = prev["id"]
+    await db.email_docs.insert_one(doc)
+    return doc["status"]
+
+
+async def _md_run(by: str = "auto", gap: Optional[timedelta] = None) -> Dict[str, Any]:
+    cfg = await _md_cfg()
+    if not cfg.get("account_id"):
+        return {"ok": False, "skipped": "not_connected", "message": "Pick the mailbox in Settings first."}
+    now = _ml_now()
+    cutoff = _ml_iso(now - (gap or timedelta(minutes=1)))
+    claimed = await db.settings.find_one_and_update(
+        {"_id": _MD_KEY, "$or": [{"last_call_at": {"$exists": False}}, {"last_call_at": ""}, {"last_call_at": {"$lt": cutoff}}]},
+        {"$set": {"last_call_at": _ml_iso(now)}})
+    if not claimed:
+        return {"ok": True, "skipped": "too_soon", "found": 0, "message": "The mailbox was read a moment ago."}
+    a = await db.email_accounts.find_one({"id": cfg["account_id"]})
+    if not a:
+        await db.settings.update_one({"_id": _MD_KEY}, {"$set": {"last_error": "The mailbox chosen here was removed from Email Accounts. Pick another one."}})
+        return {"ok": False, "message": "The mailbox chosen here was removed from Email Accounts."}
+    pw = _dec(a.get("encrypted_password", ""))
+    last = _ml_parse(cfg.get("synced_until"))
+    first_read = last is None
+    since = (last - _MD_OVERLAP) if last else (now - _MD_FIRST_LOOKBACK)
+    seen_rows = await db.email_docs_seen.find({"mailbox": a["email"], "at": {"$gte": _ml_iso(since - timedelta(days=1))}},
+                                              {"_id": 0, "mid": 1}).to_list(50000)
+    seen = {r["mid"] for r in seen_rows}
+    async for r in db.email_docs.find({"mailbox": a["email"]}, {"_id": 0, "message_ids": 1}):
+        seen.update(r.get("message_ids") or [])
+    result: Dict[str, Any] = {"ok": False, "found": 0, "linked": 0, "payments": 0}
+    upd: Dict[str, Any] = {}
+    try:
+        raws = await asyncio.to_thread(_md_fetch_sync, a["imap_host"], a["imap_port"], a["email"], pw, since, seen,
+                                       bool(cfg.get("read_pos", True)), bool(cfg.get("read_payments", True)))
+        own = await _md_own()
+        want = tuple(x for x, on in (("po", cfg.get("read_pos", True)), ("payment", cfg.get("read_payments", True))) if on)
+        connected_at = _ml_parse(cfg.get("connected_at"))
+        found = 0
+        for raw in raws:
+            try:
+                f = _md.classify(raw, a["email"], own["gstin"], own["names"], want)
+            except Exception as e:
+                logging.warning("mail_docs parse error: %s", type(e).__name__)
+                f = None
+            mid = None
+            if f:
+                mid = f["message_id"]
+                rec = _ml_parse(f.get("received_at"))
+                act = not first_read and not (connected_at and rec and rec < connected_at)
+                st = await _md_handle(f, cfg, a["email"], act)
+                if st:
+                    found += 1
+                    result["linked"] += st == "linked"
+                    result["payments"] += st == "recorded"
+            else:
+                try:
+                    mid = _md.message_meta(emaillib.message_from_bytes(raw))["message_id"]
+                except Exception:
+                    mid = None
+            if mid:
+                await db.email_docs_seen.update_one({"mailbox": a["email"], "mid": mid},
+                                                    {"$setOnInsert": {"at": _ml_iso(now)}}, upsert=True)
+        result.update({"ok": True, "found": found, "read": len(raws)})
+        upd.update({"last_ok_at": _ml_iso(now), "last_found": found, "last_error": "", "synced_until": _ml_iso(now)})
+    except imaplib.IMAP4.error:
+        upd["last_error"] = f"Couldn't sign in to {a['email']}. Check the app password in Settings, Email Accounts."
+        result["message"] = upd["last_error"]
+    except Exception as e:
+        upd["last_error"] = _ml.redact(f"Couldn't read {a['email']}: {type(e).__name__}", [pw])
+        result["message"] = upd["last_error"]
+    await db.settings.update_one({"_id": _MD_KEY}, {"$set": upd})
+    if by != "auto":
+        await write_audit(by, "mail_docs_read", "email_docs", None, {k: result.get(k) for k in ("found", "linked", "payments", "ok")})
+    result["status"] = _md_public(await _md_cfg())
+    return result
+
+
+async def _md_loop():
+    await asyncio.sleep(95)
+    while True:
+        try:
+            c = await _md_cfg()
+            if c.get("account_id") and c.get("enabled", True):
+                gap = timedelta(minutes=_ml.clamp_interval(c.get("interval_min", _ml.DEFAULT_INTERVAL_MIN)))
+                await _md_run("auto", gap - timedelta(seconds=30))
+        except Exception as e:
+            try: logging.warning("mail docs loop error: %s", type(e).__name__)
+            except Exception: pass
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def _md_startup():
+    try:
+        await db.email_docs.create_index("id", unique=True)
+        await db.email_docs.create_index("message_ids")
+        await db.email_docs.create_index("refs")
+        await db.email_docs_seen.create_index([("mailbox", 1), ("mid", 1)], unique=True)
+        await db.email_doc_files.create_index("id", unique=True)
+    except Exception as e:
+        logging.warning("mail docs index: %s", type(e).__name__)
+    try:
+        asyncio.create_task(_md_loop())
+    except Exception:
+        pass
+
+
+class MailDocsSettingsIn(BaseModel):
+    account_id: Optional[str] = None
+    enabled: Optional[bool] = None
+    interval_min: Optional[int] = None
+    read_pos: Optional[bool] = None
+    read_payments: Optional[bool] = None
+    auto_record_payments: Optional[bool] = None
+    skip_accounts: Optional[List[str]] = None
+
+
+@api.get("/settings/mail-docs")
+async def get_mail_docs_settings(user=Depends(require_roles("admin"))):
+    return _md_public(await _md_cfg())
+
+
+@api.put("/settings/mail-docs")
+async def put_mail_docs_settings(body: MailDocsSettingsIn, user=Depends(require_roles("admin"))):
+    c = await _md_cfg()
+    upd: Dict[str, Any] = {}
+    new_box = False
+    if body.account_id is not None and body.account_id != c.get("account_id"):
+        acct = await db.email_accounts.find_one({"id": body.account_id, "user_id": user["id"]}, {"_id": 0, "email": 1})
+        if not acct:
+            raise HTTPException(400, "Pick one of your mailboxes from Settings, Email Accounts")
+        upd.update({"account_id": body.account_id, "account_email": acct["email"], "connected_at": now_iso(),
+                    "connected_by": user["name"], "synced_until": "", "last_call_at": "", "last_error": ""})
+        new_box = True
+    for f in ("enabled", "read_pos", "read_payments", "auto_record_payments"):
+        v = getattr(body, f)
+        if v is not None:
+            upd[f] = bool(v)
+    if body.interval_min is not None:
+        upd["interval_min"] = _ml.clamp_interval(body.interval_min)
+    if body.skip_accounts is not None:
+        upd["skip_accounts"] = sorted({re.sub(r"\D", "", x)[-4:] for x in body.skip_accounts if re.sub(r"\D", "", x)})
+    if upd:
+        await db.settings.update_one({"_id": _MD_KEY}, {"$set": upd}, upsert=True)
+        await write_audit(user["name"], "mail_docs_settings", "settings", _MD_KEY, {k: v for k, v in upd.items() if k != "account_id"})
+    if new_box:
+        res = await _md_run(user["name"])
+        return {"status": res["status"], "test": {k: res.get(k) for k in ("ok", "found", "message", "skipped")}}
+    return {"status": _md_public(await _md_cfg()), "test": None}
+
+
+@api.post("/settings/mail-docs/disconnect")
+async def disconnect_mail_docs(user=Depends(require_roles("admin"))):
+    await db.settings.update_one({"_id": _MD_KEY}, {"$set": {"account_id": "", "account_email": "", "synced_until": ""}}, upsert=True)
+    await write_audit(user["name"], "mail_docs_disconnect", "settings", _MD_KEY, {})
+    return {"status": _md_public(await _md_cfg())}
+
+
+_MD_READ_ROLES = ("admin", "manager", "sales", "accountant")
+
+
+@api.get("/email-docs")
+async def list_email_docs(kind: str = Query("all"), status: str = Query("all"), customer_id: str = Query(""),
+                          user=Depends(require_roles(*_MD_READ_ROLES))):
+    q: Dict[str, Any] = {}
+    if customer_id:
+        q["customer_id"] = customer_id
+    if kind in ("customer_po", "payment"):
+        q["kind"] = kind
+    if status == "open":
+        q["status"] = "needs_review"
+    elif status != "all":
+        q["status"] = status
+    rows = await db.email_docs.find(q, {"_id": 0}).sort("received_at", -1).to_list(2000)
+    counts: Dict[str, int] = {}
+    async for r in db.email_docs.aggregate([{"$match": {"status": "needs_review"}}, {"$group": {"_id": "$kind", "n": {"$sum": 1}}}]):
+        counts[r["_id"]] = r["n"]
+    cfg = _md_public(await _md_cfg())
+    return {"rows": rows, "open": counts,
+            "status": {k: cfg[k] for k in ("connected", "account_email", "enabled", "last_ok_at", "last_error",
+                                            "next_check_at", "auto_record_payments")}}
+
+
+@api.post("/email-docs/check")
+async def check_email_docs(user=Depends(require_roles(*_MD_READ_ROLES))):
+    res = await _md_run(user["name"])
+    res.pop("status", None)
+    return res
+
+
+@api.get("/email-docs/{did}/pdf")
+async def email_doc_pdf(did: str, user=Depends(require_roles(*_MD_READ_ROLES))):
+    d = await db.email_docs.find_one({"id": did}, {"_id": 0, "file_id": 1})
+    if not d or not d.get("file_id"):
+        raise HTTPException(404, "No PDF with this mail")
+    f = await db.email_doc_files.find_one({"id": d["file_id"]}, {"_id": 0})
+    if not f:
+        raise HTTPException(404, "No PDF with this mail")
+    name = re.sub(r'[^\w. -]', "_", f.get("name") or "document.pdf")
+    return Response(content=bytes(f["data"]), media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{name}"'})
+
+
+class EmailDocActionIn(BaseModel):
+    customer_id: Optional[str] = ""
+    create_customer: bool = False        # PO from a buyer not yet in Customers: add it from the PO
+    allocations: Optional[List[PaymentAllocation]] = None
+
+
+@api.post("/email-docs/{did}/link")
+async def email_doc_link_customer(did: str, body: EmailDocActionIn, user=Depends(require_roles("admin", "manager", "sales", "accountant"))):
+    """Link a PO to the customer it came from: one picked from Customers, or a new customer made
+    from the PO's buyer name and GSTIN. Also how a wrong automatic link is corrected."""
+    d = await db.email_docs.find_one({"id": did, "kind": "customer_po"}, {"_id": 0})
+    if not d:
+        raise HTTPException(404, "PO not found")
+    po = d.get("po") or {}
+    if body.create_customer:
+        name = po.get("buyer_name") or d.get("from_name") or ""
+        if not name:
+            raise HTTPException(400, "The PO doesn't name the buyer. Pick the customer instead.")
+        g = (po.get("buyer_gstin") or "").upper()
+        if g and await db.customers.find_one({"gstin": g}, {"_id": 1}):
+            raise HTTPException(409, f"A customer with GSTIN {g} is already in Customers. Pick it instead.")
+        c = Customer(name=name, gstin=g, email=d.get("from_email", ""),
+                     contact_person=d.get("from_name", ""), customer_type="repeat")
+        cust = c.model_dump()
+        cust["code"] = await gen_code("CUST", "customer")
+        await db.customers.insert_one(cust)
+        await write_audit(user["name"], "customer_from_email_po", "customer", cust["id"], {"name": name})
+    else:
+        cust = await db.customers.find_one({"id": body.customer_id}, {"_id": 0})
+        if not cust:
+            raise HTTPException(400, "Pick the customer this PO is from.")
+    upd = {"status": "linked", "customer_id": cust["id"], "customer_name": cust.get("name", ""),
+           "match_reason": "picked by " + user["name"], "done_by": user["name"], "updated_at": now_iso(),
+           "on_sale_order_code": "", "on_invoice_code": ""}
+    upd.update(await _md_po_on_file(cust["id"], po.get("po_number", "")))
+    await db.email_docs.update_one({"id": did}, {"$set": upd})
+    await write_audit(user["name"], "email_po_linked", "email_doc", did, {"po": po.get("po_number"), "customer": cust.get("name")})
+    return {"ok": True, "customer_id": cust["id"], "customer_name": cust.get("name", "")}
+
+
+@api.get("/email-docs/{did}/payment-options")
+async def email_doc_payment_options(did: str, customer_id: str = Query(""), user=Depends(require_roles(*_MD_READ_ROLES))):
+    """For the Record payment box: the matched customer and that customer's open invoices."""
+    d = await db.email_docs.find_one({"id": did, "kind": "payment"}, {"_id": 0})
+    if not d:
+        raise HTTPException(404, "Payment not found")
+    cid = customer_id or d.get("customer_id") or ""
+    invs = [i for i in await _md_settled_open_invoices([cid]) if i["outstanding"] > 0.01] if cid else []
+    invs.sort(key=lambda i: str(i.get("date") or ""))
+    return {"customer_id": cid, "allocations": d.get("allocations") if cid == d.get("customer_id") else [],
+            "open_invoices": [{"id": i["id"], "code": i.get("code", ""), "date": str(i.get("date", ""))[:10],
+                               "total": i.get("total"), "outstanding": i["outstanding"]} for i in invs]}
+
+
+@api.post("/email-docs/{did}/record-payment")
+async def email_doc_record_payment(did: str, body: EmailDocActionIn, user=Depends(require_roles("admin", "accountant"))):
+    d = await db.email_docs.find_one({"id": did, "kind": "payment"}, {"_id": 0})
+    if not d:
+        raise HTTPException(404, "Payment not found")
+    if d.get("payment_in_id"):
+        raise HTTPException(409, f"Already recorded as {d.get('payment_in_code', '')}.")
+    cust = await db.customers.find_one({"id": body.customer_id or d.get("customer_id")}, {"_id": 0, "id": 1, "name": 1})
+    if not cust:
+        raise HTTPException(400, "Pick the customer who paid.")
+    allocs = [a.model_dump() for a in body.allocations] if body.allocations is not None else (
+        d.get("allocations") if cust["id"] == d.get("customer_id") else [])
+    amount = float((d.get("payment") or {}).get("amount") or 0)
+    if sum(float(a.get("amount") or 0) for a in allocs) > amount + 0.01:
+        raise HTTPException(400, "The invoices add up to more than the payment.")
+    pay = await _md_record_payment(d, cust["id"], cust.get("name", ""), allocs, user["name"])
+    st = "already_in_erp" if pay.get("duplicate") else "recorded"
+    await db.email_docs.update_one({"id": did}, {"$set": {"status": st, "payment_in_id": pay["id"],
+                                                         "payment_in_code": pay.get("code", ""), "customer_id": cust["id"],
+                                                         "customer_name": cust.get("name", ""), "done_by": user["name"],
+                                                         "updated_at": now_iso()}})
+    # Remember who this narration name belongs to, the same rule the bank statement screen keeps.
+    payer = (d.get("payment") or {}).get("payer") or ""
+    key = _bank_name_key(payer) if payer and "*" not in payer else ""
+    if key and len(key) >= 5:
+        await db.bank_rules.update_one({"key": key}, {
+            "$set": {"party_id": cust["id"], "party_type": "customer", "party_name": cust.get("name", "")},
+            "$setOnInsert": {"id": new_id(), "key": key, "created_at": now_iso(), "created_by": user["name"],
+                             "sample_narration": ((d.get("payment") or {}).get("narration") or "")[:140]}}, upsert=True)
+    return {"ok": True, "status": st, "payment_in_id": pay["id"], "payment_in_code": pay.get("code", "")}
+
+
+@api.post("/email-docs/{did}/ignore")
+async def email_doc_ignore(did: str, undo: bool = Query(False), user=Depends(require_roles(*_MD_READ_ROLES))):
+    d = await db.email_docs.find_one({"id": did}, {"_id": 0, "status": 1, "kind": 1, "customer_id": 1})
+    if not d:
+        raise HTTPException(404, "Not found")
+    if undo:
+        if d["status"] != "ignored":
+            raise HTTPException(400, "Only an ignored row can be brought back.")
+        back = "linked" if d.get("kind") == "customer_po" and d.get("customer_id") else "needs_review"
+        await db.email_docs.update_one({"id": did}, {"$set": {"status": back, "updated_at": now_iso()}})
+    else:
+        if d["status"] not in ("needs_review", "linked"):
+            raise HTTPException(400, "This one is already done.")
+        await db.email_docs.update_one({"id": did}, {"$set": {"status": "ignored", "done_by": user["name"], "updated_at": now_iso()}})
     return {"ok": True}
 
 # ---------- GSTR-1 / GSTR-3B CSV exports ----------

@@ -28,6 +28,7 @@ const Quotations = lazy(() => import("@/pages/Quotations"));
 const PurchaseOrders = lazy(() => import("@/pages/PurchaseOrders"));
 const Invoices = lazy(() => import("@/pages/Invoices"));
 const Leads = lazy(() => import("@/pages/Leads"));
+const EmailDocs = lazy(() => import("@/pages/EmailDocs"));
 const Customers = lazy(() => import("@/pages/Customers"));
 const Suppliers = lazy(() => import("@/pages/Suppliers"));
 const QC = lazy(() => import("@/pages/QC"));
@@ -165,6 +166,7 @@ function App() {
               <Route path="invoices/:id/eway" element={page(EwayBillForm)} />
               <Route path="docs/:kind" element={page(DocList)} />
               <Route path="leads" element={page(Leads)} />
+              <Route path="email-docs" element={page(EmailDocs)} />
               <Route path="customers" element={page(Customers)} />
               <Route path="suppliers" element={page(Suppliers)} />
               <Route path="qc" element={page(QC)} />
