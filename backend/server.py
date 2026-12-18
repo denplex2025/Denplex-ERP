@@ -1596,21 +1596,41 @@ class ExpenseCategory(BaseModel):
     created_at: str = Field(default_factory=now_iso)
 
 class Expense(BaseModel):
-    """A business expense entry."""
+    """A business expense entry.
+
+    One model for every writer. Until #195 this class was declared twice: the Expenses page and
+    the Vyapar importer used the category_id / party_name / paid_amount shape, while the
+    Accounting page and the bank screen used category / vendor / gst_rate / total. Python kept
+    the second declaration, so the Expenses page's own fields were thrown away and every save
+    from it failed with "description: field required". Both vocabularies are accepted here and
+    _normalise_expense() fills in the other half, so every reader finds what it looks for.
+    """
     model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=new_id)
     code: Optional[str] = None
-    category_id: str
-    category_name: Optional[str] = ""
-    party_id: Optional[str] = ""                 # Optional vendor
-    party_name: Optional[str] = ""
     date: str = Field(default_factory=now_iso)
-    amount: float
-    paid_amount: float = 0                       # 0 = Unpaid, == amount = Paid
-    payment_type: Literal["Cash", "Bank Transfer", "UPI", "Cheque", "Card", "Other"] = "Cash"
+    # Category: the Expenses page sends category_id; the Accounting page and bank screen send
+    # free-text `category`. Both are kept in step.
+    category_id: Optional[str] = ""
+    category_name: Optional[str] = ""
+    category: Optional[str] = ""
+    description: Optional[str] = ""
+    # Who was paid: party_name (Expenses page, importer) and vendor (Accounting, bank) are aliases.
+    party_id: Optional[str] = ""
+    party_name: Optional[str] = ""
+    vendor: Optional[str] = ""
+    amount: float = 0                            # before GST
+    gst_rate: float = 0
+    gst_amount: float = 0
+    total: float = 0                             # amount + GST
+    # None = not stated. Screens that only record money already spent (Accounting, bank) never
+    # send it, so it is then taken as fully paid. 0 means genuinely unpaid.
+    paid_amount: Optional[float] = None
+    payment_type: Optional[str] = ""             # Cash / Bank Transfer / UPI / Cheque / Card / Other
+    payment_mode: Optional[str] = ""             # older lower-case form used by the Accounting page
     ref_no: Optional[str] = ""
     notes: Optional[str] = ""
-    status: Literal["Paid", "Unpaid", "Partial"] = "Unpaid"
+    status: Optional[str] = ""                   # Paid / Partial / Unpaid, always derived
     created_at: str = Field(default_factory=now_iso)
 
 
@@ -2261,20 +2281,7 @@ class BillScanIn(BaseModel):
     mime: str = "image/jpeg"
 
 # ---------------- P1: Accounting / HR / Marketing models ----------------
-class Expense(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    id: str = Field(default_factory=new_id)
-    date: str = Field(default_factory=now_iso)
-    category: str = "general"
-    description: str
-    vendor: Optional[str] = ""
-    amount: float = 0
-    gst_rate: float = 0
-    gst_amount: float = 0
-    total: float = 0
-    payment_mode: Optional[str] = "bank"
-    notes: Optional[str] = ""
-    created_at: str = Field(default_factory=now_iso)
+# Expense is defined once, above (see #195).
 
 class Employee(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -4759,8 +4766,8 @@ def _bank_entry_doc(kind: str, t: Dict[str, Any], body: "BankCreateEntryIn",
                                 else (t.get("category") or "general"))
         return db.expenses, Expense(
             date=date, category=cat, description=body.description or narration or who,
-            vendor=who, amount=amount, gst_rate=0, gst_amount=0, total=amount,
-            payment_mode="bank", notes=note,
+            vendor=who, party_name=who, amount=amount, gst_rate=0, gst_amount=0, total=amount,
+            paid_amount=amount, payment_type="Bank Transfer", payment_mode="bank", notes=note,
         ).model_dump()
     model = PaymentIn if kind == "payment_in" else PaymentOut
     return (db.payments_in if kind == "payment_in" else db.payments_out), model(
@@ -4820,6 +4827,8 @@ async def create_entry_from_bank_txn(sid: str, tid: str, body: BankCreateEntryIn
         elif kind == "payment_out":
             code = await gen_code("PMT-OUT", "payment_out")
         coll, doc = _bank_entry_doc(kind, t, body, code, user)
+        if kind in ("expense", "loan_repayment"):
+            doc = await _normalise_expense(doc)
         doc["bank_txn_id"] = t["id"]
         doc["reconciled_on"] = t.get("date", "")
         # Tag it. Everything else on the reconcile screen is reversible, and this was not: Unlink
@@ -7882,24 +7891,7 @@ async def dashboard_stats(user=Depends(get_current_user)):
     }
 
 # ---------------- P1: Accounting (Expenses + GST Report) ----------------
-@api.post("/expenses")
-async def create_expense(e: Expense, user=Depends(require_roles("admin", "manager", "accountant", "ca", "trial"))):
-    doc = e.model_dump()
-    amt = float(doc.get("amount") or 0)
-    rate = float(doc.get("gst_rate") or 0)
-    doc["gst_amount"] = round(amt * rate / 100.0, 2)
-    doc["total"] = round(amt + doc["gst_amount"], 2)
-    await db.expenses.insert_one(doc)
-    return serialize(doc)
-
-@api.get("/expenses")
-async def list_expenses(user=Depends(require_roles("admin", "manager", "accountant", "ca"))):
-    return await list_collection(db.expenses)
-
-@api.delete("/expenses/{eid}")
-async def del_expense(eid: str, user=Depends(require_roles("admin", "accountant", "ca"))):
-    await db.expenses.delete_one({"id": eid})
-    return {"ok": True}
+# Expense routes live with the expense categories further down (one set, see #195).
 
 @api.get("/accounting/gst-report")
 async def gst_report(period_from: Optional[str] = None, period_to: Optional[str] = None,
@@ -15669,45 +15661,119 @@ async def del_expense_category(cid: str, user=Depends(require_roles("admin", "ac
     await db.expense_categories.delete_one({"id": cid})
     return {"ok": True}
 
-# Expenses
-@api.post("/expenses")
-async def create_expense(e: Expense, user=Depends(require_roles("admin", "accountant", "ca", "trial"))):
-    doc = e.model_dump()
-    doc["code"] = doc.get("code") or await gen_code("EXP", "expense")
-    # Auto-set status from paid_amount
-    if doc.get("paid_amount", 0) >= doc.get("amount", 0) - 0.01:
+# Expenses — the one and only route set (#195: these were registered twice, and the older
+# copy silently won because FastAPI serves the first route that matches).
+_EXPENSE_PAYMENT_TYPES = {"cash": "Cash", "bank": "Bank Transfer", "bank transfer": "Bank Transfer",
+                          "neft": "Bank Transfer", "rtgs": "Bank Transfer", "imps": "Bank Transfer",
+                          "upi": "UPI", "cheque": "Cheque", "check": "Cheque", "card": "Card",
+                          "other": "Other"}
+
+
+async def _normalise_expense(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Make an expense document consistent before it is written.
+
+    Fills both field vocabularies (category/category_name, vendor/party_name,
+    payment_mode/payment_type), works out GST, total, paid amount and status, links the
+    category record where one exists by that name, and gives the entry a code.
+    """
+    # Category — an id wins; otherwise a name; keep both name fields equal.
+    cat_name = (doc.get("category_name") or doc.get("category") or "").strip()
+    if doc.get("category_id"):
+        c = await db.expense_categories.find_one({"id": doc["category_id"]}, {"_id": 0, "name": 1})
+        if c and c.get("name"):
+            cat_name = c["name"]
+    elif cat_name:
+        c = await db.expense_categories.find_one({"name": cat_name}, {"_id": 0, "id": 1})
+        if c:
+            doc["category_id"] = c["id"]
+    doc["category_name"] = cat_name
+    doc["category"] = cat_name
+    doc["category_id"] = doc.get("category_id") or ""
+
+    who = (doc.get("party_name") or doc.get("vendor") or "").strip()
+    doc["party_name"] = who
+    doc["vendor"] = who
+
+    ptype = (doc.get("payment_type") or "").strip()
+    if not ptype:
+        ptype = _EXPENSE_PAYMENT_TYPES.get((doc.get("payment_mode") or "").strip().lower(), "Cash")
+    elif ptype.lower() in _EXPENSE_PAYMENT_TYPES:
+        ptype = _EXPENSE_PAYMENT_TYPES[ptype.lower()]
+    else:
+        ptype = "Other"
+    doc["payment_type"] = ptype
+    doc["payment_mode"] = doc.get("payment_mode") or ptype
+
+    amt = round(float(doc.get("amount") or 0), 2)
+    rate = float(doc.get("gst_rate") or 0)
+    gst = round(amt * rate / 100.0, 2) if rate else round(float(doc.get("gst_amount") or 0), 2)
+    total = round(amt + gst, 2)
+    doc["amount"], doc["gst_rate"], doc["gst_amount"], doc["total"] = amt, rate, gst, total
+
+    paid = doc.get("paid_amount")
+    paid = total if paid is None else round(float(paid or 0), 2)
+    doc["paid_amount"] = paid
+    if paid >= total - 0.01:
         doc["status"] = "Paid"
-    elif doc.get("paid_amount", 0) > 0.01:
+    elif paid > 0.01:
         doc["status"] = "Partial"
     else:
         doc["status"] = "Unpaid"
-    # Fill category_name
-    if doc.get("category_id") and not doc.get("category_name"):
-        cat = await db.expense_categories.find_one({"id": doc["category_id"]}, {"_id": 0, "name": 1})
-        doc["category_name"] = (cat or {}).get("name", "")
-    await db.expenses.insert_one(doc)
-    await write_audit(user.get("name", ""), "expense_created", "expense", doc["id"], {"amount": doc["amount"], "category": doc.get("category_name")})
+
+    if not doc.get("code"):
+        doc["code"] = await gen_code("EXP", "expense")
     return doc
 
+
+@api.post("/expenses")
+async def create_expense(e: Expense, user=Depends(require_roles("admin", "manager", "accountant", "ca", "trial"))):
+    doc = e.model_dump()
+    if float(doc.get("amount") or 0) <= 0:
+        raise HTTPException(400, "Expense amount must be more than zero")
+    doc = await _normalise_expense(doc)
+    await db.expenses.insert_one(doc)
+    await write_audit(user.get("name", ""), "expense_created", "expense", doc["id"],
+                      {"amount": doc["amount"], "category": doc.get("category_name")})
+    return serialize(doc)
+
+
 @api.get("/expenses")
-async def list_expenses_v2(category_id: Optional[str] = None, user=Depends(get_current_user)):
+async def list_expenses(category_id: Optional[str] = None,
+                        user=Depends(require_roles("admin", "manager", "accountant", "ca"))):
     q = {"category_id": category_id} if category_id else {}
     return await list_collection(db.expenses, q)
 
+
 @api.put("/expenses/{eid}")
 async def update_expense(eid: str, e: Expense, user=Depends(require_roles("admin", "accountant", "ca"))):
-    data = e.model_dump(); data.pop("id", None); data.pop("created_at", None)
-    if data.get("paid_amount", 0) >= data.get("amount", 0) - 0.01:
-        data["status"] = "Paid"
-    elif data.get("paid_amount", 0) > 0.01:
-        data["status"] = "Partial"
-    else:
-        data["status"] = "Unpaid"
-    await db.expenses.update_one({"id": eid}, {"$set": data})
+    existing = await db.expenses.find_one({"id": eid}, {"_id": 0})
+    if not existing:
+        raise HTTPException(404, "Expense not found")
+    # Only what the screen actually sent changes; everything else (vyapar_id, bank link, code)
+    # stays. A full model dump here would have blanked those with defaults.
+    sent = e.model_dump(exclude_unset=True)
+    sent.pop("id", None); sent.pop("created_at", None); sent.pop("status", None)
+    doc = {**existing, **sent}
+    # A changed alias must not lose to the stale copy of its twin.
+    if "category_id" in sent and "category_name" not in sent:
+        doc["category_name"] = ""; doc["category"] = ""
+    elif ("category" in sent or "category_name" in sent) and "category_id" not in sent:
+        doc["category_name"] = sent.get("category_name") or sent.get("category") or ""
+        doc["category_id"] = ""
+    if "vendor" in sent and "party_name" not in sent:
+        doc["party_name"] = sent["vendor"]
+    if "payment_mode" in sent and "payment_type" not in sent:
+        doc["payment_type"] = ""
+    if float(doc.get("amount") or 0) <= 0:
+        raise HTTPException(400, "Expense amount must be more than zero")
+    doc = await _normalise_expense(doc)
+    doc.pop("id", None); doc.pop("created_at", None)
+    await db.expenses.update_one({"id": eid}, {"$set": doc})
     return {"ok": True}
 
+
 @api.delete("/expenses/{eid}")
-async def del_expense_v2(eid: str, user=Depends(require_roles("admin", "accountant", "ca"))):
+async def del_expense(eid: str, user=Depends(require_roles("admin", "accountant", "ca"))):
     await db.expenses.delete_one({"id": eid})
     return {"ok": True}
 
@@ -15937,7 +16003,7 @@ async def _compute_pnl(frm, to):
     direct = 0.0; indirect = 0.0; by_cat: Dict[str, float] = {}
     for e in exps:
         amt = float(e.get("amount", e.get("total", 0)) or 0)
-        cn = e.get("category", "Other") or "Other"
+        cn = e.get("category_name") or e.get("category") or "Other"
         by_cat[cn] = by_cat.get(cn, 0) + amt
         if cats.get(cn) == "direct":
             direct += amt
