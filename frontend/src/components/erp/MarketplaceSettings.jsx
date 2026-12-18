@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { RefreshCw } from "lucide-react";
+import LeadWhatsAppCard from "@/components/erp/LeadWhatsAppCard";
 
 // Settings > IndiaMART & TradeIndia. Each marketplace gets a key from its seller panel; the ERP
 // then checks for new buyer enquiries on its own and adds them to Sales > Leads, once each.
@@ -381,6 +382,7 @@ export default function MarketplaceSettings() {
       <SourceCard source="indiamart" st={st.indiamart} onChange={onChange} />
       <EmailSourceCard st={st.indiamart_email} onChange={onChange} />
       <SourceCard source="tradeindia" st={st.tradeindia} onChange={onChange} />
+      <LeadWhatsAppCard />
       <p className="text-xs text-slate-500">
         Each enquiry is added once, with the buyer, company, phone, product, quantity and city.
       </p>
