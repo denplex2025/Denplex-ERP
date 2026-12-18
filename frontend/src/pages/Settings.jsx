@@ -532,7 +532,15 @@ function EmailAccountsPanel() {
     catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
   const test = async (a) => {
-    try { const r = await api.post(`/email/accounts/${a.id}/test`); toast[r.data?.ok ? "success" : "error"](r.data?.ok ? "Connection OK" : (r.data?.error || "Failed")); load(); }
+    try {
+      const r = await api.post(`/email/accounts/${a.id}/test`);
+      const d = r.data || {};
+      if (d.can_read && d.can_send) toast.success("Connection OK: reading and sending both work");
+      else if (d.can_read) toast.success(`Reading mail works. ${d.error || ""}`.trim());
+      else if (d.can_send) toast.warning(`Sending works, but reading doesn't. ${d.error || ""}`.trim());
+      else toast.error(d.error || "Failed");
+      load();
+    }
     catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
   const makeDefault = async (a) => {
