@@ -9,6 +9,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { PageHeader, Card } from "@/components/erp/Primitives";
 import MetaSettings from "@/components/erp/MetaSettings";
+import SocialSettings from "@/components/erp/SocialSettings";
 import MarketplaceSettings from "@/components/erp/MarketplaceSettings";
 import MailDocsSettings from "@/components/erp/MailDocsSettings";
 import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database } from "lucide-react";
@@ -167,6 +168,7 @@ export default function Settings() {
           <TabsTrigger value="marketing" className="rounded-sm" data-testid="tab-marketing">Marketing Site</TabsTrigger>
           <TabsTrigger value="gdrive" className="rounded-sm" data-testid="tab-gdrive">Google Drive</TabsTrigger>
           <TabsTrigger value="meta" className="rounded-sm" data-testid="tab-meta">Facebook & Instagram</TabsTrigger>
+          <TabsTrigger value="social" className="rounded-sm" data-testid="tab-social">Social posting</TabsTrigger>
           <TabsTrigger value="template" className="rounded-sm" data-testid="tab-template">Invoice Template</TabsTrigger>
           <TabsTrigger value="email" className="rounded-sm" data-testid="tab-email">Email Accounts</TabsTrigger>
           <TabsTrigger value="system-email" className="rounded-sm" data-testid="tab-system-email">System Email</TabsTrigger>
@@ -433,6 +435,10 @@ export default function Settings() {
 
         <TabsContent value="meta">
           <MetaSettings />
+        </TabsContent>
+
+        <TabsContent value="social">
+          <SocialSettings />
         </TabsContent>
 
         <TabsContent value="gdrive">

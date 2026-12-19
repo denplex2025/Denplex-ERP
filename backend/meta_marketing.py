@@ -99,12 +99,15 @@ async def graph_post(client: httpx.AsyncClient, path: str, token: str, **params)
     return data
 
 
-# Permissions asked for by "Connect with Facebook" in Settings. Reading only, plus
-# pages_manage_metadata, which is what lets the ERP subscribe the Page to the app's webhook.
+# Permissions asked for by "Connect with Facebook" in Settings. Reading, plus
+# pages_manage_metadata, which is what lets the ERP subscribe the Page to the app's webhook, and
+# the two posting permissions (pages_manage_posts, instagram_content_publish) that let Marketing,
+# Posts publish an approved post to the Page and to Instagram.
 OAUTH_SCOPES = [
     "pages_show_list", "pages_read_engagement", "read_insights", "pages_manage_metadata",
     "instagram_basic", "instagram_manage_insights", "instagram_manage_comments",
     "leads_retrieval", "business_management",
+    "pages_manage_posts", "instagram_content_publish",
 ]
 
 
@@ -121,6 +124,8 @@ PERMISSION_HOME = {
     "instagram_manage_insights": "Manage messaging & content on Instagram (API setup with Facebook Login)",
     "instagram_manage_comments": "Manage messaging & content on Instagram (API setup with Facebook Login)",
     "leads_retrieval": "Capture & manage ad leads with Marketing API",
+    "pages_manage_posts": "Manage everything on your Page",
+    "instagram_content_publish": "Manage messaging & content on Instagram (API setup with Facebook Login)",
 }
 
 PERMISSION_PURPOSE = {
@@ -133,6 +138,8 @@ PERMISSION_PURPOSE = {
     "instagram_manage_insights": "Instagram reach and views",
     "instagram_manage_comments": "live Instagram comments",
     "leads_retrieval": "turn Lead Ads into ERP leads",
+    "pages_manage_posts": "post approved videos and photos to the Page",
+    "instagram_content_publish": "post approved reels, photos and carousels to Instagram",
 }
 
 

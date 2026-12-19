@@ -6,7 +6,7 @@ import { PageHeader, Card, Empty } from "@/components/erp/Primitives";
 import { Button } from "@/components/ui/button";
 import {
   Facebook, Instagram, MessageCircle, RefreshCw, ExternalLink,
-  Heart, MessageSquare, AtSign, FileInput, AlertTriangle,
+  Heart, MessageSquare, AtSign, FileInput, AlertTriangle, Linkedin, Youtube, MapPin, Eye,
 } from "lucide-react";
 import {
   LineChart, Line, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
@@ -154,6 +154,97 @@ function NotConnected({ label }) {
       {label} isn't connected yet.{" "}
       <Link to="/app/marketing/connections" className="text-red-700 hover:underline">Connect it</Link>
     </div>
+  );
+}
+
+
+// Results of the posts approved and sent from Marketing, Posts, on every platform.
+const POSTED = [
+  ["instagram", "Instagram", Instagram, IG],
+  ["facebook", "Facebook", Facebook, FB],
+  ["linkedin", "LinkedIn", Linkedin, "#0A66C2"],
+  ["youtube", "YouTube", Youtube, "#FF0000"],
+  ["google_business", "Google Business", MapPin, "#34A853"],
+];
+
+function PostedResults({ days, now }) {
+  const [sum, setSum] = useState(null);
+  useEffect(() => {
+    let live = true;
+    api.get("/marketing/posts-summary", { params: { days }, silent: true })
+      .then((r) => { if (live) setSum(r.data); })
+      .catch(() => { if (live) setSum({ posts: [], platforms: {} }); });
+    return () => { live = false; };
+  }, [days]);
+  if (!sum) return null;
+  const shown = POSTED.filter(([k]) => (sum.platforms?.[k]?.posts || 0) > 0 || ["instagram", "facebook", "linkedin", "youtube"].includes(k));
+  return (
+    <Section
+      className="mb-4"
+      title="Posts sent from the ERP"
+      aside={<span>{sum.metrics_at ? `results read ${ago(sum.metrics_at, now)}` : "results are read every few hours"} · <Link to="/app/marketing/posts" className="text-red-700 hover:underline">All posts</Link></span>}
+    >
+      <div className="grid grid-cols-2 lg:grid-cols-4 divide-x divide-y lg:divide-y-0 divide-slate-100 border-t border-slate-100">
+        {shown.slice(0, 4).map(([k, label, Icon, color]) => {
+          const p = sum.platforms?.[k] || {};
+          const eng = (p.likes || 0) + (p.comments || 0) + (p.shares || 0) + (p.saves || 0);
+          return (
+            <div key={k} className="px-4 py-3 min-w-0">
+              <div className="flex items-center gap-2 text-sm text-slate-500"><Icon className="w-4 h-4" style={{ color }} />{label}</div>
+              <div className="font-display text-[26px] leading-none font-semibold text-slate-900 mt-2">{p.posts ? n(p.views) : "—"}</div>
+              <div className="text-xs text-slate-400 mt-1.5">{p.posts ? `views from ${p.posts} post${p.posts === 1 ? "" : "s"}, ${n(eng)} likes, comments, shares and saves` : "No posts yet"}</div>
+            </div>
+          );
+        })}
+      </div>
+      {sum.posts?.length ? (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-xs text-slate-500 border-t border-slate-100">
+                <th className="text-left font-normal px-4 py-2">Post</th>
+                {POSTED.map(([k, label, Icon, color]) => (
+                  <th key={k} className="text-right font-normal px-3 py-2" title={label}><Icon className="w-4 h-4 inline" style={{ color }} /></th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {sum.posts.slice(0, 10).map((r) => (
+                <tr key={r.id} className="border-t border-slate-100">
+                  <td className="px-4 py-2 max-w-[280px]">
+                    <div className="truncate text-slate-800">{r.title}</div>
+                    <div className="text-xs text-slate-400">{r.approved_at ? new Date(r.approved_at).toLocaleDateString("en-IN", { day: "2-digit", month: "short" }) : ""}</div>
+                  </td>
+                  {POSTED.map(([k]) => {
+                    const t = r.platforms?.[k];
+                    if (!t) return <td key={k} className="px-3 py-2 text-right text-slate-300">·</td>;
+                    if (t.status !== "published") {
+                      return <td key={k} className={`px-3 py-2 text-right text-xs ${t.status === "failed" ? "text-red-700" : "text-slate-500"}`}>{t.status === "failed" ? "failed" : t.status === "scheduled" ? "scheduled" : "posting"}</td>;
+                    }
+                    const m = t.metrics || {};
+                    const views = m.views ?? m.impressions;
+                    const body = (
+                      <>
+                        <div className="text-slate-800 inline-flex items-center gap-1 justify-end"><Eye className="w-3 h-3 text-slate-400" />{views === undefined ? "—" : n(views)}</div>
+                        <div className="text-xs text-slate-400">{n((m.likes || 0) + (m.comments || 0))} likes and comments</div>
+                      </>
+                    );
+                    return (
+                      <td key={k} className="px-3 py-2 text-right whitespace-nowrap">
+                        {t.url ? <a href={t.url} target="_blank" rel="noreferrer" className="hover:underline">{body}</a> : body}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <Empty label="Nothing posted from the ERP yet. Approve a post in Marketing, Posts and its results show here." />
+      )}
+      {sum.metrics_errors?.length ? <p className="px-4 py-2 text-xs text-amber-700 border-t border-slate-100">{sum.metrics_errors.join(" ")}</p> : null}
+    </Section>
   );
 }
 
@@ -349,6 +440,8 @@ export default function MarketingDashboard() {
           )}
         </Section>
       </div>
+
+      <PostedResults days={days} now={now} />
 
       <Section
         title="Recent posts"

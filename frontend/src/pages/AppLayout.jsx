@@ -7,7 +7,7 @@ import {
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, Wallet, Sparkles, BookOpen,
-  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck
+  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, Send
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
@@ -175,8 +175,9 @@ const NAV_GROUPS = [
     roles: ["manager", "marketing"],
     items: [
       { to: "/app/marketing", label: "Marketing Dashboard", icon: BarChart3, end: true, testid: "nav-marketing" },
+      { to: "/app/marketing/posts", label: "Posts", icon: Send, testid: "nav-marketing-posts" },
       { to: "/app/marketing/content", label: "Content Plan", icon: Megaphone, testid: "nav-marketing-content" },
-      { to: "/app/marketing/connections", label: "Meta Connections", icon: Plug, testid: "nav-marketing-connections" },
+      { to: "/app/marketing/connections", label: "Connections", icon: Plug, testid: "nav-marketing-connections" },
     ],
   },
   {

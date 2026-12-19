@@ -5,7 +5,7 @@ import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 import { PageHeader, Card } from "@/components/erp/Primitives";
 import { Button } from "@/components/ui/button";
-import { Facebook, Instagram, MessageCircle, CheckCircle2, CircleDashed, AlertTriangle, RefreshCw } from "lucide-react";
+import { Facebook, Instagram, MessageCircle, CheckCircle2, CircleDashed, AlertTriangle, RefreshCw, Linkedin, Youtube, MapPin, Send } from "lucide-react";
 
 // Where each Meta connection stands, and the few steps that can only be done on Meta's side.
 // Nothing secret is shown or typed here: the Facebook and Instagram connection is made in
@@ -27,12 +27,15 @@ const ago = (iso) => (iso ? new Date(iso).toLocaleString("en-IN", { day: "2-digi
 export default function MarketingConnections() {
   const { user } = useAuth();
   const [s, setS] = useState(null);
+  const [posting, setPosting] = useState(null);
   const [busy, setBusy] = useState(false);
   const canManage = ["admin", "manager"].includes(user?.role);
 
   const load = async () => {
     try { const r = await api.get("/marketing/meta/status"); setS(r.data); }
     catch (e) { setS({ error: e?.response?.data?.detail || "Could not read the connection status" }); }
+    try { const r = await api.get("/marketing/posts", { params: { limit: 1 }, silent: true }); setPosting(r.data?.connections || {}); }
+    catch { setPosting(null); }
   };
   useEffect(() => { load(); }, []);
 
@@ -53,8 +56,8 @@ export default function MarketingConnections() {
     <div data-testid="marketing-connections">
       <PageHeader
         overline="Marketing"
-        title="Meta connections"
-        subtitle="What's connected for the Facebook Page, Instagram and WhatsApp Business, and what's left to do."
+        title="Connections"
+        subtitle="What's connected for the Facebook Page, Instagram, WhatsApp Business, LinkedIn and YouTube, and what's left to do."
         actions={<Button variant="outline" className="rounded-sm" onClick={load}><RefreshCw className="w-4 h-4 mr-1" /> Check again</Button>}
       />
 
@@ -105,6 +108,25 @@ export default function MarketingConnections() {
         </Card>
       </div>
 
+
+      {posting ? (
+        <Card className="p-4 mb-6">
+          <div className="flex items-center gap-2 text-[15px] font-semibold text-slate-900 mb-2"><Send className="w-5 h-5 text-slate-700" /> Posting approved posts</div>
+          <ul className="grid md:grid-cols-2 gap-x-6">
+            {[["instagram", "Instagram", Instagram, "#C13584"], ["facebook", "Facebook", Facebook, "#1877F2"], ["linkedin", "LinkedIn", Linkedin, "#0A66C2"],
+              ["youtube", "YouTube", Youtube, "#FF0000"], ["google_business", "Google Business", MapPin, "#34A853"]].map(([k, label, Icon, color]) => (
+              <Row key={k} ok={posting[k]?.ok} warn={posting[k] && !posting[k].ok}>
+                <span className="inline-flex items-center gap-1.5"><Icon className="w-4 h-4" style={{ color }} /> <b>{label}</b></span>{" "}
+                {posting[k]?.ok ? `ready, through ${posting[k].route === "meta" ? "the Meta connection" : "Windsor.ai"}` : posting[k]?.why}
+              </Row>
+            ))}
+          </ul>
+          {user?.role === "admin" ? (
+            <Link to="/app/settings?tab=social" className="inline-block mt-2 text-sm text-red-700 hover:underline">Settings, Social posting</Link>
+          ) : null}
+        </Card>
+      ) : null}
+
       <Card className="p-5">
         <h2 className="text-[15px] font-semibold text-slate-900">Steps on Meta's side</h2>
         <p className="text-sm text-slate-500 mb-3">Done once, by the business owner.</p>
@@ -114,6 +136,7 @@ export default function MarketingConnections() {
           <li>In Settings, Facebook & Instagram, fill in the app's App ID (the App Secret saved for WhatsApp is reused) and press Connect with Facebook. Sign in with the account that manages the Page and allow what it asks.</li>
           <li>In the app's Webhooks settings, point the Page and Instagram products at the same callback URL the WhatsApp capture uses, then press "Switch on live Page events" above.</li>
           <li>Under Lead Access in Business Settings, allow the app to read Lead Ad leads.</li>
+          <li>To post from Marketing, Posts: add the permissions pages_manage_posts and instagram_content_publish in the app's use cases (and in the Facebook Login for Business configuration, if one is used), then press Reconnect in Settings, Facebook & Instagram.</li>
         </ol>
       </Card>
     </div>

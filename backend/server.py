@@ -19253,6 +19253,839 @@ async def relink_allocations(dry_run: bool = True, limit_report: int = 40,
 # ==================== End repair: re-link orphaned payment allocations ====================
 
 
+# ==================== Marketing: social posts (approve in the ERP, post everywhere) ====================
+# Added Dec 2026. One video, photo or carousel goes in; captions and hashtags are written per
+# platform; an admin approves it here; the loop below posts it to Instagram, Facebook, LinkedIn,
+# YouTube and Google Business at the chosen times, then reads the results back for the dashboard.
+# The platform calls live in social_publish.py (no database there). Storage, locking and the loop
+# are here.
+#
+# db.social_posts, one document per post:
+#   id, title, notes, topic, kind (video|image|carousel), media[] {file_id, name, mime, size,
+#   token, width, height, removed}, captions{instagram, facebook, linkedin, youtube_title,
+#   youtube_description, youtube_tags[], google_business}, captions_by (ai|template|edited),
+#   targets{platform: {enabled, route, status, scheduled_for, post_id, url, error, attempts,
+#   resume, lease_until, published_at, metrics{}, metrics_at}}, approved_at, approved_by,
+#   status (rolled up), created_by, created_at, updated_at
+# Media files live in GridFS (bucket "social_media") and are served at an unguessable public link
+# while the post exists, because every platform downloads the file from a URL.
+import social_publish as _sp
+from motor.motor_asyncio import AsyncIOMotorGridFSBucket
+
+_SOCIAL_SETTINGS_KEY = "social_posting"
+_social_fs = AsyncIOMotorGridFSBucket(db, bucket_name="social_media")
+SOCIAL_MAX_VIDEO_MB = int(os.environ.get("SOCIAL_MAX_VIDEO_MB", "100") or 100)
+SOCIAL_MAX_IMAGE_MB = 8
+SOCIAL_KEEP_MEDIA_DAYS = int(os.environ.get("SOCIAL_KEEP_MEDIA_DAYS", "14") or 14)
+SOCIAL_METRICS_HOURS = int(os.environ.get("SOCIAL_METRICS_HOURS", "6") or 6)
+SOCIAL_CAPTION_MODEL = os.environ.get("SOCIAL_CAPTION_MODEL", "claude-sonnet-4-5")
+_SOCIAL_WRITE_ROLES = ("manager", "marketing")
+_SOCIAL_STATUSES_OPEN = ("scheduled", "publishing", "processing")
+
+
+def _social_public_base() -> str:
+    explicit = os.environ.get("SOCIAL_MEDIA_PUBLIC_BASE", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    return GOOGLE_OAUTH_REDIRECT_URI.split("/api/", 1)[0].rstrip("/")
+
+
+def _social_media_url(m: Dict[str, Any]) -> str:
+    from urllib.parse import quote
+    return f"{_social_public_base()}/api/public/social-media/{m['file_id']}/{m['token']}/{quote(m.get('name') or 'file')}"
+
+
+async def _social_settings() -> Dict[str, Any]:
+    cfg = await get_setting(_SOCIAL_SETTINGS_KEY) or {}
+    return {
+        "windsor_key": _dec(cfg["windsor_api_key_encrypted"]) if cfg.get("windsor_api_key_encrypted") else "",
+        "accounts": {p: str((cfg.get("accounts") or {}).get(p) or "") for p in _sp.PLATFORMS},
+        "routes": {p: ((cfg.get("routes") or {}).get(p) or _sp.ROUTES[p][0]) for p in _sp.PLATFORMS},
+        "slots": {**_sp.DEFAULT_SLOTS, **(cfg.get("slots") or {})},
+        "hashtags": {**_sp.DEFAULT_HASHTAGS, **(cfg.get("hashtags") or {})},
+        "profile": {**_sp.DEFAULT_PROFILE, **(cfg.get("profile") or {})},
+        "default_platforms": cfg.get("default_platforms") or ["instagram", "facebook", "linkedin", "youtube"],
+        "ai_label": bool(cfg.get("ai_label", False)),
+    }
+
+
+async def _social_connection(platform: str, st: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Whether a platform can be posted to now, and if not, what to do about it."""
+    st = st or await _social_settings()
+    route = st["routes"][platform]
+    if route == "meta":
+        env = await _meta_env()
+        if not _meta_connected(env):
+            return {"ok": False, "route": route, "why": "Facebook and Instagram aren't connected. Connect them in Settings, Facebook & Instagram."}
+        cfg = await get_setting(_META_SETTINGS_KEY) or {}
+        missing = {m.get("permission") for m in (cfg.get("missing_permissions") or [])}
+        need = "instagram_content_publish" if platform == "instagram" else "pages_manage_posts"
+        if need in missing:
+            return {"ok": False, "route": route, "why": f"The Meta connection is missing the {need} permission. Add it in the Meta app, then press Reconnect in Settings, Facebook & Instagram."}
+        if platform == "instagram" and not (cfg.get("ig_user_id") or env.get("ig_user_id")):
+            return {"ok": False, "route": route, "why": "No Instagram account is linked to the connected Page."}
+        return {"ok": True, "route": route, "why": ""}
+    if not st["windsor_key"]:
+        return {"ok": False, "route": route, "why": "Paste the Windsor.ai API key in Settings, Social posting."}
+    if not st["accounts"].get(platform):
+        return {"ok": False, "route": route, "why": f"Enter the Windsor.ai account id for {_sp.PLATFORM_LABEL[platform]} in Settings, Social posting."}
+    return {"ok": True, "route": route, "why": ""}
+
+
+def _social_kind(media: List[Dict[str, Any]]) -> str:
+    live = [m for m in media if not m.get("removed")]
+    if any((m.get("mime") or "").startswith("video/") for m in live):
+        return "video"
+    return "carousel" if len(live) >= 2 else "image"
+
+
+def _social_public(doc: Dict[str, Any]) -> Dict[str, Any]:
+    doc = {k: v for k, v in doc.items() if k != "_id"}
+    doc["media"] = [{**{k: v for k, v in m.items() if k != "token"},
+                     "url": "" if m.get("removed") else _social_media_url(m)} for m in doc.get("media", [])]
+    for t in (doc.get("targets") or {}).values():
+        t.pop("resume", None)
+        t.pop("lease_until", None)
+    doc["status"] = _sp.overall_status(doc)
+    return doc
+
+
+async def _social_get(pid: str) -> Dict[str, Any]:
+    doc = await db.social_posts.find_one({"id": pid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Post not found")
+    return doc
+
+
+async def _social_save_status(pid: str):
+    doc = await db.social_posts.find_one({"id": pid}, {"_id": 0})
+    if doc:
+        await db.social_posts.update_one({"id": pid}, {"$set": {"status": _sp.overall_status(doc), "updated_at": now_iso()}})
+
+
+def _social_editable(doc: Dict[str, Any]):
+    if any((t.get("status") in _SOCIAL_STATUSES_OPEN) for t in (doc.get("targets") or {}).values() if t.get("enabled")):
+        raise HTTPException(409, "This post is scheduled. Press Cancel schedule first, then edit it.")
+
+
+# ---------------- Settings, Social posting ----------------
+
+class SocialSettingsIn(BaseModel):
+    windsor_api_key: Optional[str] = ""          # write-only; blank keeps what is saved
+    clear_windsor_key: Optional[bool] = False
+    accounts: Optional[Dict[str, str]] = None
+    routes: Optional[Dict[str, str]] = None
+    slots: Optional[Dict[str, Dict[str, Any]]] = None
+    hashtags: Optional[Dict[str, List[str]]] = None
+    profile: Optional[Dict[str, str]] = None
+    default_platforms: Optional[List[str]] = None
+    ai_label: Optional[bool] = None
+
+
+@api.get("/settings/social-posting")
+async def get_social_settings(user=Depends(require_roles("admin"))):
+    st = await _social_settings()
+    conn = {p: await _social_connection(p, st) for p in _sp.PLATFORMS}
+    return {
+        "windsor_key_set": bool(st["windsor_key"]),
+        "windsor_key_tail": st["windsor_key"][-4:] if st["windsor_key"] else "",
+        "accounts": st["accounts"], "routes": st["routes"], "route_options": _sp.ROUTES,
+        "slots": st["slots"], "hashtags": st["hashtags"], "profile": st["profile"],
+        "default_platforms": st["default_platforms"], "ai_label": st["ai_label"],
+        "connections": conn, "platforms": _sp.PLATFORMS, "labels": _sp.PLATFORM_LABEL,
+        "media_base": _social_public_base(),
+    }
+
+
+@api.put("/settings/social-posting")
+async def put_social_settings(body: SocialSettingsIn, user=Depends(require_roles("admin"))):
+    upd: Dict[str, Any] = {}
+    if (body.windsor_api_key or "").strip():
+        upd["windsor_api_key_encrypted"] = _enc(body.windsor_api_key.strip())
+    elif body.clear_windsor_key:
+        upd["windsor_api_key_encrypted"] = ""
+    if body.accounts is not None:
+        upd["accounts"] = {p: str(body.accounts.get(p) or "").strip() for p in _sp.PLATFORMS}
+    if body.routes is not None:
+        upd["routes"] = {p: (body.routes.get(p) if body.routes.get(p) in _sp.ROUTES[p] else _sp.ROUTES[p][0]) for p in _sp.PLATFORMS}
+    if body.slots is not None:
+        clean = {}
+        for p, v in body.slots.items():
+            if p in _sp.PLATFORMS and isinstance(v, dict):
+                days = sorted({int(d) for d in (v.get("days") or []) if str(d).isdigit() and 0 <= int(d) <= 6})
+                hh, mi = _sp._parse_hhmm(v.get("time"))
+                clean[p] = {"days": days or list(range(7)), "time": f"{hh:02d}:{mi:02d}"}
+        upd["slots"] = clean
+    if body.hashtags is not None:
+        upd["hashtags"] = {k: [t.strip() for t in v if t and t.strip()][:30] for k, v in body.hashtags.items() if isinstance(v, list)}
+    if body.profile is not None:
+        upd["profile"] = {k: str(body.profile.get(k) or "").strip()[:300] for k in _sp.DEFAULT_PROFILE}
+    if body.default_platforms is not None:
+        upd["default_platforms"] = [p for p in body.default_platforms if p in _sp.PLATFORMS]
+    if body.ai_label is not None:
+        upd["ai_label"] = bool(body.ai_label)
+    if upd:
+        await db.settings.update_one({"_id": _SOCIAL_SETTINGS_KEY}, {"$set": upd}, upsert=True)
+        await write_audit(user["name"], "social_settings", "settings", _SOCIAL_SETTINGS_KEY,
+                          {"changed": sorted(k for k in upd if "encrypted" not in k) + (["windsor_api_key"] if "windsor_api_key_encrypted" in upd else [])})
+    return await get_social_settings(user)
+
+
+@api.post("/settings/social-posting/test")
+async def test_social_settings(user=Depends(require_roles("admin"))):
+    """Reads one harmless field per Windsor platform, so a wrong key or account shows up now and
+    not when a post is due."""
+    st = await _social_settings()
+    out: Dict[str, Any] = {}
+    async with httpx.AsyncClient(timeout=60) as cl:
+        for p in _sp.PLATFORMS:
+            if st["routes"][p] != "windsor":
+                out[p] = await _social_connection(p, st)
+                continue
+            if not st["windsor_key"]:
+                out[p] = {"ok": False, "why": "No Windsor.ai API key saved"}
+                continue
+            if not st["accounts"].get(p):
+                out[p] = {"ok": None, "why": "No account id saved (leave empty if you don't post there)"}
+                continue
+            try:
+                await _sp.windsor_read(cl, st["windsor_key"], p, ["account_name"], "last_7d")
+                out[p] = {"ok": True, "why": ""}
+            except _sp.PublishError as e:
+                out[p] = {"ok": False, "why": str(e)}
+    return out
+
+
+# ---------------- Posts ----------------
+
+class SocialPostIn(BaseModel):
+    title: Optional[str] = None
+    notes: Optional[str] = None
+    topic: Optional[str] = None
+    captions: Optional[Dict[str, Any]] = None
+    platforms: Optional[List[str]] = None
+
+
+@api.get("/marketing/posts")
+async def list_social_posts(status: str = "", limit: int = 100, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    q: Dict[str, Any] = {}
+    if status:
+        q["status"] = status
+    rows = await db.social_posts.find(q, {"_id": 0}).sort("created_at", -1).to_list(max(1, min(int(limit or 100), 300)))
+    st = await _social_settings()
+    conn = {p: await _social_connection(p, st) for p in _sp.PLATFORMS}
+    return {"posts": [_social_public(r) for r in rows], "connections": conn,
+            "default_platforms": st["default_platforms"], "labels": _sp.PLATFORM_LABEL, "topics": _sp.TOPICS,
+            "can_approve": user.get("role") == "admin"}
+
+
+@api.get("/marketing/posts/{pid}")
+async def get_social_post(pid: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    return _social_public(await _social_get(pid))
+
+
+@api.post("/marketing/posts")
+async def create_social_post(body: SocialPostIn, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    st = await _social_settings()
+    plats = [p for p in (body.platforms or st["default_platforms"]) if p in _sp.PLATFORMS]
+    doc = {
+        "id": new_id(), "title": (body.title or "").strip()[:200] or "Untitled post",
+        "notes": (body.notes or "").strip()[:4000], "topic": body.topic if body.topic in _sp.TOPICS else "machining",
+        "kind": "image", "media": [], "captions": {}, "captions_by": "",
+        "targets": {p: {"enabled": p in plats, "route": st["routes"][p], "status": "draft"} for p in _sp.PLATFORMS},
+        "approved_at": "", "approved_by": "", "status": "draft",
+        "created_by": user["name"], "created_at": now_iso(), "updated_at": now_iso(),
+    }
+    await db.social_posts.insert_one(dict(doc))
+    return _social_public(doc)
+
+
+@api.put("/marketing/posts/{pid}")
+async def update_social_post(pid: str, body: SocialPostIn, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    doc = await _social_get(pid)
+    _social_editable(doc)
+    upd: Dict[str, Any] = {"updated_at": now_iso()}
+    if body.title is not None:
+        upd["title"] = body.title.strip()[:200] or "Untitled post"
+    if body.notes is not None:
+        upd["notes"] = body.notes.strip()[:4000]
+    if body.topic is not None and body.topic in _sp.TOPICS:
+        upd["topic"] = body.topic
+    if body.captions is not None:
+        cur = dict(doc.get("captions") or {})
+        for k in _sp.CAPTION_FIELDS:
+            if k in body.captions:
+                v = body.captions[k]
+                cur[k] = [str(t).strip().lstrip("#") for t in v if str(t).strip()][:30] if k == "youtube_tags" and isinstance(v, list) \
+                    else [t.strip().lstrip("#") for t in str(v or "").split(",") if t.strip()][:30] if k == "youtube_tags" \
+                    else str(v or "")[:5000]
+        upd["captions"] = cur
+        upd["captions_by"] = "edited"
+    if body.platforms is not None:
+        for p in _sp.PLATFORMS:
+            upd[f"targets.{p}.enabled"] = p in body.platforms
+    await db.social_posts.update_one({"id": pid}, {"$set": upd})
+    await _social_save_status(pid)
+    return _social_public(await _social_get(pid))
+
+
+@api.delete("/marketing/posts/{pid}")
+async def delete_social_post(pid: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    doc = await _social_get(pid)
+    if any(t.get("status") in ("published", "publishing", "processing") for t in (doc.get("targets") or {}).values()):
+        raise HTTPException(409, "This post is already on at least one platform, so it stays here as the record of it. Delete it on the platform itself if needed.")
+    for m in doc.get("media", []):
+        await _social_drop_file(m)
+    await db.social_posts.delete_one({"id": pid})
+    await write_audit(user["name"], "social_post_delete", "social_posts", pid, {"title": doc.get("title")})
+    return {"ok": True}
+
+
+async def _social_drop_file(m: Dict[str, Any]):
+    try:
+        if not m.get("removed"):
+            await _social_fs.delete(ObjectId(m["file_id"]))
+    except Exception as e:
+        logging.info("social media file %s already gone: %s", m.get("file_id"), e)
+
+
+def _social_prepare_image(content: bytes, name: str, mime: str) -> tuple:
+    """Instagram takes JPEG only, at most 8 MB. Everything that isn't already a small JPEG is
+    re-encoded; very large photos are scaled to 2160 px on the long side."""
+    from PIL import Image, ImageOps
+    img = Image.open(BytesIO(content))
+    img = ImageOps.exif_transpose(img)
+    w, h = img.size
+    if mime == "image/jpeg" and len(content) <= SOCIAL_MAX_IMAGE_MB * 1024 * 1024 and max(w, h) <= 4000:
+        return content, name, mime, w, h
+    if img.mode not in ("RGB", "L"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.convert("RGBA").split()[-1])
+        img = bg
+    elif img.mode == "L":
+        img = img.convert("RGB")
+    if max(w, h) > 2160:
+        img.thumbnail((2160, 2160))
+    out = BytesIO()
+    for q in (90, 82, 72):
+        out = BytesIO()
+        img.save(out, "JPEG", quality=q, optimize=True)
+        if out.tell() <= SOCIAL_MAX_IMAGE_MB * 1024 * 1024:
+            break
+    base = re.sub(r"\.[A-Za-z0-9]+$", "", name or "image") or "image"
+    return out.getvalue(), base + ".jpg", "image/jpeg", img.size[0], img.size[1]
+
+
+async def _social_add_media(pid: str, content: bytes, name: str, mime: str, user_name: str) -> Dict[str, Any]:
+    doc = await _social_get(pid)
+    _social_editable(doc)
+    mime = (mime or "").lower().split(";")[0].strip()
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "file").strip())[:80] or "file"
+    w = h = 0
+    if mime.startswith("video/"):
+        if mime not in ("video/mp4", "video/quicktime"):
+            raise HTTPException(400, "Videos must be MP4 or MOV.")
+        if len(content) > SOCIAL_MAX_VIDEO_MB * 1024 * 1024:
+            raise HTTPException(400, f"The video is over {SOCIAL_MAX_VIDEO_MB} MB. Export a smaller copy (YouTube through Windsor takes up to 100 MB).")
+        if any((m.get("mime") or "").startswith("video/") and not m.get("removed") for m in doc.get("media", [])):
+            raise HTTPException(400, "This post already has a video. One video per post.")
+    elif mime.startswith("image/"):
+        try:
+            content, name, mime, w, h = await asyncio.to_thread(_social_prepare_image, content, name, mime)
+        except Exception:
+            raise HTTPException(400, "That image couldn't be read. Use a JPG or PNG.")
+        if len([m for m in doc.get("media", []) if not m.get("removed")]) >= 10:
+            raise HTTPException(400, "A post can hold at most 10 photos.")
+    else:
+        raise HTTPException(400, "Only videos (MP4, MOV) and photos (JPG, PNG) can be posted.")
+    fid = await _social_fs.upload_from_stream(name, BytesIO(content), metadata={"post_id": pid, "mime": mime})
+    m = {"file_id": str(fid), "name": name, "mime": mime, "size": len(content), "token": secrets.token_urlsafe(24),
+         "width": w, "height": h, "added_by": user_name, "added_at": now_iso()}
+    media = [x for x in doc.get("media", []) if not x.get("removed")] + [m]
+    await db.social_posts.update_one({"id": pid}, {"$push": {"media": m},
+                                                    "$set": {"kind": _social_kind(media), "updated_at": now_iso()}})
+    return _social_public(await _social_get(pid))
+
+
+@api.post("/marketing/posts/{pid}/media")
+async def upload_social_media(pid: str, file: UploadFile = File(...), user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    limit = SOCIAL_MAX_VIDEO_MB * 1024 * 1024 + 1
+    content = await file.read(limit)
+    if len(content) >= limit:
+        raise HTTPException(400, f"The file is over {SOCIAL_MAX_VIDEO_MB} MB.")
+    return await _social_add_media(pid, content, file.filename or "file", file.content_type or "", user["name"])
+
+
+class SocialLinkIn(BaseModel):
+    url: str
+
+
+def _social_safe_url(url: str) -> str:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse((url or "").strip())
+    if u.scheme != "https" or not u.hostname:
+        raise HTTPException(400, "Give an https link to the file itself.")
+    try:
+        for info in socket.getaddrinfo(u.hostname, 443):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                raise HTTPException(400, "That link points to a private address.")
+    except socket.gaierror:
+        raise HTTPException(400, "That link's website couldn't be found.")
+    return url.strip()
+
+
+@api.post("/marketing/posts/{pid}/media-from-link")
+async def social_media_from_link(pid: str, body: SocialLinkIn, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    url = await asyncio.to_thread(_social_safe_url, body.url)
+    limit = SOCIAL_MAX_VIDEO_MB * 1024 * 1024
+    chunks: List[bytes] = []
+    size = 0
+    try:
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as cl:
+            async with cl.stream("GET", url) as r:
+                if r.status_code >= 400:
+                    raise HTTPException(400, f"The link answered {r.status_code}.")
+                mime = r.headers.get("content-type", "")
+                async for ch in r.aiter_bytes():
+                    size += len(ch)
+                    if size > limit:
+                        raise HTTPException(400, f"The file is over {SOCIAL_MAX_VIDEO_MB} MB.")
+                    chunks.append(ch)
+    except httpx.HTTPError:
+        raise HTTPException(400, "The file couldn't be downloaded from that link.")
+    name = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "file"
+    if not (mime or "").startswith(("video/", "image/")):
+        guess = {"mp4": "video/mp4", "mov": "video/quicktime", "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png"}
+        mime = guess.get(name.rsplit(".", 1)[-1].lower(), mime)
+    return await _social_add_media(pid, b"".join(chunks), name, mime, user["name"])
+
+
+@api.delete("/marketing/posts/{pid}/media/{file_id}")
+async def delete_social_media(pid: str, file_id: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    doc = await _social_get(pid)
+    _social_editable(doc)
+    keep = [m for m in doc.get("media", []) if m.get("file_id") != file_id]
+    gone = next((m for m in doc.get("media", []) if m.get("file_id") == file_id), None)
+    if not gone:
+        raise HTTPException(404, "File not found on this post")
+    await _social_drop_file(gone)
+    await db.social_posts.update_one({"id": pid}, {"$set": {"media": keep, "kind": _social_kind(keep), "updated_at": now_iso()}})
+    return _social_public(await _social_get(pid))
+
+
+class SocialReorderIn(BaseModel):
+    order: List[str]
+
+
+@api.put("/marketing/posts/{pid}/media-order")
+async def reorder_social_media(pid: str, body: SocialReorderIn, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    doc = await _social_get(pid)
+    _social_editable(doc)
+    by_id = {m["file_id"]: m for m in doc.get("media", [])}
+    ordered = [by_id[i] for i in body.order if i in by_id] + [m for i, m in by_id.items() if i not in body.order]
+    await db.social_posts.update_one({"id": pid}, {"$set": {"media": ordered, "updated_at": now_iso()}})
+    return _social_public(await _social_get(pid))
+
+
+@api.get("/public/social-media/{file_id}/{token}/{name}")
+async def public_social_media(file_id: str, token: str, name: str, request: Request):
+    """The link each platform downloads the file from. No login (Instagram, Facebook, LinkedIn,
+    YouTube and Windsor fetch it themselves), so it answers only to the exact file id plus its
+    random token, and only while the post still holds the file."""
+    post = await db.social_posts.find_one({"media": {"$elemMatch": {"file_id": file_id, "token": token}}},
+                                          {"_id": 0, "media": 1})
+    m = next((x for x in (post or {}).get("media", []) if x.get("file_id") == file_id), None)
+    if not m or not secrets.compare_digest((m.get("token") or ""), token) or m.get("removed"):
+        raise HTTPException(404, "Not found")
+    try:
+        grid = await _social_fs.open_download_stream(ObjectId(file_id))
+    except Exception:
+        raise HTTPException(404, "Not found")
+    total = grid.length
+    start, end = 0, total - 1
+    status_code = 200
+    rng = request.headers.get("range", "")
+    mt = re.match(r"bytes=(\d*)-(\d*)", rng)
+    if mt and (mt.group(1) or mt.group(2)):
+        if mt.group(1):
+            start = int(mt.group(1))
+            end = int(mt.group(2)) if mt.group(2) else total - 1
+        else:
+            start = max(0, total - int(mt.group(2)))
+        end = min(end, total - 1)
+        if start > end:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
+        status_code = 206
+    await grid.seek(start)
+
+    async def body():
+        left = end - start + 1
+        while left > 0:
+            chunk = await grid.read(min(1024 * 1024, left))
+            if not chunk:
+                break
+            left -= len(chunk)
+            yield chunk
+
+    headers = {"Content-Length": str(end - start + 1), "Accept-Ranges": "bytes",
+               "Cache-Control": "public, max-age=3600", "X-Robots-Tag": "noindex"}
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    return StreamingResponse(body(), status_code=status_code, media_type=m.get("mime") or "application/octet-stream", headers=headers)
+
+
+# ---------------- Captions ----------------
+
+@api.post("/marketing/posts/{pid}/captions/generate")
+async def generate_social_captions(pid: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    doc = await _social_get(pid)
+    _social_editable(doc)
+    st = await _social_settings()
+    kind = _social_kind(doc.get("media", []))
+    caps: Optional[Dict[str, Any]] = None
+    by = "template"
+    note = ""
+    if ANTHROPIC_API_KEY:
+        prompt = _sp.caption_prompt(doc.get("title", ""), doc.get("notes", ""), doc.get("topic", "machining"),
+                                    kind, st["profile"], st["hashtags"])
+        payload = {"model": SOCIAL_CAPTION_MODEL, "max_tokens": 2500, "messages": [{"role": "user", "content": prompt}]}
+        headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+        try:
+            async with httpx.AsyncClient(timeout=90) as cx:
+                r = await cx.post(f"{ANTHROPIC_BASE_URL}/v1/messages", json=payload, headers=headers)
+            r.raise_for_status()
+            raw = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+            caps = _sp.parse_caption_json(raw)
+            by = "ai"
+        except Exception as e:
+            logging.warning("social caption AI failed: %s", e)
+            note = "The AI writer didn't answer, so these are plain templates to edit."
+    else:
+        note = "No AI key is set on the server, so these are plain templates to edit."
+    if caps is None:
+        caps = _sp.template_captions(doc.get("title", ""), doc.get("notes", ""), doc.get("topic", "machining"),
+                                     kind, st["profile"], st["hashtags"])
+    await db.social_posts.update_one({"id": pid}, {"$set": {"captions": caps, "captions_by": by, "kind": kind, "updated_at": now_iso()}})
+    out = _social_public(await _social_get(pid))
+    out["note"] = note
+    return out
+
+
+# ---------------- Approve, cancel, retry ----------------
+
+class SocialApproveIn(BaseModel):
+    when: Literal["now", "slots", "at"] = "now"
+    at: Optional[str] = None
+
+
+@api.post("/marketing/posts/{pid}/approve")
+async def approve_social_post(pid: str, body: SocialApproveIn, request: Request, user=Depends(require_roles("admin"))):
+    """The approval. Only an admin can press it. After it, the loop posts each platform at its
+    time without asking again; Cancel schedule stops whatever hasn't gone out yet."""
+    doc = await _social_get(pid)
+    _social_editable(doc)
+    st = await _social_settings()
+    kind = _social_kind(doc.get("media", []))
+    targets = doc.get("targets") or {}
+    chosen = [p for p in _sp.PLATFORMS if (targets.get(p) or {}).get("enabled") and (targets.get(p) or {}).get("status") != "published"]
+    if not chosen:
+        raise HTTPException(400, "Tick at least one platform that this post hasn't gone to yet.")
+    problems = []
+    for p in chosen:
+        why = _sp.check_ready(p, kind, doc.get("captions") or {}, [m for m in doc.get("media", []) if not m.get("removed")])
+        if not why:
+            c = await _social_connection(p, st)
+            why = "" if c["ok"] else c["why"]
+        if why:
+            problems.append(f"{_sp.PLATFORM_LABEL[p]}: {why}")
+    if problems:
+        raise HTTPException(400, " ".join(problems) + " Untick a platform to post to the rest.")
+    now = datetime.now(timezone.utc)
+    fixed: Optional[datetime] = None
+    if body.when == "at":
+        try:
+            fixed = datetime.fromisoformat((body.at or "").replace("Z", "+00:00"))
+            if fixed.tzinfo is None:
+                fixed = fixed.replace(tzinfo=_sp.IST)
+        except ValueError:
+            raise HTTPException(400, "Pick a date and time.")
+        if fixed < now - timedelta(minutes=1) or fixed > now + timedelta(days=60):
+            raise HTTPException(400, "Pick a time between now and 60 days ahead.")
+    upd: Dict[str, Any] = {"approved_at": now_iso(), "approved_by": user["name"], "kind": kind, "updated_at": now_iso()}
+    when_by_platform = {}
+    for p in chosen:
+        t = now if body.when == "now" else fixed if body.when == "at" else _sp.next_slot(p, st["slots"], now)
+        when_by_platform[p] = t.isoformat()
+        upd[f"targets.{p}"] = {**(targets.get(p) or {}), "enabled": True, "route": st["routes"][p], "status": "scheduled",
+                               "scheduled_for": t.isoformat(), "error": "", "attempts": 0, "resume": None}
+    await db.social_posts.update_one({"id": pid}, {"$set": upd})
+    await _social_save_status(pid)
+    await write_audit(user["name"], "social_post_approve", "social_posts", pid,
+                      {"title": doc.get("title"), "when": body.when, "platforms": when_by_platform}, request)
+    if body.when == "now":
+        asyncio.create_task(_social_run_due())
+    return _social_public(await _social_get(pid))
+
+
+@api.post("/marketing/posts/{pid}/cancel")
+async def cancel_social_post(pid: str, user=Depends(require_roles("admin"))):
+    doc = await _social_get(pid)
+    upd: Dict[str, Any] = {"updated_at": now_iso()}
+    stopped = []
+    for p, t in (doc.get("targets") or {}).items():
+        if t.get("status") in ("scheduled", "processing"):
+            upd[f"targets.{p}.status"] = "draft"
+            upd[f"targets.{p}.scheduled_for"] = ""
+            stopped.append(p)
+    if not stopped:
+        raise HTTPException(409, "Nothing is waiting to go out on this post.")
+    left = [t for p, t in (doc.get("targets") or {}).items() if p not in stopped and t.get("status") in ("published", "publishing")]
+    if not left:
+        upd["approved_at"] = ""
+        upd["approved_by"] = ""
+    await db.social_posts.update_one({"id": pid}, {"$set": upd})
+    await _social_save_status(pid)
+    await write_audit(user["name"], "social_post_cancel", "social_posts", pid, {"platforms": stopped})
+    return _social_public(await _social_get(pid))
+
+
+@api.post("/marketing/posts/{pid}/retry/{platform}")
+async def retry_social_post(pid: str, platform: str, user=Depends(require_roles("admin"))):
+    doc = await _social_get(pid)
+    t = (doc.get("targets") or {}).get(platform)
+    if not t or t.get("status") != "failed":
+        raise HTTPException(409, "Only a platform that failed can be tried again.")
+    await db.social_posts.update_one({"id": pid}, {"$set": {
+        f"targets.{platform}.status": "scheduled", f"targets.{platform}.scheduled_for": now_iso(),
+        f"targets.{platform}.error": "", f"targets.{platform}.attempts": 0, f"targets.{platform}.resume": None,
+        "updated_at": now_iso()}})
+    await _social_save_status(pid)
+    await write_audit(user["name"], "social_post_retry", "social_posts", pid, {"platform": platform})
+    asyncio.create_task(_social_run_due())
+    return _social_public(await _social_get(pid))
+
+
+# ---------------- The posting loop ----------------
+
+_social_run_lock = asyncio.Lock()
+
+
+async def _social_publish_one(doc: Dict[str, Any], platform: str, st: Dict[str, Any]):
+    t = doc["targets"][platform]
+    media = [m for m in doc.get("media", []) if not m.get("removed")]
+    media_urls = [{"url": _social_media_url(m), "mime": m.get("mime", "")} for m in media]
+    kind = doc.get("kind") or _social_kind(media)
+    caps = doc.get("captions") or {}
+    route = t.get("route") or st["routes"][platform]
+    resume = t.get("resume") or None
+    attempts = int(t.get("attempts") or 0) + 1
+    base = f"targets.{platform}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=30)) as cl:
+            if route == "meta":
+                env = await _meta_env()
+                ids = await _mm.resolve_ids(cl, env)
+                if platform == "instagram":
+                    res = await _sp.meta_publish_instagram(cl, ids["ig_user_id"], ids["page_token"], kind, media_urls,
+                                                           _sp.caption_for(platform, caps), resume)
+                else:
+                    res = await _sp.meta_publish_facebook(cl, ids["page_id"], ids["page_token"], kind, media_urls,
+                                                          _sp.caption_for(platform, caps), doc.get("title", ""))
+            else:
+                res = await _sp.windsor_publish(cl, st["windsor_key"], platform, st["accounts"].get(platform, ""), kind,
+                                                media_urls, caps, doc.get("title", ""), resume, st["ai_label"])
+        await db.social_posts.update_one({"id": doc["id"]}, {"$set": {
+            f"{base}.status": "published", f"{base}.post_id": res.get("post_id", ""), f"{base}.url": res.get("url", ""),
+            f"{base}.published_at": now_iso(), f"{base}.error": "", f"{base}.attempts": attempts,
+            f"{base}.resume": None, f"{base}.lease_until": ""}})
+        await write_audit("system", "social_post_published", "social_posts", doc["id"],
+                          {"platform": platform, "post_id": res.get("post_id", "")})
+    except _sp.StillProcessing as e:
+        if attempts >= 20:
+            await db.social_posts.update_one({"id": doc["id"]}, {"$set": {
+                f"{base}.status": "failed", f"{base}.error": f"{e} for over an hour. Check the platform before trying again.",
+                f"{base}.attempts": attempts, f"{base}.lease_until": ""}})
+        else:
+            await db.social_posts.update_one({"id": doc["id"]}, {"$set": {
+                f"{base}.status": "processing", f"{base}.resume": e.resume, f"{base}.attempts": attempts,
+                f"{base}.scheduled_for": (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat(),
+                f"{base}.error": str(e), f"{base}.lease_until": ""}})
+    except Exception as e:
+        msg = str(e) if isinstance(e, (_sp.PublishError, _mm.GraphError)) else "Something went wrong while posting."
+        if not isinstance(e, (_sp.PublishError, _mm.GraphError)):
+            logging.exception("social publish %s %s failed", doc.get("id"), platform)
+        await db.social_posts.update_one({"id": doc["id"]}, {"$set": {
+            f"{base}.status": "failed", f"{base}.error": msg[:400], f"{base}.attempts": attempts, f"{base}.lease_until": ""}})
+    await _social_save_status(doc["id"])
+
+
+async def _social_run_due():
+    """Post every platform whose time has come. Each platform is claimed with one atomic update,
+    so two server processes (or two loop turns) can never post the same thing twice."""
+    if _social_run_lock.locked():
+        return
+    async with _social_run_lock:
+        now = datetime.now(timezone.utc)
+        st = await _social_settings()
+        # A claim that never finished (the server restarted mid-post) is not retried blindly: the
+        # post may already be live. It is marked failed with a note to check the platform first.
+        for p in _sp.PLATFORMS:
+            async for d in db.social_posts.find({f"targets.{p}.status": "publishing",
+                                                 f"targets.{p}.lease_until": {"$lt": now.isoformat()}}, {"_id": 0, "id": 1}):
+                await db.social_posts.update_one({"id": d["id"], f"targets.{p}.status": "publishing"}, {"$set": {
+                    f"targets.{p}.status": "failed",
+                    f"targets.{p}.error": "Posting was interrupted. Check the platform to see whether it went out before trying again."}})
+                await _social_save_status(d["id"])
+        for p in _sp.PLATFORMS:
+            cursor = db.social_posts.find({f"targets.{p}.status": {"$in": ["scheduled", "processing"]},
+                                           f"targets.{p}.scheduled_for": {"$lte": now.isoformat()}}, {"_id": 0, "id": 1})
+            async for d in cursor:
+                claimed = await db.social_posts.find_one_and_update(
+                    {"id": d["id"], f"targets.{p}.status": {"$in": ["scheduled", "processing"]},
+                     f"targets.{p}.scheduled_for": {"$lte": now.isoformat()}},
+                    {"$set": {f"targets.{p}.status": "publishing",
+                              f"targets.{p}.lease_until": (now + timedelta(minutes=20)).isoformat()}},
+                    return_document=True)
+                if claimed is not None:
+                    claimed.pop("_id", None)
+                    await _social_publish_one(claimed, p, st)
+
+
+async def _social_refresh_metrics(days: int = 60) -> Dict[str, Any]:
+    """Read views, likes, comments, shares and saves back for every post published in the last
+    `days` days. Meta posts are read one by one; LinkedIn and YouTube in one Windsor read each."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    st = await _social_settings()
+    posts = await db.social_posts.find({"approved_at": {"$gte": since}}, {"_id": 0}).to_list(1000)
+    counts = {"updated": 0, "errors": []}
+    tables: Dict[str, Dict[str, Dict[str, float]]] = {}
+    async with httpx.AsyncClient(timeout=60) as cl:
+        if st["windsor_key"]:
+            want = {p for d in posts for p, t in (d.get("targets") or {}).items()
+                    if t.get("status") == "published" and t.get("route") == "windsor" and p in ("linkedin", "youtube")}
+            # The Windsor trial reads 30 days back at most; a paid plan reads further.
+            for p in want:
+                fields = _sp.LINKEDIN_FIELDS if p == "linkedin" else _sp.YOUTUBE_FIELDS
+                for preset in ("last_90d", "last_30d"):
+                    try:
+                        rows = await _sp.windsor_read(cl, st["windsor_key"], p, fields, preset)
+                        tables[p] = _sp.linkedin_metrics(rows) if p == "linkedin" else _sp.youtube_metrics(rows)
+                        break
+                    except _sp.PublishError as e:
+                        if preset == "last_30d":
+                            counts["errors"].append(f"{_sp.PLATFORM_LABEL[p]}: {e}")
+        env = await _meta_env()
+        ids: Dict[str, str] = {}
+        if _meta_connected(env):
+            try:
+                ids = await _mm.resolve_ids(cl, env)
+            except _mm.GraphError as e:
+                counts["errors"].append(f"Meta: {e}")
+        for d in posts:
+            upd: Dict[str, Any] = {}
+            for p, t in (d.get("targets") or {}).items():
+                if t.get("status") != "published" or not t.get("post_id"):
+                    continue
+                m = None
+                if t.get("route") == "meta" and ids.get("page_token"):
+                    m = await _sp.meta_post_metrics(cl, p, t["post_id"], ids["page_token"])
+                elif p in tables:
+                    m = _sp.match_metrics(p, t["post_id"], tables[p])
+                if m:
+                    upd[f"targets.{p}.metrics"] = m
+                    upd[f"targets.{p}.metrics_at"] = now_iso()
+            if upd:
+                await db.social_posts.update_one({"id": d["id"]}, {"$set": upd})
+                counts["updated"] += 1
+    await db.settings.update_one({"_id": "social_metrics_state"}, {"$set": {"at": now_iso(), "errors": counts["errors"]}}, upsert=True)
+    return counts
+
+
+async def _social_cleanup_media():
+    """Delete the stored files of posts that went out everywhere more than SOCIAL_KEEP_MEDIA_DAYS
+    ago. Each platform keeps its own copy; this only frees the ERP's database."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=SOCIAL_KEEP_MEDIA_DAYS)).isoformat()
+    async for d in db.social_posts.find({"status": "published", "updated_at": {"$lt": cutoff},
+                                         "media": {"$elemMatch": {"removed": {"$ne": True}}}}, {"_id": 0}):
+        media = []
+        for m in d.get("media", []):
+            if not m.get("removed"):
+                await _social_drop_file(m)
+            media.append({**m, "removed": True})
+        await db.social_posts.update_one({"id": d["id"]}, {"$set": {"media": media}})
+
+
+async def _social_loop():
+    await asyncio.sleep(20)
+    last_metrics = last_cleanup = 0.0
+    while True:
+        try:
+            await _social_run_due()
+            t = asyncio.get_running_loop().time()
+            if t - last_metrics > SOCIAL_METRICS_HOURS * 3600:
+                last_metrics = t
+                await _social_refresh_metrics()
+            if t - last_cleanup > 12 * 3600:
+                last_cleanup = t
+                await _social_cleanup_media()
+        except Exception as e:
+            logging.warning("social loop error: %s", e)
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def _start_social_loop():
+    try:
+        await db.social_posts.create_index("id", unique=True)
+        await db.social_posts.create_index("created_at")
+        await db.social_posts.create_index("media.file_id")
+    except Exception as e:
+        logging.warning("social_posts index failed: %s", e)
+    asyncio.create_task(_social_loop())
+
+
+@api.post("/marketing/posts/refresh-metrics")
+async def refresh_social_metrics(user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    return await _social_refresh_metrics()
+
+
+@api.get("/marketing/posts-summary")
+async def social_posts_summary(days: int = 28, user=Depends(get_current_user)):
+    """Results of the posts made from the ERP, for the Marketing dashboard."""
+    days = max(7, min(int(days or 28), 90))
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    posts = await db.social_posts.find({"approved_at": {"$gte": since}}, {"_id": 0}).sort("approved_at", -1).to_list(500)
+    per: Dict[str, Dict[str, float]] = {p: {"posts": 0, "views": 0, "likes": 0, "comments": 0, "shares": 0, "saves": 0}
+                                        for p in _sp.PLATFORMS}
+    rows = []
+    for d in posts:
+        targets = d.get("targets") or {}
+        line = {"id": d["id"], "title": d.get("title"), "kind": d.get("kind"), "approved_at": d.get("approved_at"),
+                "status": _sp.overall_status(d), "platforms": {}}
+        total = 0.0
+        for p, t in targets.items():
+            if not t.get("enabled") or t.get("status") in (None, "", "draft"):
+                continue
+            m = t.get("metrics") or {}
+            line["platforms"][p] = {"status": t.get("status"), "url": t.get("url", ""), "metrics": m,
+                                    "published_at": t.get("published_at", ""), "error": t.get("error", "")}
+            if t.get("status") == "published":
+                per[p]["posts"] += 1
+                for k in ("views", "likes", "comments", "shares", "saves"):
+                    per[p][k] += m.get(k, 0) or 0
+                total += _sp.engagement(m)
+        line["engagement"] = total
+        rows.append(line)
+    state = await get_setting("social_metrics_state") or {}
+    top = sorted([r for r in rows if r["engagement"] > 0], key=lambda r: r["engagement"], reverse=True)[:5]
+    return {"days": days, "platforms": per, "posts": rows[:20], "top": top, "labels": _sp.PLATFORM_LABEL,
+            "metrics_at": state.get("at", ""), "metrics_errors": state.get("errors", [])}
+# ==================== End Marketing: social posts ====================
+
+
 # ---------------- App config ----------------
 app.include_router(api)
 app.add_middleware(
