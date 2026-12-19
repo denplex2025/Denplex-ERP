@@ -365,7 +365,7 @@ export default function EmailDocs() {
             <tbody>{rows.map((r) => <PoRow key={r.id} row={r} customers={custList} onDone={load} />)}</tbody>
           </table>
         ) : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead><tr><Th>Date</Th><Th>From</Th><Th className="text-right">Amount</Th><Th>How</Th><Th>Invoices</Th><Th></Th></tr></thead>
             <tbody>{rows.map((r) => <PayRow key={r.id} row={r} onRecord={setRecording} onDone={load} />)}</tbody>
           </table>

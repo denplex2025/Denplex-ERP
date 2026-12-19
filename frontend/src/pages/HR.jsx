@@ -48,7 +48,7 @@ export default function HR() {
     <div data-testid="hr-page">
       <PageHeader overline="HR" title="Employees & Attendance" subtitle="Maintain your workforce roster and daily attendance. Can connect to external HR software via exports later." />
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="rounded-sm bg-slate-100 mb-4">
+        <TabsList className="mb-4">
           <TabsTrigger value="emp" className="rounded-sm" data-testid="tab-employees">Employees</TabsTrigger>
           <TabsTrigger value="att" className="rounded-sm" data-testid="tab-attendance">Attendance</TabsTrigger>
         </TabsList>
@@ -59,7 +59,7 @@ export default function HR() {
           </div>
           <Card>
             {emps.length === 0 ? <Empty label="No employees yet." /> : (
-              <table className="w-full">
+              <table className="erp-stack w-full">
                 <thead><tr><Th>Code</Th><Th>Name</Th><Th>Designation</Th><Th>Dept</Th><Th>Phone</Th><Th>Salary</Th><Th>Status</Th><Th></Th></tr></thead>
                 <tbody>
                   {emps.map(e => (
@@ -89,7 +89,7 @@ export default function HR() {
           </div>
           <Card>
             {atts.length === 0 ? <Empty label="No attendance entries." /> : (
-              <table className="w-full">
+              <table className="erp-stack w-full">
                 <thead><tr><Th>Date</Th><Th>Employee</Th><Th>Status</Th><Th>Hours</Th><Th>Notes</Th><Th></Th></tr></thead>
                 <tbody>
                   {atts.map(a => (

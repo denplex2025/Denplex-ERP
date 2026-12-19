@@ -15,7 +15,15 @@ function FieldEditor({ field, value, onChange }) {
   const id = `f-${field.name}`;
   const common = { id, value: value ?? "", onChange: (e) => onChange(field.name, e.target.value), className: "rounded-sm border-slate-300" };
   if (field.type === "select") {
-    return (
+    // Stacked layout (phone/tablet, incl. Koshix portrait): bring the picked party into view.
+  const pick = (id) => {
+    setSelectedId(id);
+    if (!window.matchMedia("(min-width: 1024px)").matches) {
+      setTimeout(() => document.querySelector('[data-testid="party-detail-pane"]')?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+    }
+  };
+
+  return (
       <Select value={value ?? ""} onValueChange={(v) => onChange(field.name, v)}>
         <SelectTrigger className="rounded-sm border-slate-300"><SelectValue placeholder={field.label} /></SelectTrigger>
         <SelectContent>
@@ -118,7 +126,7 @@ export function PartyDualPane({ testid, overline, title, subtitle, endpoint, kin
               />
             </div>
           </div>
-          <div className="max-h-[70vh] overflow-y-auto">
+          <div className="max-h-[45dvh] lg:max-h-[70vh] overflow-y-auto">
             {loading ? (
               <div className="text-sm text-slate-500 py-8 text-center">Loading…</div>
             ) : filtered.length === 0 ? (
@@ -127,7 +135,7 @@ export function PartyDualPane({ testid, overline, title, subtitle, endpoint, kin
               filtered.map((row) => (
                 <div
                   key={row.id}
-                  onClick={() => setSelectedId(row.id)}
+                  onClick={() => pick(row.id)}
                   className={`px-3 py-2.5 border-b border-slate-100 cursor-pointer flex items-center justify-between gap-2 ${
                     selectedId === row.id ? "bg-red-50 border-l-2 border-l-red-600" : "hover:bg-slate-50"
                   }`}
@@ -151,7 +159,7 @@ export function PartyDualPane({ testid, overline, title, subtitle, endpoint, kin
           </div>
         </Card>
 
-        <Card className="p-5 min-h-[400px]">
+        <Card className="p-4 sm:p-5 min-h-[400px] scroll-mt-20" data-testid="party-detail-pane">
           <PartyLedgerPanel
             pid={selectedId}
             kind={kind}
@@ -169,7 +177,7 @@ export function PartyDualPane({ testid, overline, title, subtitle, endpoint, kin
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {fields.map((f) => (
               <div key={f.name} className={f.full ? "md:col-span-2" : ""}>
-                <Label className="text-xs uppercase tracking-wider text-slate-600">{f.label}{f.required && " *"}</Label>
+                <Label className="text-[13px] font-medium text-slate-700">{f.label}{f.required && " *"}</Label>
                 <div className="mt-1.5">
                   <FieldEditor field={f} value={form[f.name]} onChange={setField} />
                 </div>

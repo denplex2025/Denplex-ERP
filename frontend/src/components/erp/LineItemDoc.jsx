@@ -12,6 +12,7 @@ import { openWhatsAppForDoc } from "@/lib/whatsapp";
 import { StatusBadge } from "@/components/erp/CrudPage";
 import { Plus, Edit, Trash2, X, MessageCircle, FileDown, Mail, Eye, Download as DLIcon, Sparkles, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import PdfFrame from "@/components/erp/PdfFrame";
 
 /**
  * Generic document with line-items page (used for Quotations, POs, Invoices)
@@ -240,9 +241,9 @@ export default function LineItemDoc({
       <Card>
         {items.length === 0 ? <Empty label="No records yet." /> : (
           <div className="overflow-x-auto">
-            <table className="w-full">
+            <table className="w-full erp-stack">
               <thead><tr>
-                <Th>Code</Th><Th>{partyField}</Th><Th>Date</Th><Th>Total</Th><Th>Status</Th><Th className="text-right">Actions</Th>
+                <Th>Code</Th><Th>{partyField}</Th><Th>Date</Th><Th className="text-right">Total</Th><Th>Status</Th><Th className="text-right">Actions</Th>
               </tr></thead>
               <tbody>
                 {items.map(r => (
@@ -250,12 +251,12 @@ export default function LineItemDoc({
                     <Td><span className="font-mono-tech text-xs">{r.code}</span></Td>
                     <Td>{r[partyNameField]}</Td>
                     <Td>{fmtDate(r.date)}</Td>
-                    <Td className="font-mono-tech">{inr(r.total)}</Td>
+                    <Td className="font-mono-tech text-right">{inr(r.total)}</Td>
                     <Td><StatusBadge status={r.status} /></Td>
-                    <Td className="text-right whitespace-nowrap">
+                    <Td className="text-right whitespace-nowrap erp-actions">
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => previewPdf(r)} title="Preview PDF" data-testid={`row-preview-${r.id}`}><Eye className="h-4 w-4 text-slate-700" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => downloadPdf(r)} title="Download PDF" data-testid={`row-pdf-${r.id}`}><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                      <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(r)} title="Email via your mailbox" data-testid={`row-email-${r.id}`}><Mail className="h-4 w-4 text-red-600" /></Button>
+                      <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(r)} title="Email via your mailbox" data-testid={`row-email-${r.id}`}><Mail className="h-4 w-4 text-slate-700" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(r)} title={`Send on WhatsApp — opens the chat with ${partyField.toLowerCase()} and the details pre-filled`} data-testid={`row-whatsapp-${r.id}`}><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => openEdit(r)} data-testid={`row-edit-${r.id}`}><Edit className="h-4 w-4" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(r)} data-testid={`row-delete-${r.id}`}><Trash2 className="h-4 w-4 text-red-600" /></Button>
@@ -269,9 +270,9 @@ export default function LineItemDoc({
       </Card>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="rounded-sm max-w-4xl">
+        <DialogContent className="max-w-4xl">
           <DialogHeader><DialogTitle className="font-display">{editing ? "Edit" : "New"} {title.replace(/s$/, "")}</DialogTitle></DialogHeader>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Field label={`${partyField} *`}>
               <Select value={form[`${partyKey}_id`] || ""} onValueChange={onPartyChange}>
                 <SelectTrigger className="rounded-sm" data-testid="party-select"><SelectValue placeholder={`Select ${partyField}`} /></SelectTrigger>
@@ -309,8 +310,8 @@ export default function LineItemDoc({
               <Label className="text-xs uppercase tracking-wider text-slate-600">Line items</Label>
               <Button size="sm" variant="outline" className="rounded-sm" onClick={addLine} data-testid="add-line">+ Add line</Button>
             </div>
-            <div className="border border-slate-200">
-              <table className="w-full text-sm">
+            <div className="border border-slate-200 rounded-md overflow-x-auto">
+              <table className="w-full text-sm min-w-[560px]">
                 <thead><tr>
                   <Th>Description</Th>{isInvoice && <Th>HSN</Th>}<Th>Qty</Th><Th>Rate</Th><Th>GST%</Th><Th>Amount</Th><Th></Th>
                 </tr></thead>
@@ -329,7 +330,7 @@ export default function LineItemDoc({
                 </tbody>
               </table>
             </div>
-            <div className="flex justify-end gap-8 mt-3 text-sm">
+            <div className="flex flex-wrap justify-end gap-x-8 gap-y-1 mt-3 text-sm">
               <div className="text-slate-600">Subtotal: <span className="font-mono-tech text-slate-900">{inr(subtotal)}</span></div>
               <div className="text-slate-600">GST: <span className="font-mono-tech text-slate-900">{inr(gstTotal)}</span></div>
               <div className="font-semibold">Total: <span className="font-mono-tech">{inr(subtotal + gstTotal)}</span></div>
@@ -351,17 +352,18 @@ export default function LineItemDoc({
       <Dialog open={previewOpen} onOpenChange={(v)=>{ if (!v) closePreview(); }}>
         <DialogContent className="rounded-sm max-w-5xl p-0 overflow-hidden" data-testid="pdf-preview-dialog">
           <DialogHeader className="px-5 py-3 border-b border-slate-200">
-            <DialogTitle className="font-display flex items-center justify-between pr-9">
-              <span className="truncate">{previewRow?.code} — PDF Preview</span>
-              <span className="flex gap-2 shrink-0">
+            <DialogTitle className="font-display flex flex-wrap items-center justify-between gap-2 pr-9">
+              <span className="truncate">{previewRow?.code} — PDF preview</span>
+              <span className="flex flex-wrap gap-2 shrink-0">
+                {previewUrl && <Button size="sm" variant="outline" className="rounded-sm" asChild><a href={previewUrl} target="_blank" rel="noreferrer" data-testid="preview-open"><Eye className="h-4 w-4" /> Open</a></Button>}
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && downloadPdf(previewRow)} data-testid="preview-download"><DLIcon className="h-4 w-4 mr-1" /> Download</Button>
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailDoc(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
               </span>
             </DialogTitle>
           </DialogHeader>
-          <div className="bg-slate-100 h-[78vh]">
+          <div className="bg-slate-100 h-[70dvh] sm:h-[78vh]">
             {previewUrl ? (
-              <iframe title="pdf-preview" src={previewUrl} className="w-full h-full border-0" data-testid="pdf-preview-iframe" />
+              <PdfFrame src={previewUrl} label={previewRow?.code} testid="pdf-preview-iframe" />
             ) : (
               <div className="flex items-center justify-center h-full text-slate-500 text-sm">Loading...</div>
             )}
@@ -374,7 +376,7 @@ export default function LineItemDoc({
         <DialogContent className="rounded-sm sm:max-w-lg">
           <DialogHeader><DialogTitle className="font-display flex items-center gap-2"><Sparkles className="w-5 h-5 text-red-600" /> AI Quote from Drawing</DialogTitle></DialogHeader>
           <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Field label="Customer">
                 <Select value={aiForm.customer_id || ""} onValueChange={v => setAiForm(p => ({ ...p, customer_id: v }))}>
                   <SelectTrigger className="rounded-sm"><SelectValue placeholder="Select" /></SelectTrigger>
@@ -428,5 +430,5 @@ export default function LineItemDoc({
 }
 
 const Field = ({ label, children }) => (
-  <div><Label className="text-xs uppercase tracking-wider text-slate-600">{label}</Label><div className="mt-1.5">{children}</div></div>
+  <div><Label className="text-[13px] font-medium text-slate-700">{label}</Label><div className="mt-1.5">{children}</div></div>
 );

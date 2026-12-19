@@ -199,7 +199,7 @@ export default function MaterialStates() {
       </div>
 
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="rounded-sm bg-slate-100">
+        <TabsList>
           <TabsTrigger value="stock" className="rounded-sm">Stock View</TabsTrigger>
           <TabsTrigger value="movements" className="rounded-sm">Movements</TabsTrigger>
           <TabsTrigger value="manage" className="rounded-sm">Manage States</TabsTrigger>

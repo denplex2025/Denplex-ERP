@@ -64,7 +64,7 @@ export default function BankCash() {
       </div>
       <p className="text-sm text-slate-500 mb-4">Your bank and cash accounts with live balances from receipts and payments, plus a cheque register.</p>
 
-      <div className="flex gap-1 border-b border-slate-200 mb-4">
+      <div className="flex gap-1 border-b border-slate-200 mb-4 overflow-x-auto no-scrollbar [&>button]:shrink-0 [&>button]:whitespace-nowrap" role="tablist">
         {[["accounts", "Accounts"], ["cheques", `Cheque Register (${cheques.length})`], ["statements", `Statements (${stmts.length})`]].map(([k, l]) => (
           <button key={k} onClick={() => setTab(k)} className={`px-4 py-2 text-sm font-medium -mb-px border-b-2 ${tab === k ? "border-red-600 text-red-600" : "border-transparent text-slate-500 hover:text-slate-700"}`}>{l}</button>
         ))}
@@ -584,7 +584,7 @@ function ReconcileView({ id, onBack }) {
   return (
     <div className="pb-10">
       <button onClick={onBack} className="flex items-center gap-1 text-sm text-slate-500 hover:text-slate-800 mb-3"><ChevronLeft className="h-4 w-4" /> Back to statements</button>
-      <div className="flex items-start justify-between gap-4 mb-1">
+      <div className="flex flex-wrap items-start justify-between gap-3 mb-1">
         <div>
           <h1 className="text-xl font-bold font-display">{s.account_name} — Reconcile</h1>
           <div className="text-sm text-slate-500">{s.period_from} → {s.period_to} · {s.row_count} rows</div>

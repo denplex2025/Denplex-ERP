@@ -32,7 +32,7 @@ export default function FloatingActions() {
   const handleClick = (to) => { setOpen(false); navigate(to); };
 
   return (
-    <div ref={ref} style={dragStyle} className="fixed z-50 flex flex-col items-end gap-2">
+    <div ref={ref} style={dragStyle} data-erp-float className="fixed z-50 flex flex-col items-end gap-2">
       {open && (
         <div className="flex flex-col items-end gap-2 mb-1">
           {ACTIONS.map((a) => {

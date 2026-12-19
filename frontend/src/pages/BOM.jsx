@@ -323,19 +323,19 @@ export default function BOMPage() {
           </div>
           <div className="space-y-2 mt-2">
             {(form.lines || []).map((l, i) => (
-              <div key={i} className="grid grid-cols-12 gap-1 items-start border border-slate-200 rounded-sm p-2">
-                <div className="col-span-5">
+              <div key={i} className="grid grid-cols-6 sm:grid-cols-12 gap-1 items-start border border-slate-200 rounded-sm p-2">
+                <div className="col-span-6 sm:col-span-5">
                   <Select value={l.component_part_id || ""} onValueChange={v => setLinePart(i, v)}>
                     <SelectTrigger className="rounded-sm text-sm h-8"><SelectValue placeholder="Select part" /></SelectTrigger>
                     <SelectContent>{parts.filter(p => p.is_active !== false).map(p => <SelectItem key={p.id} value={p.id}>{p.part_number} · {p.name}</SelectItem>)}</SelectContent>
                   </Select>
                 </div>
-                <div className="col-span-1"><Input type="number" step="0.01" value={l.qty || ""} onChange={e => setLine(i, "qty", e.target.value)} placeholder="Qty" className="rounded-sm text-sm h-8 font-mono-tech" /></div>
-                <div className="col-span-1"><Input value={l.uom || "Nos"} onChange={e => setLine(i, "uom", e.target.value)} placeholder="Unit" className="rounded-sm text-sm h-8" /></div>
-                <div className="col-span-1"><Input type="number" step="0.1" value={l.scrap_factor_pct || ""} onChange={e => setLine(i, "scrap_factor_pct", e.target.value)} placeholder="Scrap%" className="rounded-sm text-sm h-8" title="Extra material allowance %" /></div>
-                <div className="col-span-2 flex items-center">{sourcingBadge(l.sourcing)}</div>
-                <div className="col-span-1"><Input value={l.notes || ""} onChange={e => setLine(i, "notes", e.target.value)} placeholder="Note" className="rounded-sm text-sm h-8" /></div>
-                <div className="col-span-1 flex"><Button size="icon" variant="ghost" className="h-8 w-8 text-red-600" onClick={() => removeLine(i)}><Trash2 className="h-3.5 w-3.5" /></Button></div>
+                <div className="col-span-2 sm:col-span-1"><Input type="number" step="0.01" value={l.qty || ""} onChange={e => setLine(i, "qty", e.target.value)} placeholder="Qty" className="rounded-sm text-sm h-8 font-mono-tech" /></div>
+                <div className="col-span-2 sm:col-span-1"><Input value={l.uom || "Nos"} onChange={e => setLine(i, "uom", e.target.value)} placeholder="Unit" className="rounded-sm text-sm h-8" /></div>
+                <div className="col-span-2 sm:col-span-1"><Input type="number" step="0.1" value={l.scrap_factor_pct || ""} onChange={e => setLine(i, "scrap_factor_pct", e.target.value)} placeholder="Scrap%" className="rounded-sm text-sm h-8" title="Extra material allowance %" /></div>
+                <div className="col-span-2 sm:col-span-2 flex items-center">{sourcingBadge(l.sourcing)}</div>
+                <div className="col-span-2 sm:col-span-1"><Input value={l.notes || ""} onChange={e => setLine(i, "notes", e.target.value)} placeholder="Note" className="rounded-sm text-sm h-8" /></div>
+                <div className="col-span-2 sm:col-span-1 flex"><Button size="icon" variant="ghost" className="h-8 w-8 text-red-600" onClick={() => removeLine(i)}><Trash2 className="h-3.5 w-3.5" /></Button></div>
               </div>
             ))}
             {form.lines?.length === 0 && <div className="text-xs text-slate-500 italic">No components yet. Click + Add Line.</div>}

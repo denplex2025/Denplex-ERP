@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Eye, FileDown, Search, Tag } from "lucide-react";
 import { toast } from "sonner";
+import PdfFrame from "@/components/erp/PdfFrame";
 
 const TYPE_CFG = {
   "vendor-bills":      { title: "Purchase Bills",     overline: "Purchases",     endpoint: "/vendor-bills",       party: "supplier_name", icon: "Purchase Bill" },
@@ -46,6 +47,10 @@ export default function DocList() {
       const resp = await api.get(`${cfg.endpoint}/${r.id}/pdf`, { responseType: "blob" });
       if (preview) URL.revokeObjectURL(preview);
       setPreview(URL.createObjectURL(resp.data));
+      // Stacked layout (phone/tablet): the preview sits under the list, so bring it into view.
+      if (!window.matchMedia("(min-width: 1024px)").matches) {
+        setTimeout(() => document.querySelector(`[data-testid="preview-pane-${kind}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+      }
     } catch (e) { toast.error("PDF failed"); }
   };
   const download_pdf = async (r) => {
@@ -63,7 +68,7 @@ export default function DocList() {
     <div data-testid={`doclist-${kind}`}>
       <PageHeader overline={cfg.overline} title={cfg.title} subtitle={`${rows.length} record${rows.length === 1 ? "" : "s"}`} />
       <Card className="p-4 mb-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Search className="h-4 w-4 text-slate-400" />
           <Input value={q} onChange={(e)=>setQ(e.target.value)} placeholder="Search by code or party…" className="rounded-sm max-w-sm" data-testid={`search-${kind}`} />
           <span className="text-xs text-slate-500 ml-2">Showing {filtered.length}</span>
@@ -77,9 +82,9 @@ export default function DocList() {
             <div className="p-6 text-sm text-slate-500 text-center">No records.</div>
           ) : (
             <div className="max-h-[75vh] overflow-y-auto">
-              <table className="w-full text-sm">
+              <table className="w-full text-sm erp-stack">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
-                  <tr className="text-left text-xs uppercase tracking-wider text-slate-600">
+                  <tr className="text-left text-[12.5px] text-slate-600">
                     <th className="px-3 py-2">Code</th>
                     <th className="px-3 py-2">Date</th>
                     <th className="px-3 py-2">Party</th>
@@ -94,7 +99,7 @@ export default function DocList() {
                       <td className="px-3 py-2 text-xs text-slate-600">{(r.date || "").slice(0, 10)}</td>
                       <td className="px-3 py-2 truncate max-w-[260px]">{r[cfg.party] || "—"}</td>
                       <td className="px-3 py-2 text-right font-mono-tech">{Number(r.total || 0).toLocaleString("en-IN")}</td>
-                      <td className="px-3 py-2 text-right whitespace-nowrap">
+                      <td className="px-3 py-2 text-right whitespace-nowrap erp-actions">
                         <Button size="icon" variant="ghost" className="h-7 w-7" onClick={()=>preview_pdf(r)} title="Preview"><Eye className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-7 w-7" onClick={()=>download_pdf(r)} title="Download"><FileDown className="h-4 w-4 text-slate-700" /></Button>
                       </td>
@@ -108,13 +113,13 @@ export default function DocList() {
             </div>
           )}
         </Card>
-        <Card className="p-2 lg:col-span-2 bg-slate-50">
+        <Card className={`p-2 lg:col-span-2 bg-slate-50 ${preview ? "" : "hidden lg:block"}`} data-testid={`preview-pane-${kind}`}>
           <div className="flex items-center justify-between px-2 py-1">
-            <span className="text-xs uppercase tracking-wider text-slate-600">Preview</span>
+            <span className="text-[13px] font-semibold text-slate-700">Preview</span>
             {preview && <a href={preview} target="_blank" rel="noreferrer" className="text-xs text-red-600 underline">Open</a>}
           </div>
           {preview ? (
-            <iframe title="doc-preview" src={preview} className="w-full h-[72vh] bg-white border border-slate-200" data-testid={`preview-iframe-${kind}`} />
+            <div className="h-[60dvh] sm:h-[72vh]"><PdfFrame src={preview} title="doc-preview" className="w-full h-full bg-white border border-slate-200" testid={`preview-iframe-${kind}`} /></div>
           ) : (
             <div className="h-[72vh] grid place-items-center text-xs text-slate-500 border border-dashed border-slate-300 m-1">
               <div className="text-center"><Tag className="h-6 w-6 text-slate-400 mx-auto mb-2" />Click the eye icon on any row to preview.</div>

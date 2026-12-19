@@ -202,13 +202,13 @@ export default function RoutingPanel({ wo, onClose }) {
           </table>
         </div>
 
-        <form onSubmit={addOp} className="grid grid-cols-12 gap-2 items-end pt-1">
-          <div className="col-span-4">
+        <form onSubmit={addOp} className="grid grid-cols-6 sm:grid-cols-12 gap-2 items-end pt-1">
+          <div className="col-span-6 sm:col-span-4">
             <label className="text-[11px] uppercase tracking-wider text-slate-500">Operation *</label>
             <Input value={form.operation} onChange={(e) => change("operation", e.target.value)}
               placeholder="e.g. CNC Turning" />
           </div>
-          <div className="col-span-3">
+          <div className="col-span-6 sm:col-span-3">
             <label className="text-[11px] uppercase tracking-wider text-slate-500">Machine</label>
             <Input list="rp-machine-list" value={form.machine}
               onChange={(e) => change("machine", e.target.value)} placeholder="LMW / VMC-1" />
@@ -218,17 +218,17 @@ export default function RoutingPanel({ wo, onClose }) {
               ))}
             </datalist>
           </div>
-          <div className="col-span-2">
+          <div className="col-span-3 sm:col-span-2">
             <label className="text-[11px] uppercase tracking-wider text-slate-500">Operator</label>
             <Input value={form.operator} onChange={(e) => change("operator", e.target.value)}
               placeholder="Ravi" />
           </div>
-          <div className="col-span-2">
+          <div className="col-span-3 sm:col-span-2">
             <label className="text-[11px] uppercase tracking-wider text-slate-500">Plan (min)</label>
             <Input type="number" min="0" value={form.planned_minutes}
               onChange={(e) => change("planned_minutes", e.target.value)} placeholder="15" />
           </div>
-          <div className="col-span-1">
+          <div className="col-span-3 sm:col-span-1">
             <Button type="submit" disabled={saving} size="icon"
               className="bg-red-600 hover:bg-red-700 text-white h-10 w-full" title="Add operation">
               <Plus className="h-4 w-4" />

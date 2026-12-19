@@ -49,7 +49,7 @@ export default function TrialRequests() {
     <div data-testid="trial-requests-page">
       <PageHeader overline="Customer Onboarding" title="Trial Requests" subtitle="Verify each request, approve to auto-create a 1-month trial account with view + create access only." />
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="rounded-sm bg-slate-100 mb-4">
+        <TabsList className="mb-4">
           <TabsTrigger value="pending" className="rounded-sm" data-testid="tab-pending">Pending</TabsTrigger>
           <TabsTrigger value="approved" className="rounded-sm" data-testid="tab-approved">Approved</TabsTrigger>
           <TabsTrigger value="rejected" className="rounded-sm" data-testid="tab-rejected">Rejected</TabsTrigger>
@@ -58,7 +58,7 @@ export default function TrialRequests() {
         <TabsContent value={tab}>
           <Card>
             {rows.length === 0 ? <Empty label={`No ${tab} requests.`} /> : (
-              <table className="w-full">
+              <table className="erp-stack w-full">
                 <thead>
                   <tr><Th>Requested</Th><Th>Name</Th><Th>Company</Th><Th>Contact</Th><Th>GSTIN</Th><Th>Purpose</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr>
                 </thead>

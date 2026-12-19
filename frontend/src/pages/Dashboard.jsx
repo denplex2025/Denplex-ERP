@@ -12,6 +12,7 @@ import {
 } from "recharts";
 import { LiveWorkflowBar } from "@/components/erp/WorkflowBar";
 import StatusBadge from "@/components/erp/StatusBadge";
+import { PageHeader } from "@/components/erp/Primitives";
 
 const fmtINR = (n) =>
   new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(n || 0);
@@ -139,7 +140,12 @@ export default function Dashboard() {
     : [];
 
   return (
-    <div className="space-y-6 p-2 md:p-4">
+    <div className="space-y-6">
+      <PageHeader
+        overline={new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+        title="Dashboard"
+        subtitle="Shop floor, money in and out, and what needs attention today."
+      />
       <LiveWorkflowBar />
 
       <div>

@@ -50,7 +50,7 @@ export default function Aria() {
           onPointerDown={onPointerDown}
           style={dragStyle}
           aria-label="Open ARIA assistant — drag to reposition"
-          className="fixed z-40 flex items-center gap-2 rounded-full bg-red-600 hover:bg-red-700 text-white shadow-lg pl-3 pr-4 py-3 transition-colors cursor-grab active:cursor-grabbing touch-none select-none">
+          data-erp-float className="fixed z-40 flex items-center gap-2 rounded-full bg-red-600 hover:bg-red-700 text-white shadow-lg pl-3 pr-4 py-3 transition-colors cursor-grab active:cursor-grabbing touch-none select-none">
           <Sparkles className="h-5 w-5" />
           <span className="font-semibold text-sm">ARIA</span>
         </button>

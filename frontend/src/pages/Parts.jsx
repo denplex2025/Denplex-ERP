@@ -167,7 +167,7 @@ export default function Parts() {
 
       <Card>
         {rows.length === 0 ? <Empty label="No parts yet. Add your first part to start." /> : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead><tr><Th>Part #</Th><Th>Name</Th><Th>Customer</Th><Th>Material</Th><Th>Source</Th><Th>Rev</Th><Th>Cycle</Th><Th>Wt (kg)</Th><Th>Status</Th><Th></Th></tr></thead>
             <tbody>
               {rows.map(p => (

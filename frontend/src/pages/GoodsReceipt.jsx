@@ -132,7 +132,7 @@ export default function GoodsReceipt() {
         }
       />
 
-      <div className="flex items-center gap-1 mb-4 border-b border-slate-200">
+      <div className="flex items-center gap-1 mb-4 border-b border-slate-200 overflow-x-auto no-scrollbar [&>button]:shrink-0 [&>button]:whitespace-nowrap" role="tablist">
         <button
           onClick={() => setTab("receipts")}
           className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px ${tab === "receipts" ? "border-red-600 text-red-700" : "border-transparent text-slate-500 hover:text-slate-700"}`}

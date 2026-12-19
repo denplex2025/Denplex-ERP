@@ -194,7 +194,7 @@ export default function JobWorkOut() {
         }
       />
 
-      <div className="flex gap-1 mb-4 border-b border-slate-200">
+      <div className="flex gap-1 mb-4 border-b border-slate-200 overflow-x-auto no-scrollbar [&>button]:shrink-0 [&>button]:whitespace-nowrap" role="tablist">
         {[["challans", "Challans", Hammer], ["outstanding", "Outstanding", PackageCheck]].map(([k, label, Icon]) => (
           <button
             key={k}

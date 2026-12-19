@@ -10,7 +10,7 @@ export default function AuditLog() {
       <PageHeader overline="Compliance" title="Audit Log" subtitle="Sensitive actions (sends, 2FA changes, integration imports) are recorded here." />
       <Card>
         {rows.length === 0 ? <Empty label="No audit events." /> : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead><tr><Th>Time</Th><Th>User</Th><Th>IP</Th><Th>Action</Th><Th>Entity</Th><Th>ID</Th><Th>Details</Th></tr></thead>
             <tbody>
               {rows.map(r => (

@@ -53,7 +53,7 @@ export default function Accounting() {
     <div data-testid="accounting-page">
       <PageHeader overline="Accounting" title="Accounting & GST" subtitle="GST input/output report and expense ledger. Restricted to Admin, Manager, Accountant, CA." />
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="rounded-sm bg-slate-100 mb-4">
+        <TabsList className="mb-4">
           <TabsTrigger value="gst" className="rounded-sm" data-testid="tab-gst">GST Report</TabsTrigger>
           <TabsTrigger value="expenses" className="rounded-sm" data-testid="tab-expenses">Expenses</TabsTrigger>
         </TabsList>

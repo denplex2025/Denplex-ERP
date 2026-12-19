@@ -48,7 +48,7 @@ export default function DocMasters() {
 
   return (
     <div className="pb-10 max-w-4xl">
-      <div className="flex items-center justify-between mb-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
         <div className="flex items-center gap-2">
           <FileText className="h-5 w-5 text-red-600" />
           <h1 className="text-xl font-bold font-display">Document Masters</h1>
