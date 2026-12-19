@@ -39,6 +39,7 @@ const HR = lazy(() => import("@/pages/HR"));
 const Marketing = lazy(() => import("@/pages/Marketing"));
 const MarketingDashboard = lazy(() => import("@/pages/MarketingDashboard"));
 const MarketingConnections = lazy(() => import("@/pages/MarketingConnections"));
+const MarketingPosts = lazy(() => import("@/pages/MarketingPosts"));
 const Settings = lazy(() => import("@/pages/Settings"));
 const Profile = lazy(() => import("@/pages/Profile"));
 const AuditLog = lazy(() => import("@/pages/AuditLog"));
@@ -174,6 +175,7 @@ function App() {
               <Route path="accounting" element={page(Accounting)} />
               <Route path="hr" element={page(HR)} />
               <Route path="marketing" element={page(MarketingDashboard)} />
+              <Route path="marketing/posts" element={page(MarketingPosts)} />
               <Route path="marketing/content" element={page(Marketing)} />
               <Route path="marketing/connections" element={page(MarketingConnections)} />
               <Route path="settings" element={page(Settings)} />
