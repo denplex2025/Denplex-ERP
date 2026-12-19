@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
+import { useLocation } from "react-router-dom";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { PageHeader, Card } from "@/components/erp/Primitives";
@@ -35,6 +36,12 @@ const DOC_INK_PRESETS = [
 
 export default function Settings() {
   const [tab, setTab] = useState(() => new URLSearchParams(window.location.search).get("tab") || "company");
+  const loc = useLocation();
+  // A link to another tab from inside this page (for example "Email Accounts" from a mailbox list).
+  useEffect(() => {
+    const t = new URLSearchParams(loc.search).get("tab");
+    if (t) setTab(t);
+  }, [loc.search]);
   const [currency, setCur] = useState(() => getCurrency().code);
   const [theme, setThm] = useState(() => getTheme());
   const [s, setS] = useState({});

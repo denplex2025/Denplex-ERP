@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { RefreshCw } from "lucide-react";
+import MailboxPicker from "@/components/erp/MailboxPicker";
 import LeadWhatsAppCard from "@/components/erp/LeadWhatsAppCard";
 
 // Settings > IndiaMART & TradeIndia. Each marketplace gets a key from its seller panel; the ERP
@@ -234,17 +235,12 @@ function SourceCard({ source, st, onChange }) {
 
 function EmailSourceCard({ st, onChange }) {
   const [accounts, setAccounts] = useState(null);
-  const [pick, setPick] = useState("");
   const [busy, setBusy] = useState("");
   const [editing, setEditing] = useState(false);
 
   useEffect(() => {
-    api.get("/email/accounts").then((r) => {
-      setAccounts(r.data || []);
-      const def = (r.data || []).find((a) => a.is_default) || (r.data || [])[0];
-      setPick(st?.account_id || def?.id || "");
-    }).catch(() => setAccounts([]));
-  }, [st?.account_id]);
+    api.get("/email/accounts").then((r) => setAccounts(r.data || [])).catch(() => setAccounts([]));
+  }, []);
 
   const announce = (test) => {
     if (!test) return;
@@ -253,12 +249,13 @@ function EmailSourceCard({ st, onChange }) {
     else toast.error(test.message || "Couldn't read that mailbox");
   };
 
-  const save = async () => {
-    if (!pick) { toast.error("Pick a mailbox first"); return; }
+  const save = async (ids) => {
+    if (!ids.length) { toast.error("Tick a mailbox first"); return; }
     setBusy("save");
     try {
-      const r = await api.put("/settings/marketplaces/indiamart_email", { account_id: pick });
-      onChange("indiamart_email", r.data.status); setEditing(false); announce(r.data.test);
+      const r = await api.put("/settings/marketplaces/indiamart_email", { account_ids: ids });
+      onChange("indiamart_email", r.data.status); setEditing(false);
+      if (r.data.test) announce(r.data.test); else toast.success("Saved");
     } catch (e) { toast.error(e?.response?.data?.detail || "Could not save"); }
     finally { setBusy(""); }
   };
@@ -282,7 +279,7 @@ function EmailSourceCard({ st, onChange }) {
   };
 
   const disconnect = async () => {
-    if (!window.confirm("Stop reading IndiaMART emails? Leads already added stay in Sales, Leads.")) return;
+    if (!window.confirm("Stop reading IndiaMART emails from every mailbox? Leads already added stay in Sales, Leads.")) return;
     setBusy("disconnect");
     try { const r = await api.post("/settings/marketplaces/indiamart_email/disconnect"); onChange("indiamart_email", r.data.status); }
     catch (e) { toast.error(e?.response?.data?.detail || "Could not disconnect"); }
@@ -299,10 +296,11 @@ function EmailSourceCard({ st, onChange }) {
             <h3 className="text-[15px] font-semibold text-slate-900">IndiaMART enquiry emails</h3>
             {st?.connected ? (
               <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> Reading {st.account_email}
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> Reading {(st.mailboxes || []).length > 1 ? `${st.mailboxes.length} mailboxes` : st.account_email}
               </span>
             ) : <span className="text-xs text-slate-500">Off</span>}
           </div>
+          {(st?.mailboxes || []).length > 1 ? <p className="text-xs text-slate-500 mt-1">{st.account_email}</p> : null}
           <p className="text-sm text-slate-600 mt-1">
             For plans without the Pull API. IndiaMART emails every enquiry and every buy lead you buy; the ERP reads those
             emails and adds the buyer, phone, product, quantity and city to Sales, Leads. Other IndiaMART mail is ignored,
@@ -317,7 +315,7 @@ function EmailSourceCard({ st, onChange }) {
                 <RefreshCw className={`h-4 w-4 mr-1.5 ${busy === "check" ? "animate-spin" : ""}`} /> Check now
               </Button>
               <Button variant="outline" className="rounded-sm" onClick={() => setEditing((v) => !v)} disabled={!!busy}>
-                {editing ? "Cancel" : "Change mailbox"}
+                {editing ? "Cancel" : "Add or remove mailboxes"}
               </Button>
               <Button variant="outline" className="rounded-sm text-red-700" onClick={disconnect} disabled={!!busy}>Turn off</Button>
             </div>
@@ -337,25 +335,14 @@ function EmailSourceCard({ st, onChange }) {
               <ol className="mt-2 space-y-1.5 list-decimal pl-5">
                 <li>For Gmail, make an app password: Google Account, Security, 2-Step Verification, App passwords.</li>
                 <li>Open the Email Accounts tab here, press Add account and use that app password.</li>
-                <li>Come back to this tab and pick the mailbox.</li>
+                <li>Come back to this tab and tick the mailbox. You can tick more than one.</li>
               </ol>
             </div>
           ) : (
-            <div className="flex flex-wrap items-end gap-3">
-              <Field label="Mailbox that gets IndiaMART's emails">
-                <select
-                  value={pick}
-                  onChange={(e) => setPick(e.target.value)}
-                  className="h-9 min-w-[16rem] rounded-sm border border-slate-300 bg-white px-2 text-sm"
-                  data-testid="ml-indiamart_email-account"
-                >
-                  {accounts.map((a) => <option key={a.id} value={a.id}>{a.email}</option>)}
-                </select>
-              </Field>
-              <Button onClick={save} disabled={!!busy || !pick} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="ml-indiamart_email-save">
-                {busy === "save" ? "Reading emails…" : "Read IndiaMART emails"}
-              </Button>
-            </div>
+            <MailboxPicker accounts={accounts} selected={st?.account_ids || []} status={st?.mailboxes || []}
+              onSave={save} busy={busy} title="Mailboxes that get IndiaMART's enquiry emails"
+              saveLabel={st?.connected ? "Save mailboxes" : "Read IndiaMART emails"} busyLabel="Reading emails…"
+              testid="ml-indiamart_email-accounts" />
           )}
         </div>
       ) : null}
