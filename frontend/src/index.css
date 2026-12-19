@@ -182,7 +182,8 @@ th::first-letter, label::first-letter { text-transform: uppercase; }
 
 /* 3. Icon spacing inside buttons comes from the button's gap only. */
 button > svg.lucide, a > svg.lucide { flex-shrink: 0; }
-button.inline-flex > svg.lucide { margin-left: 0 !important; margin-right: 0 !important; }
+/* Only where the control has its own gap; a control without one keeps the icon's margin. */
+:is(button, a)[class*="gap-"] > svg.lucide { margin-left: 0 !important; margin-right: 0 !important; }
 
 /* Keyboard focus that is visible on every control, in the theme colour. */
 [data-erp-content] :is(button, a, [role="tab"]):focus-visible {
