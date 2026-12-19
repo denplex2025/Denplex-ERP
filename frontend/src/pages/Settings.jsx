@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { CURRENCIES, money, getCurrency, setCurrency } from "@/lib/currency";
 import { THEMES, getTheme, setTheme, normalizeHex, readableOn, contrastOn } from "@/lib/theme";
 import { contrastWithWhite } from "@/lib/theme";
+import PdfFrame from "@/components/erp/PdfFrame";
 
 // A short palette for printed documents. Deliberately limited: these are inks that survive a
 // mono laser, not a design system. Anything else is still reachable through the colour picker.
@@ -163,7 +164,7 @@ export default function Settings() {
     <div data-testid="settings-page">
       <PageHeader overline="Administration" title="Settings & Integrations" subtitle="Connect email mailboxes (Gmail/Outlook/Yahoo), Twilio WhatsApp, IndiaMART and TradeIndia, customize your invoice template, and manage 2FA." />
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="rounded-sm bg-slate-100 mb-4 flex-wrap h-auto">
+        <TabsList className="mb-4">
           <TabsTrigger value="company" className="rounded-sm" data-testid="tab-company">Company</TabsTrigger>
           <TabsTrigger value="marketing" className="rounded-sm" data-testid="tab-marketing">Marketing Site</TabsTrigger>
           <TabsTrigger value="gdrive" className="rounded-sm" data-testid="tab-gdrive">Google Drive</TabsTrigger>
@@ -1069,9 +1070,9 @@ function InvoiceTemplatePanel() {
           {previewUrl && <a href={previewUrl} target="_blank" rel="noreferrer" className="text-xs text-red-600 underline">Open in new tab</a>}
         </div>
         {previewUrl ? (
-          <iframe title="invoice-preview" src={previewUrl} className="w-full h-[78vh] bg-white border border-slate-200" data-testid="template-preview-iframe" />
+          <div className="h-[60dvh] sm:h-[78vh]"><PdfFrame src={previewUrl} title="invoice-preview" label="invoice preview" className="w-full h-full bg-white border border-slate-200" testid="template-preview-iframe" /></div>
         ) : (
-          <div className="h-[78vh] grid place-items-center text-sm text-slate-500 border border-dashed border-slate-300">
+          <div className="h-[40dvh] sm:h-[78vh] grid place-items-center text-sm text-slate-500 border border-dashed border-slate-300">
             <div className="text-center">
               <FileText className="h-8 w-8 text-slate-400 mx-auto mb-2" />
               Click <strong>Preview</strong> to render the first {DOC_TYPES.find(d=>d.key===docType)?.label} with current settings.

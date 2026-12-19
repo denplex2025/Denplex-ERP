@@ -137,3 +137,112 @@ input.h-7, input.h-8, select.h-7, select.h-8 { height: 2.25rem !important; }
 /* Koshix (mobile app): sideways chip rows scroll without a visible bar. */
 .no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
+
+/* =============================================================================================
+   UI refresh (Dec 2026) — patterns borrowed from SAP Fiori, Odoo and Zoho, kept in this one block
+   so it is easy to read and easy to take back out.
+
+   1. Labels and column headings in sentence case. The all-caps, letter-spaced captions used on
+      almost every form were the strongest "template dashboard" signal in the app; Fiori, Odoo and
+      Zoho all use plain sentence-case labels. Only <label> and <th> are touched, because those
+      are always written in normal case in the source. Data-driven chips keep their own styling.
+   2. Every table can scroll sideways inside its own box, so a wide table never cuts off its last
+      columns (usually the action buttons) on a laptop with the sidebar open or in Koshix portrait.
+   3. Icons inside buttons sit on the button's own gap, so "icon + text" spacing is the same
+      everywhere instead of gap + mr-1 on some buttons and gap alone on others.
+   4. Phone card lists for tables marked .erp-stack (each cell gets its column name as a label).
+============================================================================================= */
+
+:root {
+  --erp-page: #F5F6F7;        /* page ground, Fiori Horizon's neutral grey */
+  --erp-line: #E2E5E9;        /* hairlines between rows and around cards */
+  --erp-head: #F7F8F9;        /* table header band */
+  --erp-ink-2: #475467;       /* secondary text */
+}
+
+/* 1. Sentence-case labels and headings */
+label.uppercase, th.uppercase, thead tr.uppercase th, thead.uppercase th,
+label .uppercase, th .uppercase {
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+}
+thead tr.uppercase, thead.uppercase { text-transform: none !important; letter-spacing: 0 !important; }
+table thead th { font-weight: 600; color: var(--erp-ink-2); }
+th::first-letter, label::first-letter { text-transform: uppercase; }
+
+/* 2. Tables never get cut off: whatever box holds a table scrolls sideways when it must. */
+[data-erp-content] div:has(> table),
+[role="dialog"] div:has(> table) {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+}
+/* Numbers line up in columns. */
+[data-erp-content] td { font-variant-numeric: tabular-nums; }
+
+/* 3. Icon spacing inside buttons comes from the button's gap only. */
+button > svg.lucide, a > svg.lucide { flex-shrink: 0; }
+/* Only where the control has its own gap; a control without one keeps the icon's margin. */
+:is(button, a)[class*="gap-"] > svg.lucide { margin-left: 0 !important; margin-right: 0 !important; }
+
+/* Keyboard focus that is visible on every control, in the theme colour. */
+[data-erp-content] :is(button, a, [role="tab"]):focus-visible {
+  outline: 2px solid var(--erp-accent, #D1001C);
+  outline-offset: 2px;
+}
+
+/* 4. Phone card lists. A table with class .erp-stack becomes one card per row below 640px; the
+   column name is written in front of each value by a small observer in AppLayout. */
+@media (max-width: 639px) {
+  table.erp-stack { min-width: 0 !important; }
+  table.erp-stack thead { display: none; }
+  table.erp-stack, table.erp-stack tbody, table.erp-stack tr, table.erp-stack td { display: block; width: 100%; }
+  table.erp-stack tr {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--erp-line);
+  }
+  table.erp-stack td {
+    display: flex !important; justify-content: space-between; align-items: center; gap: 12px;
+    border: 0 !important; padding: 3px 0 !important; text-align: right !important;
+    white-space: normal !important; max-width: none !important;
+  }
+  table.erp-stack td::before {
+    content: attr(data-l);
+    flex: none; color: #667085; font-size: 12px; font-weight: 500; text-align: left;
+  }
+  table.erp-stack td:first-child { font-weight: 600; font-size: 15px; color: #0f172a; }
+  table.erp-stack td:empty, table.erp-stack td[data-l=""]::before { display: none; }
+  /* Action cells: buttons in one row at full tap size, aligned to the end. */
+  table.erp-stack td.erp-actions { justify-content: flex-end; padding-top: 8px !important; flex-wrap: wrap; }
+  table.erp-stack td.erp-actions::before { display: none; }
+  table.erp-stack td.erp-actions button { height: 2.5rem !important; width: 2.5rem !important; }
+}
+
+/* Koshix portrait: anything fixed to the bottom of the screen clears the phone's home bar. */
+@supports (padding: env(safe-area-inset-bottom)) {
+  .erp-safe-bottom { padding-bottom: calc(0.75rem + env(safe-area-inset-bottom)) !important; }
+}
+
+/* The ARIA and quick-action buttons float bottom-right; on a page with a save bar they lift above
+   it so they never sit on top of the Save button. */
+body:has(.erp-savebar) [data-erp-float] { translate: 0 -64px; }
+@media (max-width: 639px) {
+  /* Cells under an unnamed column (usually the row's buttons) line up at the end of the card. */
+  table.erp-stack td[data-l=""] { justify-content: flex-end; }
+}
+@media (max-width: 639px) {
+  table.erp-stack td[colspan] { justify-content: center; text-align: center !important; }
+}
+
+/* Captions written as small all-caps, letter-spaced text (div/p/h tags across ~60 pages) read in
+   sentence case instead, a notch heavier so they still separate from the value under them.
+   Spans and anything drawn as a chip (bordered or rounded) keep their caps, because those
+   usually print raw data such as a status or a document type. (Bordered section headings are not chips and do change.) */
+:is([data-erp-content], [role="dialog"]) :is(div, p, h2, h3, h4, dt).uppercase.tracking-wider:not([class*="rounded"]):not([class*="px-"]):not(.font-mono-tech) {
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+  font-weight: 500;
+}
+:is([data-erp-content], [role="dialog"]) :is(div, p, h2, h3, h4, dt).uppercase.tracking-wider:not([class*="rounded"]):not([class*="px-"]):not(.font-mono-tech)::first-letter {
+  text-transform: uppercase;
+}

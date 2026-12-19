@@ -211,7 +211,7 @@ export default function EwayBillForm() {
         <div className="flex items-end"><div className="text-xs text-slate-600">Validity: <strong>{days} day{days > 1 ? "s" : ""}</strong> → valid until <strong>{addDays(days)}</strong> <span className="text-slate-400">({odc ? "1 day / 20 km, ODC" : "1 day / 200 km"})</span></div></div>
       </Section>
 
-      <div className="fixed bottom-0 right-0 left-0 lg:left-64 bg-white border-t border-slate-200 px-6 py-3 flex items-center justify-end gap-3 z-20">
+      <div className="fixed bottom-0 right-0 left-0 bg-white border-t border-slate-200 px-3 sm:px-6 py-2.5 sm:py-3 flex flex-wrap items-center justify-end gap-2 sm:gap-3 z-20 erp-safe-bottom erp-savebar shadow-[0_-2px_8px_rgba(15,23,42,0.06)]" style={{ left: "var(--erp-rail-w, 0px)" }}>
         <span className="mr-auto text-sm text-slate-500 inline-flex items-center gap-1"><FileCheck2 className="w-4 h-4" /> {f.eway_bill_no ? `E-way ${f.eway_bill_no}` : "Capture e-way details"}</span>
         <Button variant="outline" className="rounded-sm" onClick={() => navg("/app/invoices")}>Cancel</Button>
         <Button onClick={save} disabled={saving} variant="outline" className="rounded-sm"><Save className="h-4 w-4 mr-1" /> {saving ? "Saving…" : "Save details"}</Button>

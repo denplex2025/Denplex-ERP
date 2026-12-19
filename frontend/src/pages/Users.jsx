@@ -96,7 +96,7 @@ export default function Users() {
         actions={<Button onClick={()=>setOpen(true)} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="new-user"><Plus className="h-4 w-4 mr-1" /> New User</Button>} />
       <Card>
         {users.length === 0 ? <Empty label="No users." /> : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead><tr><Th>Name</Th><Th>Email</Th><Th>Role</Th><Th>Unit</Th><Th>Created</Th><Th>Actions</Th></tr></thead>
             <tbody>
               {users.map(u => (

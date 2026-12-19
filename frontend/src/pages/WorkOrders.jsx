@@ -12,6 +12,7 @@ import { Plus, Factory, Pencil, Trash2, Route, QrCode } from "lucide-react";
 import StatusBadge from "@/components/erp/StatusBadge";
 import RoutingPanel from "@/components/erp/RoutingPanel";
 import QRView from "@/components/erp/QRView";
+import { PageHeader } from "@/components/erp/Primitives";
 
 const STATUSES   = ["planned", "in_progress", "qc", "completed", "on_hold", "cancelled"];
 const PRIORITIES = ["low", "medium", "high"];
@@ -145,18 +146,12 @@ export default function WorkOrders() {
 
   return (
     <div className="space-y-4 p-2 md:p-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <div className="text-xs uppercase tracking-wider text-red-600 font-semibold">Production</div>
-          <h1 className="text-2xl font-bold">Work Orders</h1>
-          <p className="text-sm text-slate-500">
-            Plan and track production runs. Each WO can have multiple job cards & QC reports.
-          </p>
-        </div>
-        <Button onClick={openNew} className="bg-red-600 hover:bg-red-700 text-white">
-          <Plus className="w-4 h-4 mr-1" /> New
-        </Button>
-      </div>
+      <PageHeader
+        overline="Production"
+        title="Work Orders"
+        subtitle="Plan and track production runs. Each WO can have multiple job cards & QC reports."
+        actions={<Button onClick={openNew} className="rounded-sm bg-red-600 hover:bg-red-700 text-white" data-testid="work-orders-new"><Plus className="w-4 h-4" /> New</Button>}
+      />
 
       <Card>
         <CardContent className="p-0">

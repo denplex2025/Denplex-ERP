@@ -26,16 +26,16 @@ import { money } from "@/lib/currency";
 
 export const Fld = ({ label, children, className = "" }) => (
   <div className={className}>
-    <div className="text-[11px] uppercase tracking-wider text-slate-500">{label}</div>
+    <div className="text-[13px] font-medium text-slate-600">{label}</div>
     <div className="mt-1">{children}</div>
   </div>
 );
 
 /** Right-aligned label/value row — the document-identity column. */
 const IdRow = ({ label, children }) => (
-  <div className="flex items-center justify-end gap-3">
-    <div className="text-[11px] uppercase tracking-wider text-slate-500 whitespace-nowrap">{label}</div>
-    <div className="w-[190px]">{children}</div>
+  <div className="flex items-center justify-between lg:justify-end gap-3">
+    <div className="text-[13px] font-medium text-slate-600 whitespace-nowrap">{label}</div>
+    <div className="w-[60%] max-w-[220px] lg:w-[190px]">{children}</div>
   </div>
 );
 
@@ -81,7 +81,7 @@ export function PartyPicker({ label, options, valueId, onPick, placeholder = "Se
 
   return (
     <div ref={boxRef} className="relative">
-      <div className="text-[11px] uppercase tracking-wider text-slate-500">
+      <div className="text-[13px] font-medium text-slate-600">
         {label}{required && <span className="text-red-600"> *</span>}
       </div>
 
@@ -191,7 +191,7 @@ export function LineGrid({ columns, lines, onChange, onAdd, onRemove, onSave, am
           <col style={{ width: 34 }} />
         </colgroup>
         <thead>
-          <tr className="bg-slate-100 text-left uppercase tracking-wider text-slate-500">
+          <tr className="bg-[color:var(--erp-head,#F7F8F9)] text-left text-slate-600">
             <th>#</th>
             {columns.map((c, i) => <th key={i} className={c.align === "right" ? "text-right" : ""}>{c.label}</th>)}
             <th className="text-right">Amount</th>
@@ -335,23 +335,23 @@ export function ChargesEditor({ charges, onChange, subtotal = 0, defaultGstRate 
       {rows.map((c, i) => (
         <div key={i} className="flex items-end gap-1.5">
           <div className="flex-1 min-w-0">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">Charge</label>
+            <label className="text-xs text-slate-500">Charge</label>
             <Input value={c.name || ""} onChange={e => set(i, "name", e.target.value)}
               placeholder="Freight" className="h-7 text-sm" />
           </div>
           <div className="w-16">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">%</label>
+            <label className="text-xs text-slate-500">%</label>
             <Input type="number" step="any" value={c.pct ?? ""} onChange={e => set(i, "pct", e.target.value)}
               className="h-7 text-sm text-right tabular-nums" />
           </div>
           <div className="w-24">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">Amount</label>
+            <label className="text-xs text-slate-500">Amount</label>
             <Input type="number" step="any" value={c.amount ?? ""} onChange={e => set(i, "amount", e.target.value)}
               className="h-7 text-sm text-right tabular-nums"
               placeholder={Number(c.pct || 0) ? resolved(c).toFixed(2) : ""} />
           </div>
           <div className="w-16">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">GST %</label>
+            <label className="text-xs text-slate-500">GST %</label>
             <Input type="number" step="any" value={c.gst_rate ?? ""} onChange={e => set(i, "gst_rate", e.target.value)}
               className="h-7 text-sm text-right tabular-nums" />
           </div>
@@ -433,10 +433,10 @@ export default function DocumentForm({
       {/* Sticky action bar. `left` follows the live sidebar width rather than the old hardcoded
           lg:left-64, which stopped being true once the sidebar became draggable. */}
       <div
-        className="fixed bottom-0 right-0 left-0 bg-white border-t border-slate-200 px-6 py-3 flex items-center justify-end gap-3 z-20"
+        className="fixed bottom-0 right-0 left-0 bg-white border-t border-slate-200 px-3 sm:px-6 py-2.5 sm:py-3 flex flex-wrap items-center justify-end gap-2 sm:gap-3 z-20 erp-safe-bottom erp-savebar shadow-[0_-2px_8px_rgba(15,23,42,0.06)]"
         style={{ left: "var(--erp-rail-w, 0px)" }}
       >
-        <span className="mr-auto text-sm text-slate-500">
+        <span className="mr-auto text-sm text-slate-500 whitespace-nowrap">
           Total: <strong className="text-slate-900 tabular-nums">{money(grand, { decimals: 2 })}</strong>
         </span>
         {extraActions}

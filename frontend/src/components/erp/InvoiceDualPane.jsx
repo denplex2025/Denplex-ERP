@@ -9,6 +9,7 @@ import { StatusBadge } from "@/components/erp/CrudPage";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
 import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Download as DLIcon } from "lucide-react";
 import { toast } from "sonner";
+import PdfFrame from "@/components/erp/PdfFrame";
 
 const STATUS_CHIPS = ["All", "draft", "sent", "paid", "overdue"];
 
@@ -138,6 +139,15 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
   const inv = detail?.invoice;
   const pay = detail?.payments;
 
+  // Stacked layout (phone/tablet, incl. Koshix portrait): the detail pane sits under the list,
+  // so picking a record scrolls it into view instead of leaving it off-screen.
+  const pick = (id) => {
+    setSelectedId(id);
+    if (!window.matchMedia("(min-width: 1024px)").matches) {
+      setTimeout(() => document.querySelector('[data-testid="doc-detail-pane"]')?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+    }
+  };
+
   return (
     <div data-testid={testid}>
       <PageHeader
@@ -176,7 +186,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
               ))}
             </div>
           </div>
-          <div className="max-h-[70vh] overflow-y-auto">
+          <div className="max-h-[45dvh] lg:max-h-[70vh] overflow-y-auto">
             {loading ? (
               <div className="text-sm text-slate-500 py-8 text-center">Loading…</div>
             ) : filtered.length === 0 ? (
@@ -185,7 +195,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
               filtered.map((row) => (
                 <div
                   key={row.id}
-                  onClick={() => setSelectedId(row.id)}
+                  onClick={() => pick(row.id)}
                   className={`px-3 py-2.5 border-b border-slate-100 cursor-pointer ${selectedId === row.id ? "bg-red-50 border-l-2 border-l-red-600" : "hover:bg-slate-50"}`}
                   data-testid={`doc-row-${row.id}`}
                 >
@@ -206,7 +216,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
           </div>
         </Card>
 
-        <Card className="p-5 min-h-[400px]">
+        <Card className="p-4 sm:p-5 min-h-[400px] scroll-mt-20" data-testid="doc-detail-pane">
           {!selectedId ? (
             <Empty label="Select a record on the left to view its details." />
           ) : detailLoading ? (
@@ -224,7 +234,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
                 <div className="flex gap-1 shrink-0 flex-wrap">
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => previewPdf(selectedRow)} title="Preview PDF" data-testid="inv-preview"><Eye className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => downloadPdf(selectedRow)} title="Download PDF" data-testid="inv-pdf"><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                  <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => emailDoc(selectedRow)} title="Email"><Mail className="h-4 w-4 text-red-600" /></Button>
+                  <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => emailDoc(selectedRow)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => sendWhatsApp(selectedRow)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                   {editTo && <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => navigate(editTo(selectedRow))} data-testid="inv-edit"><Edit className="h-4 w-4" /></Button>}
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => del(selectedRow)} data-testid="inv-delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
@@ -244,7 +254,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
               </div>
 
               <div>
-                <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Line Items</div>
+                <div className="text-[13px] font-semibold text-slate-700 mb-2">Line items</div>
                 {(inv.lines || []).length === 0 ? (
                   <Empty label="No line items." />
                 ) : (
@@ -272,7 +282,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
                     </table>
                   </div>
                 )}
-                <div className="flex justify-end gap-6 mt-2 text-sm">
+                <div className="flex flex-wrap justify-end gap-x-6 gap-y-1 mt-2 text-sm">
                   <div className="text-slate-600">Subtotal: <span className="font-mono-tech text-slate-900">{inr(inv.subtotal)}</span></div>
                   {!!inv.round_off && <div className="text-slate-600">Round Off: <span className="font-mono-tech text-slate-900">{inr(inv.round_off)}</span></div>}
                   <div className="font-semibold">Total: <span className="font-mono-tech">{inr(inv.total)}</span></div>
@@ -324,17 +334,17 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
       <Dialog open={previewOpen} onOpenChange={(v) => { if (!v) closePreview(); }}>
         <DialogContent className="rounded-sm max-w-5xl p-0 overflow-hidden" data-testid="pdf-preview-dialog">
           <DialogHeader className="px-5 py-3 border-b border-slate-200">
-            <DialogTitle className="font-display flex items-center justify-between">
-              <span>{selectedRow?.code} — PDF Preview</span>
+            <DialogTitle className="font-display flex flex-wrap items-center justify-between gap-2 pr-9">
+              <span>{selectedRow?.code} — PDF preview</span>
               <span className="flex gap-2">
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => selectedRow && downloadPdf(selectedRow)}><DLIcon className="h-4 w-4 mr-1" /> Download</Button>
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => selectedRow && emailDoc(selectedRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
               </span>
             </DialogTitle>
           </DialogHeader>
-          <div className="bg-slate-100 h-[78vh]">
+          <div className="bg-slate-100 h-[70dvh] sm:h-[78vh]">
             {previewUrl ? (
-              <iframe title="pdf-preview" src={previewUrl} className="w-full h-full border-0" />
+              <PdfFrame src={previewUrl} />
             ) : (
               <div className="flex items-center justify-center h-full text-slate-500 text-sm">Loading...</div>
             )}

@@ -77,7 +77,7 @@ export default function GSTReports() {
         </div>
       )}
 
-      <div className="flex gap-1 border-b border-slate-200 mb-4">
+      <div className="flex gap-1 border-b border-slate-200 mb-4 overflow-x-auto no-scrollbar [&>button]:shrink-0 [&>button]:whitespace-nowrap" role="tablist">
         {TABS.map(t => (
           <button key={t.k} onClick={() => setTab(t.k)}
             className={`px-4 py-2 text-sm font-medium -mb-px border-b-2 transition ${tab === t.k ? "border-red-600 text-red-600" : "border-transparent text-slate-500 hover:text-slate-700"}`}>

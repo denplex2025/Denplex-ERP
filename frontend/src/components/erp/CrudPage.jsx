@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Badge } from "@/components/ui/badge";
 import { PageHeader, Card, Empty, Th, Td, fmtDate } from "@/components/erp/Primitives";
 import { waPhone } from "@/lib/whatsapp";
+import SharedStatusBadge from "@/components/erp/StatusBadge";
 import { Plus, Edit, Trash2, Upload, Sparkles, MessageCircle } from "lucide-react";
 import { toast } from "sonner";
 
@@ -105,7 +106,8 @@ export function CrudPage({
           <Empty label={emptyLabel || "No records yet."} />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full">
+            {/* erp-stack: one card per record on a phone (Fiori's responsive table "pop-in"). */}
+            <table className="w-full erp-stack">
               <thead>
                 <tr>
                   {columns.map(c => <Th key={c.key}>{c.label}</Th>)}
@@ -116,7 +118,7 @@ export function CrudPage({
                 {items.map(row => (
                   <tr key={row.id} className="hover:bg-slate-50">
                     {columns.map(c => <Td key={c.key}>{c.render ? c.render(row) : (row[c.key] ?? "—")}</Td>)}
-                    <Td className="text-right whitespace-nowrap">
+                    <Td className="text-right whitespace-nowrap erp-actions">
                       {whatsappField && waPhone(row[whatsappField]) && (
                         <a href={`https://wa.me/${waPhone(row[whatsappField])}`} target="_blank" rel="noreferrer">
                           <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" data-testid={`row-whatsapp-${row.id}`}>
@@ -148,7 +150,7 @@ export function CrudPage({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {fields.map(f => (
               <div key={f.name} className={f.full ? "md:col-span-2" : ""}>
-                <Label className="text-xs uppercase tracking-wider text-slate-600">{f.label}{f.required && " *"}</Label>
+                <Label className="text-[13px] font-medium text-slate-700">{f.label}{f.required && <span className="text-red-600"> *</span>}</Label>
                 <div className="mt-1.5">
                   <FieldEditor field={f} value={form[f.name]} onChange={setField} />
                 </div>
@@ -167,34 +169,8 @@ export function CrudPage({
   );
 }
 
+// Kept as a named export because many pages import it from here; it now draws the one shared
+// status chip so a "Sent" quotation and a "Sent" invoice look the same everywhere.
 export function StatusBadge({ status }) {
-  const map = {
-    new: "bg-red-50 text-red-600 border-red-200",
-    contacted: "bg-amber-50 text-amber-700 border-amber-200",
-    qualified: "bg-violet-50 text-violet-700 border-violet-200",
-    converted: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    lost: "bg-red-50 text-red-700 border-red-200",
-    planned: "bg-slate-50 text-slate-700 border-slate-200",
-    in_progress: "bg-red-50 text-red-600 border-red-200",
-    qc: "bg-amber-50 text-amber-700 border-amber-200",
-    completed: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    on_hold: "bg-orange-50 text-orange-700 border-orange-200",
-    cancelled: "bg-red-50 text-red-700 border-red-200",
-    pending: "bg-slate-50 text-slate-700 border-slate-200",
-    done: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    draft: "bg-slate-50 text-slate-700 border-slate-200",
-    sent: "bg-red-50 text-red-600 border-red-200",
-    accepted: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    rejected: "bg-red-50 text-red-700 border-red-200",
-    received: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    paid: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    overdue: "bg-red-50 text-red-700 border-red-200",
-    pass: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    fail: "bg-red-50 text-red-700 border-red-200",
-    rework: "bg-amber-50 text-amber-700 border-amber-200",
-    repeat: "bg-violet-50 text-violet-700 border-violet-200",
-    one_time: "bg-slate-50 text-slate-700 border-slate-200",
-  };
-  const cls = map[status] || "bg-slate-50 text-slate-700 border-slate-200";
-  return <Badge className={`rounded-sm uppercase text-[10px] tracking-wider border ${cls}`}>{status}</Badge>;
+  return <SharedStatusBadge status={status} />;
 }

@@ -1,4 +1,4 @@
-import { Link, Outlet, useNavigate } from "react-router-dom";
+import { Link, Outlet, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "sonner";
@@ -7,7 +7,8 @@ import {
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, Wallet, Sparkles, BookOpen,
-  ClipboardCheck, Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, Send
+  Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, Send,
+  UserCog, Factory, Gauge, Box, PiggyBank, FileSpreadsheet, ClipboardPen, FilePlus2, Files, FileCheck2, RotateCcw, Smartphone, Award, Microscope, Ruler, Network
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
@@ -66,6 +67,60 @@ function GlobalSearch() {
   );
 }
 
+// Shell-bar breadcrumb (Fiori shell bar / Odoo control panel): "Sales › Sale Invoices", so the
+// page you are on is named in the same place on every screen. Picks the longest nav path that
+// the current URL starts with, so /app/invoices/123/edit still reads "Sales › Sale Invoices".
+function useCrumb(groups) {
+  const { pathname } = useLocation();
+  let best = null;
+  for (const g of groups) {
+    for (const it of g.items) {
+      const hit = it.end ? pathname === it.to : (pathname === it.to || pathname.startsWith(it.to + "/"));
+      if (hit && (!best || it.to.length > best.item.to.length)) best = { group: g.head, item: it };
+    }
+  }
+  return best;
+}
+
+function Crumb({ groups }) {
+  const c = useCrumb(groups);
+  if (!c) return null;
+  const Icon = c.item.icon;
+  return (
+    <nav aria-label="You are here" className="flex items-center gap-1.5 min-w-0 text-sm" data-testid="shell-crumb">
+      {Icon && <Icon className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />}
+      {c.group && <span className="text-slate-500 truncate hidden md:inline">{c.group}</span>}
+      {c.group && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400 hidden md:inline" aria-hidden="true" />}
+      <span className="font-semibold text-slate-900 truncate">{c.item.label}</span>
+    </nav>
+  );
+}
+
+// Phone card lists: a table marked .erp-stack shows one card per row below 640px (see the UI
+// refresh block in index.css). Each cell needs its column name to print in front of the value;
+// this writes it once per cell as tables render, so pages only have to add the class.
+function useStackLabels(rootRef) {
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || typeof MutationObserver === "undefined") return;
+    const label = () => {
+      root.querySelectorAll("table.erp-stack td:not([data-l])").forEach((td) => {
+        const table = td.closest("table");
+        const head = table && table.tHead && table.tHead.rows[0];
+        let i = 0; let p = td;
+        while ((p = p.previousElementSibling)) i += p.colSpan || 1;
+        const th = head && head.cells[i];
+        // A cell spanning several columns is a message row ("No records"), not a field.
+        td.setAttribute("data-l", th && (td.colSpan || 1) === 1 ? th.textContent.trim() : "");
+      });
+    };
+    label();
+    const mo = new MutationObserver(label);
+    mo.observe(root, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, [rootRef]);
+}
+
 // Grouped sidebar nav. To add a new department head, append a new group object below.
 const NAV_GROUPS = [
   {
@@ -87,10 +142,10 @@ const NAV_GROUPS = [
     items: [
       { to: "/app/leads", label: "Leads", icon: UserPlus, testid: "nav-leads" },
       { to: "/app/customers", label: "Customers", icon: Users, testid: "nav-customers" },
-      { to: "/app/quotations", label: "Estimate / Quotation", icon: FileText, testid: "nav-quotations" },
-      { to: "/app/proforma", label: "Proforma Invoice", icon: FileText, testid: "nav-proforma" },
-      { to: "/app/docs/sale-orders", label: "Sale Orders", icon: FileText, testid: "nav-sale-orders" },
-      { to: "/app/sale-orders/new", label: "New Sale Order", icon: FileText, testid: "nav-so-new", end: true },
+      { to: "/app/quotations", label: "Estimate / Quotation", icon: FileSpreadsheet, testid: "nav-quotations" },
+      { to: "/app/proforma", label: "Proforma Invoice", icon: FileCheck2, testid: "nav-proforma" },
+      { to: "/app/docs/sale-orders", label: "Sale Orders", icon: Files, testid: "nav-sale-orders" },
+      { to: "/app/sale-orders/new", label: "New Sale Order", icon: FilePlus2, testid: "nav-so-new", end: true },
       { to: "/app/email-docs", label: "POs & Payments from Email", icon: MailCheck, testid: "nav-email-docs" },
       { to: "/app/docs/delivery-challans", label: "Delivery Challans", icon: Truck, testid: "nav-delivery-challans" },
       { to: "/app/invoices", label: "Sale Invoices", icon: ReceiptIcon, testid: "nav-invoices" },
@@ -113,7 +168,7 @@ const NAV_GROUPS = [
       { to: "/app/bank-cash", label: "Cash & Bank", icon: Wallet, testid: "nav-bank-cash" },
       { to: "/app/statements", label: "Account Statements", icon: ScrollText, testid: "nav-statements" },
       { to: "/app/reminders", label: "Payment Reminders", icon: AlarmClock, testid: "nav-reminders" },
-      { to: "/app/costing", label: "Costing & Profitability", icon: Calculator, testid: "nav-costing" },
+      { to: "/app/costing", label: "Costing & Profitability", icon: PiggyBank, testid: "nav-costing" },
     ],
   },
   {
@@ -121,18 +176,18 @@ const NAV_GROUPS = [
     moduleKey: "production",
     roles: ["manager", "production", "design"],
     items: [
-      { to: "/app/parts", label: "Part Master", icon: Cog, testid: "nav-parts" },
+      { to: "/app/parts", label: "Part Master", icon: Box, testid: "nav-parts" },
       { to: "/app/part-library", label: "Parts Library", icon: Library, testid: "nav-part-library" },
-      { to: "/app/fixture-concept", label: "AI Fixture Concept", icon: Wrench, testid: "nav-fixture-concept" },
+      { to: "/app/fixture-concept", label: "AI Fixture Concept", icon: Sparkles, testid: "nav-fixture-concept" },
       { to: "/app/cad-viewer", label: "3D CAD Viewer", icon: FileBox, testid: "nav-cad-viewer" },
       { to: "/app/drawing-to-cad", label: "Drawing → 3D CAD", icon: Wand2, testid: "nav-drawing-to-cad" },
-      { to: "/app/machining-quote", label: "Machining Quote", icon: Calculator, testid: "nav-machining-quote" },
+      { to: "/app/machining-quote", label: "Machining Quote", icon: Ruler, testid: "nav-machining-quote" },
       { to: "/app/bom", label: "BOM", icon: Layers, testid: "nav-bom" },
-      { to: "/app/work-orders", label: "Work Orders", icon: ClipboardList, testid: "nav-work-orders" },
-      { to: "/app/machines", label: "Machines", icon: Cog, testid: "nav-machines" },
+      { to: "/app/work-orders", label: "Work Orders", icon: Factory, testid: "nav-work-orders" },
+      { to: "/app/machines", label: "Machines", icon: Gauge, testid: "nav-machines" },
       { to: "/app/planning", label: "Planning & Schedule", icon: CalendarRange, testid: "nav-planning" },
-      { to: "/app/job-cards", label: "Job Cards", icon: FileText, testid: "nav-job-cards" },
-      { to: "/app/job-work-out", label: "Job Work Out", icon: Wrench, testid: "nav-job-work-out" },
+      { to: "/app/job-cards", label: "Job Cards", icon: ClipboardPen, testid: "nav-job-cards" },
+      { to: "/app/job-work-out", label: "Job Work Out", icon: Network, testid: "nav-job-work-out" },
       { to: "/app/inventory", label: "Inventory", icon: Boxes, testid: "nav-inventory" },
       { to: "/app/bulk-items", label: "Bulk Item Update", icon: SlidersHorizontal, testid: "nav-bulk-items" },
     ],
@@ -142,7 +197,7 @@ const NAV_GROUPS = [
     moduleKey: "procurement",
     roles: ["manager", "accountant", "ca", "production"],
     items: [
-      { to: "/app/procurement/requisitions", label: "Purchase Requisition", icon: ClipboardCheck, testid: "nav-purchase-requisition" },
+      { to: "/app/procurement/requisitions", label: "Purchase Requisition", icon: ClipboardList, testid: "nav-purchase-requisition" },
       { to: "/app/suppliers", label: "Vendor & Supplier Management", icon: Truck, testid: "nav-suppliers" },
       { to: "/app/procurement/sourcing", label: "Sourcing & Tendering", icon: Gavel, testid: "nav-sourcing-tendering" },
       { to: "/app/purchase-orders", label: "Purchase Order (PO) Management", icon: ShoppingCart, testid: "nav-purchase-orders" },
@@ -161,9 +216,9 @@ const NAV_GROUPS = [
     moduleKey: "quality",
     roles: ["manager", "qc", "production"],
     items: [
-      { to: "/app/qc", label: "QC Reports", icon: ShieldCheck, testid: "nav-qc" },
+      { to: "/app/qc", label: "QC Reports", icon: Microscope, testid: "nav-qc" },
       { to: "/app/documents", label: "Documents (ISO)", icon: FileBox, testid: "nav-documents" },
-      { to: "/app/iso", label: "ISO QMS", icon: ShieldCheck, testid: "nav-iso" },
+      { to: "/app/iso", label: "ISO QMS", icon: Award, testid: "nav-iso" },
     ],
   },
   {
@@ -193,12 +248,12 @@ const NAV_GROUPS = [
     moduleKey: "administration",
     adminOnly: true,
     items: [
-      { to: "/app/users", label: "Users", icon: SettingsIcon, testid: "nav-users" },
-      { to: "/app/settings", label: "Settings", icon: Wrench, testid: "nav-settings" },
-      { to: "/app/doc-masters", label: "Document Masters", icon: FileText, testid: "nav-doc-masters" },
+      { to: "/app/users", label: "Users", icon: UserCog, testid: "nav-users" },
+      { to: "/app/settings", label: "Settings", icon: SettingsIcon, testid: "nav-settings" },
+      { to: "/app/doc-masters", label: "Document Masters", icon: Files, testid: "nav-doc-masters" },
       { to: "/app/audit", label: "Audit Log", icon: ScrollText, testid: "nav-audit" },
       { to: "/app/recycle-bin", label: "Recycle Bin", icon: Trash2, testid: "nav-recycle-bin" },
-      { to: "/app/reset-data", label: "Reset Trial Data", icon: Trash2, testid: "nav-reset-data" },
+      { to: "/app/reset-data", label: "Reset Trial Data", icon: RotateCcw, testid: "nav-reset-data" },
       { to: "/app/webhooks", label: "Integrations / Webhooks", icon: Webhook, testid: "nav-webhooks" },
     ],
   },
@@ -218,6 +273,8 @@ export default function AppLayout() {
   const { user, logout } = useAuth();
   const nav = useNavigate();
   const [open, setOpen] = useState(false);
+  const contentRef = useRef(null);
+  useStackLabels(contentRef);
   const [zoom, setZoom] = useState(() => { try { return parseFloat(localStorage.getItem("erp_zoom")) || 1; } catch (e) { return 1; } });
   useEffect(() => { try { document.documentElement.style.zoom = String(zoom); localStorage.setItem("erp_zoom", String(zoom)); } catch (e) {} }, [zoom]);
   const setZ = (z) => setZoom(Math.min(1.5, Math.max(0.7, Math.round(z * 100) / 100)));
@@ -311,6 +368,11 @@ export default function AppLayout() {
   // Driven off the real available width (viewport minus the sidebar) rather than a CSS media
   // query, because dragging the sidebar changes the space without changing the viewport at all.
   const applyDensity = useCallback((w) => {
+    // Below lg the sidebar is a drawer over the page, so it takes no width from the content.
+    // (It used to be subtracted anyway, which pushed the fixed save bar on document forms 256px
+    // to the right on a phone, half off the screen in Koshix portrait.)
+    const desktop = typeof window === "undefined" || window.matchMedia("(min-width: 1024px)").matches;
+    if (!desktop) w = 0;
     const avail = Math.max(320, (typeof window !== "undefined" ? window.innerWidth : 1440) - w);
     const t = Math.min(1, Math.max(0, (avail - 900) / 700));   // 0 at 900px, 1 at 1600px
     const lerp = (a, b) => (a + (b - a) * t);
@@ -364,7 +426,7 @@ export default function AppLayout() {
   const handleLogout = () => { logout(); nav("/"); };
 
   return (
-    <div className="min-h-screen flex bg-slate-50" data-testid="app-shell">
+    <div className="min-h-screen flex" style={{ background: "var(--erp-page, #F5F6F7)" }} data-testid="app-shell">
       {/* Phone/tablet: dim the page behind the drawer; a tap on it closes the drawer. */}
       <div
         onClick={() => setOpen(false)}
@@ -462,24 +524,40 @@ export default function AppLayout() {
             <a href="mailto:admin@denplex.co?subject=Denplex%20ERP%20licence" className="underline">Upgrade →</a>
           </div>
         )}
-        <div className="hidden lg:flex sticky top-0 z-30 bg-white/90 backdrop-blur border-b border-slate-200 h-14 items-center px-6 gap-4">
-          <GlobalSearch />
-          <div className="ml-auto inline-flex items-center gap-1 text-xs" title="Zoom the whole app (pages & dialogs)">
+        <div className="hidden lg:flex sticky top-0 z-30 bg-white border-b border-slate-200 h-14 items-center px-6 gap-4">
+          <div className="min-w-0 max-w-[40%]"><Crumb groups={visibleGroups} /></div>
+          <div className="flex-1 flex justify-center min-w-0"><GlobalSearch /></div>
+          <div className="inline-flex items-center gap-1 text-xs shrink-0" title="Zoom the whole app (pages & dialogs)">
             <button onClick={() => setZ(zoom - 0.1)} className="px-2 py-1 rounded-sm border border-slate-200 hover:bg-slate-50 font-semibold">A−</button>
             <button onClick={() => setZ(1)} className="px-2 py-1 rounded-sm border border-slate-200 hover:bg-slate-50 tabular-nums w-12 text-slate-600">{Math.round(zoom * 100)}%</button>
             <button onClick={() => setZ(zoom + 0.1)} className="px-2 py-1 rounded-sm border border-slate-200 hover:bg-slate-50 font-semibold">A+</button>
           </div>
         </div>
-        <div className="lg:hidden sticky top-0 z-30 bg-white border-b border-slate-200 h-14 flex items-center justify-between px-4 gap-3">
-          <Button variant="ghost" size="icon" onClick={() => setOpen(!open)} data-testid="mobile-menu-toggle"><Menu className="h-5 w-5" /></Button>
-          <div className="flex-1"><GlobalSearch /></div>
-          <Button variant="ghost" size="icon" onClick={handleLogout}><LogOut className="h-5 w-5" /></Button>
+        {/* Phone/tablet bar (this is what Koshix shows when a tile opens an ERP page in portrait):
+            menu, the page name, search, and a way back to the Koshix home. Sign out stays in the
+            menu drawer; it used to sit here as a bare icon right where the thumb lands. */}
+        <div className="lg:hidden sticky top-0 z-30 bg-white border-b border-slate-200">
+          <div className="h-14 flex items-center px-2 gap-1">
+            <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" onClick={() => setOpen(!open)} aria-label="Open menu" data-testid="mobile-menu-toggle"><Menu className="h-5 w-5" /></Button>
+            <div className="flex-1 min-w-0 px-1"><Crumb groups={visibleGroups} /></div>
+            <Link to="/m" aria-label="Back to Koshix home" title="Koshix home" data-testid="mobile-koshix-home"
+              className="h-11 w-11 shrink-0 inline-flex items-center justify-center rounded-md text-slate-700 hover:bg-slate-100">
+              <Smartphone className="h-5 w-5" />
+            </Link>
+            <Link to="/app/profile" aria-label="Your profile" title={user.name} data-testid="mobile-profile"
+              className="h-11 w-11 shrink-0 inline-flex items-center justify-center">
+              <span className="h-8 w-8 rounded-full bg-slate-900 text-white text-xs font-semibold flex items-center justify-center">
+                {String(user.name || "?").trim().charAt(0).toUpperCase()}
+              </span>
+            </Link>
+          </div>
         </div>
+        <div className="lg:hidden bg-white border-b border-slate-200 px-3 py-2"><GlobalSearch /></div>
         {/* No max-width. The 1500px cap meant collapsing the sidebar bought nothing on a wide
             screen — the freed space just became margin. Padding now comes from the density
             scale, so it tightens as the window narrows instead of holding 32px either side of a
             table that no longer fits. */}
-        <div style={{ padding: "var(--erp-pad, 24px)" }}>
+        <div ref={contentRef} data-erp-content style={{ padding: "var(--erp-pad, 24px)" }}>
           <Outlet />
         </div>
       </main>

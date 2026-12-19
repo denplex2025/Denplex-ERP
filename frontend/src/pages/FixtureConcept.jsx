@@ -139,7 +139,7 @@ export default function FixtureConcept() {
               {FIXTURE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
             </select>
           </Fld>
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <Fld label="Operation">
               <select value={f.operation} onChange={e => set("operation", e.target.value)} className="w-full h-9 text-sm border border-slate-200 rounded-sm px-2 bg-white">
                 {OPERATIONS.map(t => <option key={t} value={t}>{t || "—"}</option>)}

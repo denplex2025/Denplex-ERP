@@ -107,7 +107,7 @@ export default function Documents() {
 
       <Card>
         {docs.length === 0 ? <Empty label="No documents uploaded." /> : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead><tr><Th>Name</Th><Th>Category</Th><Th>Rev</Th><Th>Size</Th><Th>By</Th><Th>Date</Th><Th className="text-right">Actions</Th></tr></thead>
             <tbody>
               {docs.map(d => (

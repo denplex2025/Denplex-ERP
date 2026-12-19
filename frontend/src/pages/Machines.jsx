@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import { Plus, Cog, Pencil, Trash2 } from "lucide-react";
 import StatusBadge from "@/components/erp/StatusBadge";
+import { PageHeader } from "@/components/erp/Primitives";
 
 const STATUSES = ["available", "running", "maintenance", "idle"];
 const AXES_OPTIONS = [3, 4, 5];
@@ -125,18 +126,12 @@ export default function Machines() {
 
   return (
     <div className="space-y-4 p-2 md:p-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <div className="text-xs uppercase tracking-wider text-red-600 font-semibold">Production</div>
-          <h1 className="text-2xl font-bold">Machines</h1>
-          <p className="text-sm text-slate-500">
-            Your work-centre list. Used by Work Order routing and (later) capacity planning & machine-hour costing.
-          </p>
-        </div>
-        <Button onClick={openNew} className="bg-red-600 hover:bg-red-700 text-white">
-          <Plus className="w-4 h-4 mr-1" /> New
-        </Button>
-      </div>
+      <PageHeader
+        overline="Production"
+        title="Machines"
+        subtitle="Your work-centre list. Used by Work Order routing and (later) capacity planning & machine-hour costing."
+        actions={<Button onClick={openNew} className="rounded-sm bg-red-600 hover:bg-red-700 text-white" data-testid="machines-new"><Plus className="w-4 h-4" /> New</Button>}
+      />
 
       <Card>
         <CardContent className="p-0">

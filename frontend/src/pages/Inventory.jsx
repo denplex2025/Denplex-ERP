@@ -177,7 +177,7 @@ export default function Inventory() {
       />
 
       <Tabs value={tab} onValueChange={setTab}>
-       <TabsList className="rounded-sm bg-slate-100 mb-4">
+       <TabsList className="mb-4">
           <TabsTrigger value="items" className="rounded-sm" data-testid="tab-items">Items</TabsTrigger>
           <TabsTrigger value="moves" className="rounded-sm" data-testid="tab-movements">Movements</TabsTrigger>
           <TabsTrigger value="adjustments" className="rounded-sm" data-testid="tab-adjustments">Adjustments</TabsTrigger>
@@ -251,7 +251,7 @@ export default function Inventory() {
         <TabsContent value="moves">
           <Card>
             {moves.length === 0 ? <Empty label="No movements yet." /> : (
-              <table className="w-full">
+              <table className="erp-stack w-full">
                 <thead><tr><Th>Date</Th><Th>Item</Th><Th>Type</Th><Th>Qty</Th><Th>Location</Th><Th>Ref</Th><Th>By</Th><Th>Notes</Th></tr></thead>
                 <tbody>
                   {moves.map(m => (

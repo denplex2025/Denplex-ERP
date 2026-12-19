@@ -106,7 +106,7 @@ export default function SaleReturns() {
 
       <Card>
         {rows.length === 0 ? <Empty label="No sale returns yet." /> : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead><tr><Th>Date</Th><Th>Code</Th><Th>Customer</Th><Th>Original Invoice</Th><Th>Total</Th><Th>Status</Th><Th></Th></tr></thead>
             <tbody>
               {rows.map(r => (
@@ -157,13 +157,13 @@ export default function SaleReturns() {
               <Label className="text-xs uppercase tracking-wider text-slate-600">Returned Items (edit qty to partial return)</Label>
               <div className="space-y-2 mt-2">
                 {form.lines.map((l, i) => (
-                  <div key={i} className="grid grid-cols-12 gap-1 items-start border border-slate-200 rounded-sm p-2">
-                    <div className="col-span-5"><Input value={l.description || ""} onChange={e => setLine(i, "description", e.target.value)} placeholder="Description" className="rounded-sm text-sm h-8" /></div>
-                    <div className="col-span-2"><Input value={l.item_code || ""} onChange={e => setLine(i, "item_code", e.target.value)} placeholder="Item Code" className="rounded-sm text-sm h-8 font-mono-tech" /></div>
-                    <div className="col-span-1"><Input type="number" value={l.qty || ""} onChange={e => setLine(i, "qty", e.target.value)} placeholder="Qty" className="rounded-sm text-sm h-8" /></div>
-                    <div className="col-span-2"><Input type="number" step="0.01" value={l.rate || ""} onChange={e => setLine(i, "rate", e.target.value)} placeholder="Rate" className="rounded-sm text-sm h-8 font-mono-tech" /></div>
-                    <div className="col-span-1"><Input type="number" value={l.gst_rate || ""} onChange={e => setLine(i, "gst_rate", e.target.value)} placeholder="GST%" className="rounded-sm text-sm h-8" /></div>
-                    <div className="col-span-1 flex"><Button size="icon" variant="ghost" className="h-8 w-8 text-red-600" onClick={() => removeLine(i)}><Trash2 className="h-3.5 w-3.5" /></Button></div>
+                  <div key={i} className="grid grid-cols-6 sm:grid-cols-12 gap-1 items-start border border-slate-200 rounded-sm p-2">
+                    <div className="col-span-6 sm:col-span-5"><Input value={l.description || ""} onChange={e => setLine(i, "description", e.target.value)} placeholder="Description" className="rounded-sm text-sm h-8" /></div>
+                    <div className="col-span-2 sm:col-span-2"><Input value={l.item_code || ""} onChange={e => setLine(i, "item_code", e.target.value)} placeholder="Item Code" className="rounded-sm text-sm h-8 font-mono-tech" /></div>
+                    <div className="col-span-2 sm:col-span-1"><Input type="number" value={l.qty || ""} onChange={e => setLine(i, "qty", e.target.value)} placeholder="Qty" className="rounded-sm text-sm h-8" /></div>
+                    <div className="col-span-2 sm:col-span-2"><Input type="number" step="0.01" value={l.rate || ""} onChange={e => setLine(i, "rate", e.target.value)} placeholder="Rate" className="rounded-sm text-sm h-8 font-mono-tech" /></div>
+                    <div className="col-span-2 sm:col-span-1"><Input type="number" value={l.gst_rate || ""} onChange={e => setLine(i, "gst_rate", e.target.value)} placeholder="GST%" className="rounded-sm text-sm h-8" /></div>
+                    <div className="col-span-2 sm:col-span-1 flex"><Button size="icon" variant="ghost" className="h-8 w-8 text-red-600" onClick={() => removeLine(i)}><Trash2 className="h-3.5 w-3.5" /></Button></div>
                   </div>
                 ))}
               </div>

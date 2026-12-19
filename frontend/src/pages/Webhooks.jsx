@@ -125,13 +125,13 @@ export default function Webhooks() {
 
         <div className="text-[11px] rounded-sm border border-slate-200 bg-slate-50 p-2.5 space-y-1.5">
           <div className="font-semibold text-slate-700">Which of your messages become orders</div>
-          <div><span className="inline-block w-[172px] font-mono-tech text-slate-700">PO: 50 nos MS plate 10mm</span>
+          <div><span className="block sm:inline-block sm:w-[172px] font-mono-tech text-slate-700">PO: 50 nos MS plate 10mm</span>
             <span className="text-emerald-700 font-medium">→ draft PO created</span></div>
-          <div><span className="inline-block w-[172px] font-mono-tech text-slate-700">50 nos MS plate 10mm</span>
+          <div><span className="block sm:inline-block sm:w-[172px] font-mono-tech text-slate-700">50 nos MS plate 10mm</span>
             <span className="text-amber-700 font-medium">→ suggestion below, one click to create</span></div>
-          <div><span className="inline-block w-[172px] font-mono-tech text-slate-700">50 nag mokli dejo</span>
+          <div><span className="block sm:inline-block sm:w-[172px] font-mono-tech text-slate-700">50 nag mokli dejo</span>
             <span className="text-amber-700 font-medium">→ suggestion below, one click to create</span></div>
-          <div><span className="inline-block w-[172px] font-mono-tech text-slate-700">ok / kem cho / call me</span>
+          <div><span className="block sm:inline-block sm:w-[172px] font-mono-tech text-slate-700">ok / kem cho / call me</span>
             <span className="text-slate-500">→ ignored, never sent to the AI</span></div>
           <p className="text-slate-500 pt-1">
             Start a message with <code>PO</code>, <code>PO:</code> or <code>#PO</code> to have it drafted without

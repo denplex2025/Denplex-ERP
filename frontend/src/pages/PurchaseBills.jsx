@@ -16,6 +16,7 @@ import { currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
 import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Trash2, Download as DLIcon, Printer, FileSpreadsheet } from "lucide-react";
 import { toast } from "sonner";
+import PdfFrame from "@/components/erp/PdfFrame";
 
 const DEFAULT_COL_WIDTHS = { date: 110, code: 130, party: 220, amount: 120, balance: 130, dueDate: 110, status: 100 };
 const EMPTY_FILTERS = {
@@ -321,7 +322,7 @@ export default function PurchaseBills() {
                       <Td className="text-right whitespace-nowrap">
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => previewPdf(row)} title="Preview PDF"><Eye className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => downloadPdf(row)} title="Download PDF"><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(row)} title="Email"><Mail className="h-4 w-4 text-red-600" /></Button>
+                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(row)} title="Delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
                       </Td>
@@ -337,16 +338,16 @@ export default function PurchaseBills() {
       <Dialog open={previewOpen} onOpenChange={(v) => { if (!v) closePreview(); }}>
         <DialogContent className="rounded-sm max-w-5xl p-0 overflow-hidden" data-testid="pdf-preview-dialog">
           <DialogHeader className="px-5 py-3 border-b border-slate-200">
-            <DialogTitle className="font-display flex items-center justify-between">
-              <span>{previewRow?.code} — PDF Preview</span>
+            <DialogTitle className="font-display flex flex-wrap items-center justify-between gap-2 pr-9">
+              <span>{previewRow?.code} — PDF preview</span>
               <span className="flex gap-2">
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && downloadPdf(previewRow)}><DLIcon className="h-4 w-4 mr-1" /> Download</Button>
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailDoc(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
               </span>
             </DialogTitle>
           </DialogHeader>
-          <div className="bg-slate-100 h-[78vh]">
-            {previewUrl ? <iframe title="pdf-preview" src={previewUrl} className="w-full h-full border-0" /> : (
+          <div className="bg-slate-100 h-[70dvh] sm:h-[78vh]">
+            {previewUrl ? <PdfFrame src={previewUrl} /> : (
               <div className="flex items-center justify-center h-full text-slate-500 text-sm">Loading...</div>
             )}
           </div>

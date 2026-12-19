@@ -83,7 +83,7 @@ export default function FinancialStatements() {
         <div className="text-[11px] text-slate-400 mt-2">Opening capital shows real equity (removes the balancing figure); opening stock feeds Cost of Goods Sold.</div>
       </div>
 
-      <div className="flex gap-1 border-b border-slate-200 mb-4">
+      <div className="flex gap-1 border-b border-slate-200 mb-4 overflow-x-auto no-scrollbar [&>button]:shrink-0 [&>button]:whitespace-nowrap" role="tablist">
         {[["pnl", "Profit & Loss"], ["bs", "Balance Sheet"]].map(([k, l]) => (
           <button key={k} onClick={() => setTab(k)} className={`px-4 py-2 text-sm font-medium -mb-px border-b-2 ${tab === k ? "border-red-600 text-red-600" : "border-transparent text-slate-500 hover:text-slate-700"}`}>{l}</button>
         ))}

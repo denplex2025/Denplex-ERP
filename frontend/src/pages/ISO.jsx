@@ -1086,7 +1086,7 @@ export default function ISO() {
         <p className="text-sm text-slate-500">Quality Management System registers, aligned to your documented formats.</p>
       </div>
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="rounded-sm bg-slate-100 flex-wrap h-auto">
+        <TabsList>
           <TabsTrigger value="ncr" className="rounded-sm"><ClipboardList className="w-4 h-4 mr-1" /> NCR</TabsTrigger>
           <TabsTrigger value="capa" className="rounded-sm"><ShieldCheck className="w-4 h-4 mr-1" /> CAPA</TabsTrigger>
           <TabsTrigger value="calibration" className="rounded-sm"><Gauge className="w-4 h-4 mr-1" /> Calibration</TabsTrigger>

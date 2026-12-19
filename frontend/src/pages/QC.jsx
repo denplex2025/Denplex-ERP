@@ -76,7 +76,7 @@ function ParameterQC() {
       </div>
       <Card>
         {items.length === 0 ? <Empty label="No QC reports yet." /> : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead><tr><Th>Code</Th><Th>WO</Th><Th>Inspector</Th><Th>Parameter</Th><Th>Spec</Th><Th>Measured</Th><Th>Result</Th><Th>Photos</Th><Th>Date</Th><Th></Th></tr></thead>
             <tbody>
               {items.map(r => (
@@ -379,7 +379,7 @@ function DimensionalQC() {
         {items.length === 0 ? (
           <Empty label="No dimensional inspections yet." />
         ) : (
-          <table className="w-full">
+          <table className="erp-stack w-full">
             <thead>
               <tr>
                 <Th>Code</Th>
@@ -433,7 +433,7 @@ function DimensionalQC() {
 
           <ZoomBox>
           {/* Header Section */}
-          <div className="grid grid-cols-3 gap-3 border-b pb-3 mb-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-b pb-3 mb-3">
             <Field label="Part Name *">
               <Input value={form.part_name || ""} onChange={(e) => setF("part_name", e.target.value)} />
             </Field>
@@ -456,9 +456,9 @@ function DimensionalQC() {
 
           {/* Dimensions Section */}
           <div className="mb-4">
-            <div className="flex justify-between items-center mb-2">
+            <div className="flex flex-wrap justify-between items-center gap-2 mb-2">
               <Label className="font-semibold">Dimensions / Parameters</Label>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <input ref={fileRef} type="file" accept=".pdf,image/*" hidden onChange={extractFromDrawing} />
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => fileRef.current?.click()}
                   title="Extract dimensions from an engineering drawing using AI">
@@ -472,9 +472,9 @@ function DimensionalQC() {
             {(!form.dimensions || form.dimensions.length === 0) ? (
               <p className="text-sm text-slate-500">No dimensions added yet.</p>
             ) : (
-              <div className="grid grid-cols-5 gap-2 mb-2">
+              <div className="grid grid-cols-1 gap-2 mb-2">
                 {form.dimensions.map((dim, i) => (
-                  <div key={i} className="col-span-5 grid grid-cols-5 gap-2 p-2 border rounded bg-slate-50">
+                  <div key={i} className="grid grid-cols-2 sm:grid-cols-5 gap-2 p-2 border rounded bg-slate-50">
                     <Field label="Label">
                       <Input
                         size="sm"

@@ -106,7 +106,7 @@ export default function Expenses() {
       </div>
 
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="rounded-sm bg-slate-100 mb-4">
+        <TabsList className="mb-4">
           <TabsTrigger value="category" className="rounded-sm" data-testid="tab-category">Category</TabsTrigger>
           <TabsTrigger value="items" className="rounded-sm" data-testid="tab-items">All Expenses</TabsTrigger>
         </TabsList>
@@ -146,7 +146,7 @@ export default function Expenses() {
                     </div>
                   </div>
                   {selectedCatExps.length === 0 ? <Empty label="No expenses in this category." /> : (
-                    <table className="w-full">
+                    <table className="erp-stack w-full">
                       <thead><tr><Th>Date</Th><Th>Exp No.</Th><Th>Party</Th><Th>Payment Type</Th><Th>Amount</Th><Th>Balance</Th><Th>Status</Th></tr></thead>
                       <tbody>
                         {selectedCatExps.map(e => (
@@ -172,7 +172,7 @@ export default function Expenses() {
         <TabsContent value="items">
           <Card>
             {exps.length === 0 ? <Empty label="No expenses recorded yet." /> : (
-              <table className="w-full">
+              <table className="erp-stack w-full">
                 <thead><tr><Th>Date</Th><Th>Exp No.</Th><Th>Category</Th><Th>Party</Th><Th>Amount</Th><Th>Status</Th></tr></thead>
                 <tbody>
                   {[...exps].sort((a, b) => (b.date || "").localeCompare(a.date || "")).map(e => (

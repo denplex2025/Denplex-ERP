@@ -182,7 +182,7 @@ function NewPart({ onClose, onSaved }) {
           <Fld label="Size"><Input value={f.size} onChange={e => set("size", e.target.value)} placeholder="M6x20" /></Fld>
         </div>
         <Fld label="Material"><Input value={f.material} onChange={e => set("material", e.target.value)} placeholder="Grade 12.9 / SS304" /></Fld>
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <Fld label="HSN"><Input value={f.hsn} onChange={e => set("hsn", e.target.value)} /></Fld>
           <Fld label="GST%"><Input type="number" value={f.gst_rate} onChange={e => set("gst_rate", e.target.value)} /></Fld>
           <Fld label="Est. Cost"><Input type="number" value={f.unit_cost} onChange={e => set("unit_cost", e.target.value)} /></Fld>

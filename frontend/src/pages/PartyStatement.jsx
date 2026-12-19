@@ -155,7 +155,7 @@ export default function PartyStatement() {
               </div>
             </div>
             {!stmt.transactions?.length ? <Empty label="No transactions in this range." /> : (
-              <table className="w-full">
+              <table className="erp-stack w-full">
                 <thead><tr><Th>#</Th><Th>Date</Th><Th>Type</Th><Th>Reference</Th><Th className="text-right">Debit</Th><Th className="text-right">Credit</Th><Th className="text-right">Running</Th></tr></thead>
                 <tbody>
                   {stmt.transactions.map((t, i) => (
