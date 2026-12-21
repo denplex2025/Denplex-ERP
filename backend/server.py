@@ -19856,7 +19856,7 @@ async def public_social_media(file_id: str, token: str, name: str, request: Requ
         if start > end:
             return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
         status_code = 206
-    await grid.seek(start)
+    grid.seek(start)  # Motor's GridOut.seek is synchronous; awaiting it raised TypeError (500)
 
     async def body():
         left = end - start + 1
