@@ -127,7 +127,13 @@ def check_locator_count(scheme: Dict[str, Any]) -> List[Finding]:
     for l in fixed:
         by_datum.setdefault((l.get("datum") or "?").upper(), []).append(l)
 
-    n_fixed = len(fixed)
+    # A locator can stand for more than one contact point: a round pin in a hole stops two
+    # translations, so the generator sends it with points=2. Without the field it counts as one,
+    # as before.
+    def _pts(ls):
+        return sum(int(l.get("points") or 1) for l in ls)
+
+    n_fixed = _pts(fixed)
     if n_fixed > 6:
         out.append(Finding(
             ERROR, "LOCATING/3-2-1",
@@ -145,7 +151,7 @@ def check_locator_count(scheme: Dict[str, Any]) -> List[Finding]:
             value=n_fixed, limit=6))
 
     for datum, want in (("A", 3), ("B", 2), ("C", 1)):
-        got = len(by_datum.get(datum, []))
+        got = _pts(by_datum.get(datum, []))
         if got and got != want:
             out.append(Finding(
                 ERROR if got > want else WARN, "LOCATING/3-2-1",
@@ -318,7 +324,10 @@ def check_clamp_placement(scheme: Dict[str, Any]) -> List[Finding]:
     if not clamps:
         return [Finding(NOT_CHECKED, "CLAMPING/placement", "no clamps given")]
 
-    supports = [l["pos"] for l in scheme.get("locators", [])]
+    # Anything solid under the part counts as support: locators, and work supports (adjustable
+    # supports set after clamping), which the generator sends separately.
+    supports = [l["pos"] for l in scheme.get("locators", []) if l.get("pos")]
+    supports += [s["pos"] for s in (scheme.get("supports") or []) if s.get("pos")]
     reach = float(scheme.get("support_reach_mm") or 25.0)
 
     for cl in clamps:

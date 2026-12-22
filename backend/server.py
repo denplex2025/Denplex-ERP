@@ -16742,6 +16742,426 @@ async def fixture_sketch(inp: FixtureSketchIn, user=Depends(require_roles("admin
     svg = re.sub(r"<script.*?</script>", "", svg, flags=re.S | re.I)
     return {"svg": svg, "ok": bool(svg), "hint": ("" if svg else text[:300])}
 
+# ---------------------------------------------------------------------------
+# AI Fixture Generator v2 (rebuilt Dec 2026). The engineering lives in fixture_engine.py, the
+# geometry in cad-service/fixture_v2.py. Flow: read the part (faces, holes) -> the engineer
+# confirms datums and the job -> readiness check -> ONE design call, at most ONE fix call when
+# the checks find hard errors -> real 3D build -> engineer review. Table edits rebuild with no AI
+# call; a revision in words sends only the current scheme. The old page stays at /fixture/concept.
+# ---------------------------------------------------------------------------
+import fixture_engine as _fx
+
+_FX_ROLES = ("admin", "manager", "production", "design", "trial")
+_FX_SETTINGS_ID = "fixture_v2_settings"
+_FX_FILE_LIMIT = 12 * 1024 * 1024          # base64 bytes kept per file (MongoDB documents stop at 16 MB)
+_FX_TASKS: set = set()                     # running design jobs (kept so they are not garbage-collected)
+
+
+async def _fx_expire_stuck():
+    """A design job lost to a restart would show 'designing' for ever: mark it failed after 20 min."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+    await db.fixture_concepts.update_many(
+        {"status": "designing", "updated_at": {"$lt": cutoff}},
+        {"$set": {"status": "failed", "stage": "", "error": "The design was interrupted (the server restarted). Start it again."}})
+
+
+async def _fx_settings() -> Dict[str, Any]:
+    doc = await db.settings.find_one({"_id": _FX_SETTINGS_ID}, {"_id": 0}) or {}
+    val = doc.get("value") or {}
+    parts = val.get("parts") or []
+    have = {p.get("key") for p in parts}
+    parts += [p for p in _fx.default_parts() if p["key"] not in have]
+    return {"parts": parts, "plate_rate_per_kg_inr": float(val.get("plate_rate_per_kg_inr") or 0),
+            "usd_inr": float(val.get("usd_inr") or 88.0),
+            "hydraulic_bar": float(val.get("hydraulic_bar") or 70.0),
+            "pneumatic_bar": float(val.get("pneumatic_bar") or 6.0),
+            "machine_rate_inr": float(val.get("machine_rate_inr") or 0)}
+
+
+@api.get("/fixture/v2/settings")
+async def fixture_v2_settings_get(user=Depends(require_roles(*_FX_ROLES))):
+    return await _fx_settings()
+
+
+@api.put("/fixture/v2/settings")
+async def fixture_v2_settings_put(body: Dict[str, Any], user=Depends(require_roles("admin", "manager"))):
+    cur = await _fx_settings()
+    parts = []
+    for p in (body.get("parts") or cur["parts"]):
+        key = str(p.get("key") or "").strip()[:60]
+        if not key:
+            continue
+        parts.append({"key": key, "name": str(p.get("name") or key)[:120],
+                      "unit_price_inr": max(0.0, float(p.get("unit_price_inr") or 0)),
+                      "lead_days": max(0, int(p.get("lead_days") or 0))})
+    val = {"parts": parts}
+    for k in ("plate_rate_per_kg_inr", "usd_inr", "hydraulic_bar", "pneumatic_bar", "machine_rate_inr"):
+        v = body.get(k, cur.get(k))
+        val[k] = max(0.0, float(v or 0))
+    await db.settings.update_one({"_id": _FX_SETTINGS_ID}, {"$set": {"value": val}}, upsert=True)
+    return await _fx_settings()
+
+
+async def _fx_cad(path: str, payload: Dict[str, Any], timeout: float = 180) -> Dict[str, Any]:
+    if not CAD_SERVICE_URL:
+        raise HTTPException(503, "The CAD service is not configured (CAD_SERVICE_URL).")
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as cx:
+            r = await cx.post(f"{CAD_SERVICE_URL}{path}", json=payload)
+    except Exception as e:
+        raise HTTPException(502, f"Could not reach the CAD service: {e}")
+    if r.status_code >= 400:
+        try:
+            msg = r.json().get("detail")
+        except Exception:
+            msg = r.text[:200]
+        raise HTTPException(r.status_code if r.status_code < 500 else 502, msg or "CAD service error")
+    return r.json()
+
+
+class FixturePartIn(BaseModel):
+    step_base64: str
+
+
+@api.post("/fixture/v2/part")
+async def fixture_v2_part(inp: FixturePartIn, user=Depends(require_roles(*_FX_ROLES))):
+    """Read the part's faces and holes as modelled, with a first guess at datums A, B, C."""
+    r = await _fx_cad("/fixture-v2/part", {"step_base64": inp.step_base64, "views": 3})
+    return {"features": r.get("features"), "views": r.get("views") or []}
+
+
+def _fx_map_ids(raw: Dict[str, Any], ori: Dict[str, Any]) -> Dict[str, str]:
+    """Raw face/hole id -> the same face/hole after the part is turned onto its datums."""
+    # Both reads move the part so its box starts at 0,0,0: undo the first read's shift, then
+    # rotate and apply the second read's shift.
+    m = ori.get("rotation") or [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    sh = ori.get("shift") or [0, 0, 0]
+    sh0 = raw.get("shift") or [0, 0, 0]
+
+    def tp(p):
+        q = [p[k] - sh0[k] for k in range(3)]
+        return [sum(m[i][j] * q[j] for j in range(3)) + sh[i] for i in range(3)]
+
+    def close(a, b, tol):
+        return all(abs(a[i] - b[i]) <= tol for i in range(3))
+
+    out = {}
+    for f in raw.get("faces") or []:
+        c = tp(f["center"])
+        hit = next((g for g in ori.get("faces") or [] if abs(g["area_mm2"] - f["area_mm2"]) < 1 and close(g["center"], c, 0.6)), None)
+        if hit:
+            out[f["id"]] = hit["id"]
+    for h in raw.get("holes") or []:
+        c = tp(h["center"])
+        hit = next((g for g in ori.get("holes") or [] if abs(g["diameter_mm"] - h["diameter_mm"]) < 0.05 and close(g["center"], c, 0.6)), None)
+        if hit:
+            out[h["id"]] = hit["id"]
+    return out
+
+
+def _fx_public(doc: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in (doc or {}).items() if k not in ("_id",)}
+
+
+class FixtureReadinessIn(BaseModel):
+    inputs: Dict[str, Any] = {}
+    features: Optional[Dict[str, Any]] = None
+
+
+@api.post("/fixture/v2/readiness")
+async def fixture_v2_readiness(body: FixtureReadinessIn, user=Depends(require_roles(*_FX_ROLES))):
+    r = _fx.readiness(body.inputs or {}, body.features)
+    st = await _fx_settings()
+    r["estimate"] = _fx.estimate_first_run_inr(st["usd_inr"], bool((body.inputs or {}).get("has_drawing")),
+                                               3 if body.features else 0)
+    r["model"] = _fx.FIXTURE_MODEL
+    return r
+
+
+class FixtureGenerateIn(BaseModel):
+    inputs: Dict[str, Any]
+    step_base64: str = ""
+    drawing_base64: str = ""
+    drawing_mime: str = ""
+
+
+async def _fx_load_file(cid: str, kind: str) -> str:
+    f = await db.fixture_concept_files.find_one({"concept_id": cid, "kind": kind}, {"_id": 0, "data": 1})
+    return (f or {}).get("data") or ""
+
+
+async def _fx_save_file(cid: str, kind: str, data: str, name: str = ""):
+    if not data or len(data) > _FX_FILE_LIMIT:
+        return False
+    await db.fixture_concept_files.update_one({"concept_id": cid, "kind": kind},
+                                              {"$set": {"data": data, "name": name, "updated_at": now_iso()}},
+                                              upsert=True)
+    return True
+
+
+async def _fx_machine(mid: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not mid:
+        return None
+    return await db.machines.find_one({"id": mid}, {"_id": 0})
+
+
+async def _fx_build_and_finish(doc: Dict[str, Any], scheme: Dict[str, Any], st: Dict[str, Any]) -> Dict[str, Any]:
+    """Size clamps, build the 3D model, run every check with the real plate, price the parts list."""
+    inp, feat = doc["inputs"], doc.get("features")
+    machine = await _fx_machine(inp.get("machine_id"))
+    pre = _fx.finalise(scheme, feat, inp, machine, None)
+    size = _fx.part_size_of(feat, inp)
+    spec = _fx.build_spec(scheme, size)
+    build: Dict[str, Any] = {}
+    try:
+        step = await _fx_load_file(doc["id"], "part_step")
+        b = await _fx_cad("/fixture-v2/build", {"spec": spec, "part_step_base64": step,
+                                                "orient": doc.get("orient"), "views": 3}, timeout=240)
+        build = {k: b.get(k) for k in ("plate", "part_offsets", "overall_mm", "fixture_mass_kg")}
+        build["views"] = b.get("views") or []
+        stamp = (doc.get("revision") or 0) + 1
+        build["files"] = {
+            "step": await _fx_save_file(doc["id"], "fixture_step", b.get("step_base64") or "", f"fixture_rev{stamp}.step"),
+            "glb": await _fx_save_file(doc["id"], "fixture_glb", b.get("glb_base64") or "", f"fixture_rev{stamp}.glb"),
+        }
+    except HTTPException as e:
+        build = {"error": f"The 3D model could not be built: {e.detail}"}
+    final = _fx.finalise(scheme, feat, inp, machine, build or None, pre["cutting"])
+    rate = float((machine or {}).get("hourly_rate") or st.get("machine_rate_inr") or 0)
+    bom = _fx.bom_and_cost(scheme, inp, build, st["parts"], st, rate)
+    return {"scheme": scheme, "cutting": final["cutting"], "clamping": final["clamping"], "checks": final["checks"],
+            "build": build, "bom": bom, "machine_name": (machine or {}).get("name")}
+
+
+def _fx_run_record(kind: str, info: Dict[str, Any], st: Dict[str, Any], note: str = "") -> Dict[str, Any]:
+    return {"kind": kind, "at": now_iso(), "model": info.get("model"), "input_tokens": info.get("input_tokens"),
+            "output_tokens": info.get("output_tokens"), "cost_usd": info.get("cost_usd") or 0,
+            "cost_inr": _fx.ai_cost_inr(info.get("cost_usd") or 0, st["usd_inr"]), "note": note}
+
+
+async def _fx_save(doc: Dict[str, Any], result: Optional[Dict[str, Any]], kind: str, by: str, request_text: str = ""):
+    if result is not None:
+        doc.update({k: result[k] for k in ("scheme", "cutting", "clamping", "checks", "build", "bom", "machine_name")})
+        doc["revision"] = (doc.get("revision") or 0) + 1
+        hist = doc.get("history") or []
+        hist.append({"rev": doc["revision"], "kind": kind, "at": now_iso(), "by": by, "request": request_text[:1000],
+                     "verdict": result["checks"]["verdict"], "errors": result["checks"]["counts"]["error"]})
+        doc["history"] = hist[-30:]
+    doc["ai_cost_inr_total"] = round(sum(r.get("cost_inr") or 0 for r in doc.get("ai_runs") or []), 1)
+    doc["ai_runs_count"] = len(doc.get("ai_runs") or [])
+    doc["updated_at"] = now_iso()
+    await db.fixture_concepts.replace_one({"id": doc["id"]}, doc, upsert=True)
+
+
+async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: str):
+    """Background: orient the part, ONE design call, at most ONE fix call, build, save."""
+    doc = await db.fixture_concepts.find_one({"id": cid}, {"_id": 0})
+    if not doc:
+        return
+    st = await _fx_settings()
+    try:
+        inp = doc["inputs"]
+        feat = None
+        views: List[str] = []
+        if step_b64:
+            doc["stage"] = "Reading the part"
+            await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
+            raw = (await _fx_cad("/fixture-v2/part", {"step_base64": step_b64, "views": 0})).get("features") or {}
+            fm = {f["id"]: f for f in raw.get("faces") or []}
+            d = inp.get("datums") or {}
+            a = fm.get(d.get("a") or "")
+            b = fm.get(d.get("b") or "")
+            orient = {"a": a["normal"], "b": b["normal"] if b else None} if a else None
+            ori = await _fx_cad("/fixture-v2/part", {"step_base64": step_b64, "orient": orient, "views": 3})
+            feat = ori.get("features") or {}
+            views = ori.get("views") or []
+            idmap = _fx_map_ids(raw, feat)
+            inp["datums_as_modelled"] = dict(d)
+            inp["datums"] = {k: idmap.get(v) for k, v in d.items() if v}
+            inp["machined_faces"] = [idmap[x] for x in inp.get("machined_faces") or [] if x in idmap]
+            inp["machined_holes"] = [idmap[x] for x in inp.get("machined_holes") or [] if x in idmap]
+            doc.update({"features": feat, "orient": orient, "part_views": views, "inputs": inp})
+        machine = await _fx_machine(inp.get("machine_id"))
+        doc["stage"] = "Designing the fixture"
+        await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
+        content = _fx.design_content(inp, feat or {}, machine, views, drawing if drawing.get("data") else None)
+        scheme, info = await _fx.ask_scheme(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, content)
+        doc.setdefault("ai_runs", []).append(_fx_run_record("design", info, st))
+        pre = _fx.finalise(scheme, feat, inp, machine, None)
+        if pre["checks"]["counts"]["error"]:
+            # One fix round, no pictures: the scheme and what the checks found.
+            doc["stage"] = "Fixing what the checks found"
+            await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
+            first_errors = pre["checks"]["counts"]["error"]
+            content = _fx.fix_content(inp, feat or {}, machine, scheme, pre["checks"]["findings"])
+            fixed, info2 = await _fx.ask_scheme(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, content)
+            doc["ai_runs"].append(_fx_run_record("auto_fix", info2, st, f"{first_errors} check errors in the first answer"))
+            scheme = fixed
+        doc["stage"] = "Building the 3D model"
+        await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
+        result = await _fx_build_and_finish(doc, scheme, st)
+        doc["status"] = "draft"
+        doc["stage"] = ""
+        await _fx_save(doc, result, "generate", by)
+    except _fx.FixtureAIError as e:
+        doc.update({"status": "failed", "stage": "", "error": e.message})
+        await _fx_save(doc, None, "generate", by)
+    except HTTPException as e:
+        doc.update({"status": "failed", "stage": "", "error": str(e.detail)})
+        await _fx_save(doc, None, "generate", by)
+    except Exception as e:  # pragma: no cover
+        logging.getLogger(__name__).exception("fixture v2 design failed")
+        doc.update({"status": "failed", "stage": "", "error": f"Design failed: {type(e).__name__}: {e}"})
+        await _fx_save(doc, None, "generate", by)
+
+
+@api.post("/fixture/v2/generate")
+async def fixture_v2_generate(body: FixtureGenerateIn, user=Depends(require_roles(*_FX_ROLES))):
+    if not ANTHROPIC_API_KEY:
+        raise HTTPException(503, "AI is not configured. Set ANTHROPIC_API_KEY in the backend environment.")
+    inp = dict(body.inputs or {})
+    inp["has_drawing"] = bool(body.drawing_base64)
+    feats_hint = inp.pop("features", None)
+    ready = _fx.readiness(inp, feats_hint if body.step_base64 else None)
+    if not ready["ready"]:
+        raise HTTPException(400, "Not ready to design yet: " + " ".join(ready["missing"]))
+    cid = str(uuid.uuid4())
+    code = await gen_code("FXC", "fixture_concept")
+    by = user.get("name") or user.get("email") or ""
+    doc = {"id": cid, "code": code, "status": "designing", "stage": "Starting",
+           "part_name": inp.get("part_name") or "", "customer": inp.get("customer") or "",
+           "operation": inp.get("operation"), "inputs": inp, "revision": 0, "ai_runs": [], "history": [],
+           "review": {"status": "draft", "notes": []},
+           "created_by": user.get("id"), "created_by_name": by, "created_at": now_iso(), "updated_at": now_iso()}
+    if body.step_base64:
+        if not await _fx_save_file(cid, "part_step", body.step_base64, inp.get("part_file_name") or "part.step"):
+            raise HTTPException(413, "The STEP file is too large to keep (12 MB limit). Simplify or compress it.")
+    await db.fixture_concepts.insert_one(dict(doc))
+    task = asyncio.create_task(_fx_design_job(cid, body.step_base64,
+                                              {"data": body.drawing_base64, "mime": body.drawing_mime}, by))
+    _FX_TASKS.add(task)
+    task.add_done_callback(_FX_TASKS.discard)
+    return {"id": cid, "code": code, "status": "designing"}
+
+
+@api.get("/fixture/v2/concepts")
+async def fixture_v2_list(user=Depends(require_roles(*_FX_ROLES))):
+    await _fx_expire_stuck()
+    rows = await db.fixture_concepts.find({}, {"_id": 0, "id": 1, "code": 1, "part_name": 1, "customer": 1,
+                                                "operation": 1, "status": 1, "stage": 1, "revision": 1, "review": 1,
+                                                "ai_cost_inr_total": 1, "ai_runs_count": 1, "created_at": 1,
+                                                "updated_at": 1, "created_by_name": 1, "checks.verdict": 1,
+                                                "checks.counts": 1}).sort("updated_at", -1).to_list(500)
+    return rows
+
+
+@api.get("/fixture/v2/concepts/{cid}")
+async def fixture_v2_get(cid: str, user=Depends(require_roles(*_FX_ROLES))):
+    await _fx_expire_stuck()
+    doc = await db.fixture_concepts.find_one({"id": cid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Concept not found")
+    st = await _fx_settings()
+    doc["estimate"] = _fx.estimate_first_run_inr(st["usd_inr"], False, 0)
+    return doc
+
+
+@api.get("/fixture/v2/concepts/{cid}/file/{kind}")
+async def fixture_v2_file(cid: str, kind: str, user=Depends(require_roles(*_FX_ROLES))):
+    if kind not in ("fixture_step", "fixture_glb", "part_step"):
+        raise HTTPException(404, "Unknown file")
+    f = await db.fixture_concept_files.find_one({"concept_id": cid, "kind": kind}, {"_id": 0})
+    if not f:
+        raise HTTPException(404, "File not found")
+    raw = base64.b64decode(f["data"].split(",")[-1])
+    mt = "model/gltf-binary" if kind.endswith("glb") else "application/step"
+    return Response(content=raw, media_type=mt,
+                    headers={"Content-Disposition": f'attachment; filename="{f.get("name") or kind}"'})
+
+
+class FixtureEditIn(BaseModel):
+    scheme: Dict[str, Any]
+    note: str = ""
+
+
+@api.post("/fixture/v2/concepts/{cid}/edit")
+async def fixture_v2_edit(cid: str, body: FixtureEditIn, user=Depends(require_roles(*_FX_ROLES))):
+    """The engineer's own changes to the scheme: re-check and rebuild, no AI call, no AI cost."""
+    doc = await db.fixture_concepts.find_one({"id": cid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Concept not found")
+    if doc.get("status") == "designing":
+        raise HTTPException(409, "This concept is still being designed.")
+    st = await _fx_settings()
+    result = await _fx_build_and_finish(doc, body.scheme, st)
+    doc["review"] = {**(doc.get("review") or {}), "status": "draft"}
+    await _fx_save(doc, result, "edit", user.get("name") or "", body.note)
+    return doc
+
+
+class FixtureReviseIn(BaseModel):
+    request: str
+
+
+@api.post("/fixture/v2/concepts/{cid}/revise")
+async def fixture_v2_revise(cid: str, body: FixtureReviseIn, user=Depends(require_roles(*_FX_ROLES))):
+    """A change asked in words: ONE AI call with the current scheme and no pictures."""
+    if not ANTHROPIC_API_KEY:
+        raise HTTPException(503, "AI is not configured. Set ANTHROPIC_API_KEY in the backend environment.")
+    req = (body.request or "").strip()
+    if len(req) < 4:
+        raise HTTPException(400, "Say what to change.")
+    doc = await db.fixture_concepts.find_one({"id": cid}, {"_id": 0})
+    if not doc or not doc.get("scheme"):
+        raise HTTPException(404, "Concept not found")
+    if doc.get("status") == "designing":
+        raise HTTPException(409, "This concept is still being designed.")
+    st = await _fx_settings()
+    machine = await _fx_machine(doc["inputs"].get("machine_id"))
+    findings = (doc.get("checks") or {}).get("findings") or []
+    content = _fx.fix_content(doc["inputs"], doc.get("features") or {}, machine, doc["scheme"], findings, req)
+    try:
+        scheme, info = await _fx.ask_scheme(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, content)
+    except _fx.FixtureAIError as e:
+        raise HTTPException(e.status, e.message)
+    doc.setdefault("ai_runs", []).append(_fx_run_record("revision", info, st, req[:200]))
+    result = await _fx_build_and_finish(doc, scheme, st)
+    doc["review"] = {**(doc.get("review") or {}), "status": "draft"}
+    await _fx_save(doc, result, "revision", user.get("name") or "", req)
+    return doc
+
+
+class FixtureReviewIn(BaseModel):
+    status: Literal["draft", "checked", "approved", "rejected"]
+    note: str = ""
+
+
+@api.post("/fixture/v2/concepts/{cid}/review")
+async def fixture_v2_review(cid: str, body: FixtureReviewIn, user=Depends(require_roles("admin", "manager", "design", "production"))):
+    doc = await db.fixture_concepts.find_one({"id": cid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Concept not found")
+    if body.status == "approved" and ((doc.get("checks") or {}).get("counts") or {}).get("error"):
+        raise HTTPException(400, "Clear the errors in Checks before approving: edit the scheme or ask for a revision.")
+    rv = doc.get("review") or {"notes": []}
+    rv["status"] = body.status
+    rv.setdefault("notes", []).append({"at": now_iso(), "by": user.get("name") or user.get("email") or "",
+                                       "status": body.status, "note": body.note[:1000], "rev": doc.get("revision")})
+    if body.status == "approved":
+        rv["approved_rev"] = doc.get("revision")
+        rv["approved_by"] = user.get("name") or user.get("email") or ""
+        rv["approved_at"] = now_iso()
+    await db.fixture_concepts.update_one({"id": cid}, {"$set": {"review": rv, "updated_at": now_iso()}})
+    return {"ok": True, "review": rv}
+
+
+@api.delete("/fixture/v2/concepts/{cid}")
+async def fixture_v2_delete(cid: str, user=Depends(require_roles("admin"))):
+    await db.fixture_concepts.delete_one({"id": cid})
+    await db.fixture_concept_files.delete_many({"concept_id": cid})
+    return {"ok": True}
+
+
 # ---------------- Trial Signup ----------------
 @api.post("/trial/request")
 async def submit_trial_request(payload: TrialRequestIn):

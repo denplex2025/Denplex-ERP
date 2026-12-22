@@ -525,3 +525,66 @@ def drawing_geometry(inp: DrawingGeometryIn):
     except Exception as e:
         return {"ok": False, "reason": "error", "message": f"The free reader could not read this file ({str(e)[:200]}). "
                                                            "Type the part in below, or use an AI level."}
+
+
+# ---------------- Fixture generator v2 (part reading + real fixture assembly) ----------------
+# See fixture_v2.py. /fixture-v2/part lists the part's faces and holes (optionally after turning
+# it onto its datums); /fixture-v2/build builds the checked scheme into a STEP + GLB assembly.
+
+class FixtureV2PartIn(BaseModel):
+    step_base64: str
+    orient: Optional[dict] = None      # {"a": [nx,ny,nz], "b": [nx,ny,nz]} outward normals of datums A, B
+    views: int = 3
+
+
+@app.post("/fixture-v2/part")
+def fixture_v2_part(inp: FixtureV2PartIn):
+    import fixture_v2 as fx
+    raw = base64.b64decode((inp.step_base64 or "").split(",")[-1])
+    if not raw:
+        raise HTTPException(400, "Empty STEP payload")
+    try:
+        feat, shape = fx.read_part(raw, inp.orient)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the STEP part: {e}")
+    views = []
+    if inp.views:
+        import cadquery as cq
+        try:
+            views = _render_views_best(cq.Workplane("XY").add(shape), inp.views, tempfile.mkdtemp())
+        except Exception:
+            views = []
+    return {"ok": True, "features": feat, "views": views}
+
+
+class FixtureV2BuildIn(BaseModel):
+    spec: dict
+    part_step_base64: str = ""
+    orient: Optional[dict] = None
+    views: int = 3
+
+
+@app.post("/fixture-v2/build")
+def fixture_v2_build(inp: FixtureV2BuildIn):
+    import fixture_v2 as fx
+    part_shape = None
+    if inp.part_step_base64:
+        try:
+            raw = base64.b64decode(inp.part_step_base64.split(",")[-1])
+            part_shape, _m, _s = fx.oriented_part(raw, inp.orient)
+        except Exception:
+            part_shape = None       # build around a box of the part's size instead
+    try:
+        res = fx.build_fixture(inp.spec, part_shape)
+    except Exception as e:
+        raise HTTPException(400, f"Could not build the fixture: {e}")
+    views = []
+    try:
+        views = _render_views_best(res["compound"], inp.views, tempfile.mkdtemp())
+    except Exception:
+        views = []
+    files = res.pop("files", {})
+    res.pop("compound", None)
+    return {"ok": True, **res, "views": views,
+            "step_base64": base64.b64encode(files["step"]).decode() if files.get("step") else "",
+            "glb_base64": base64.b64encode(files["glb"]).decode() if files.get("glb") else ""}

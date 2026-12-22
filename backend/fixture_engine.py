@@ -1,0 +1,987 @@
+"""
+AI fixture generator v2: the engineering half.
+
+WHY THIS WAS REBUILT
+--------------------
+The first generator produced poor concepts for three reasons, all fixed here:
+  1. Its prompt opened with Denplex's tube-BRAZING house style (base plate + V-cradle posts) and
+     applied it to every part. Here each operation gets its own knowledge pack; brazing keeps the
+     house style, a milled casting gets machining rules.
+  2. It only knew the part's outside size, so it guessed datums. Here the CAD service reads the
+     STEP part's real faces and holes, the engineer confirms datums A/B/C, and the part is turned
+     onto those datums before the AI sees a single coordinate.
+  3. Nothing checked its answer. Here the answer must be a STRUCTURED scheme (coordinates, types,
+     which hole each pin goes in), the arithmetic (cutting force, clamp force, cylinder bore) is
+     done in code, fixture_checks.py reviews it, and any hard error goes back to the AI once to
+     fix BEFORE a person sees the result.
+
+Neel's requirement (Dec 2026): right the first time, two or three tries at most, because each AI
+run costs money. So:
+  - readiness() blocks the AI call until every input that decides the design is given.
+  - generate() makes ONE design call, plus at most ONE fix call if the checks find hard errors.
+  - Edits typed into the scheme table rebuild the model with NO AI call.
+  - A revision in words sends only the current scheme and the request (no pictures), so it is
+    a fraction of the first call's cost.
+
+Nothing here touches the database or the web; server.py does that.
+Coordinates: the PART frame from the CAD service, after orientation. Datum A (primary) is the
+part's underside at z = 0, datum B the front face at y = 0, X along the part, Z up, millimetres.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from typing import Any, Dict, List, Optional, Tuple
+
+from fixture_checks import ERROR, NOT_CHECKED, OK, WARN, Finding, review
+
+try:
+    from fixture_rules import FIXTURE_DESIGN_RULES
+except Exception:  # pragma: no cover
+    FIXTURE_DESIGN_RULES = ""
+
+# ----------------------------------------------------------------------------- model settings
+
+FIXTURE_MODEL = os.environ.get("FIXTURE_MODEL", "claude-opus-5-5")
+FIXTURE_EFFORT = os.environ.get("FIXTURE_EFFORT", "high")
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+_FALLBACK_MODELS = ("claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-6",
+                    "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2")
+PRICE_PER_MTOK = {
+    "claude-opus-5-6": (4.0, 20.0), "claude-opus-5-5": (4.0, 20.0), "claude-opus-5": (5.0, 25.0),
+    "claude-sonnet-5-6": (2.0, 10.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-sonnet-5": (2.0, 10.0),
+    "claude-haiku-5-5": (0.10, 0.50), "claude-fable-5-2": (8.0, 40.0), "claude-opus-4-8": (5.0, 25.0),
+    "claude-sonnet-4-5": (3.0, 15.0),
+}
+
+OPERATIONS = ["milling", "drilling", "turning", "grinding", "welding", "brazing", "assembly",
+              "inspection", "leak_test"]
+MACHINING_OPS = {"milling", "drilling", "turning", "grinding"}
+CLAMPING_TYPES = ["manual", "hydraulic", "pneumatic"]
+LOCATOR_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block"]
+SUPPORT_TYPES = ["work_support", "adjustable_screw", "spring_support"]
+CLAMP_TYPES = ["swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp", "push_cylinder"]
+FACES = ["-x", "+x", "-y", "+y"]
+BEARS_ON = ["flange", "rib", "boss", "solid_wall", "thin_wall", "finished_face", "weld_joint",
+            "braze_joint", "machined_datum"]
+
+# ----------------------------------------------------------------------------- operation packs
+
+PACK_MACHINING = """OPERATION PACK: MACHINING FIXTURE (VMC milling / drilling / boring)
+- The cutting force must go INTO a locator, never into a clamp. Arrange side stops so the main
+  cutting direction pushes the part onto them.
+- Rest pads (datum A) sit under solid, flat, preferably pre-machined areas; never under a face
+  that is machined in this setup.
+- Locating pins go only into real holes that are already finished (reamed or bored) before this
+  setup. Use ONE round pin plus ONE diamond pin; never a pin in a hole that is machined in this setup.
+- Clamps press down over a rest pad or a work support (within about 20 mm), onto a flange, rib or
+  boss. Keep every clamp, arm and cylinder clear of the machined faces and holes plus the tool radius,
+  so the tool path is free. Swing clamps rotate clear for loading.
+- Add a hydraulic or spring work support under any overhang or under the face being machined if it
+  would deflect or chatter; it is set AFTER clamping, so it is not a locator.
+- Chips and coolant must drain: leave gaps under the part, no pockets in the plate that trap swarf.
+- Two or more stations per plate when the batch is large and the machine table allows it.
+- Hydraulic: swing clamps / work supports at shop pressure (typically 50-70 bar from a power pack).
+  Pneumatic: 6 bar shop air, larger bores, weaker clamps; use only for light cuts or drilling."""
+
+PACK_TURNING = """OPERATION PACK: TURNING FIXTURE
+- The fixture spins: it must be balanced (add a counterweight opposite heavy offsets) and every
+  element kept inside the chuck/faceplate swing diameter.
+- Locate from a bore or a finished diameter where possible; clamp axially toward the faceplate.
+- No loose parts that can fly off; clamps must be positively retained."""
+
+PACK_WELDING = """OPERATION PACK: WELDING FIXTURE
+- Every joint must stay reachable by the torch and gun from the welder's side; no clamp on or
+  within 15 mm of a weld seam.
+- Heat makes the part grow: locate from one datum end and let the rest float (slotted or spring
+  locators); do not over-constrain.
+- Use copper or stainless contact near joints so spatter does not weld the part to the fixture;
+  allow for spatter cleaning.
+- Quick-acting toggle clamps are normal; the clamp holds parts for tacking, it does not resist a
+  cutting force."""
+
+PACK_BRAZING = """OPERATION PACK: BRAZING FIXTURE (Denplex house style, learned from real Denplex fixtures)
+- CONSTRUCTION: a flat base plate (MS or aluminium, about 12-20 mm) cut by laser or waterjet with
+  rectangular lightening cutouts. Onto it dowel and bolt VMC-machined vertical cradle posts (V-blocks,
+  zinc-plated steel) whose tops cradle the tube at each node or bend. Add a stamped part-number tag.
+- Support the tube only at straights and nodes with V-cradles; keep every BRAZE JOINT in free air so
+  the torch reaches all sides of the joint.
+- Present each joint tilted so molten flux and excess filler run off and never pool at the joint.
+- Minimise contact and heat-sinking near a joint; where contact is unavoidable use stainless steel or
+  a coated contact so the fixture does not braze to the part. Never clamp on a joint.
+- Allow thermal expansion: locate from one datum end and let the rest float.
+- Keep it light and low-cost: few machined parts, standard fasteners."""
+
+PACK_ASSEMBLY = """OPERATION PACK: ASSEMBLY FIXTURE
+- Locate every component from the same datums the drawing uses for the assembled dimension.
+- Give the operator a clear, one-direction loading sequence; parts drop in, then clamp.
+- Poka-yoke: a wrong part or wrong orientation must not seat at all.
+- Leave access for the tool that joins the parts (press, screwdriver, rivet gun) and for removing
+  the finished assembly without lifting over clamps."""
+
+PACK_INSPECTION = """OPERATION PACK: INSPECTION / CHECKING / LEAK-TEST FIXTURE
+- Locate EXACTLY as the drawing's datum reference frame A|B|C says; the fixture IS the datum system.
+- Light, repeatable clamping that does not distort the part; never clamp near a gauged feature.
+- Gauge points (go/no-go pins, dial indicator seats, CMM access) placed on the features to check.
+- Leak test: seal faces with O-rings or pads sized to the port, clamp force from seal compression
+  plus test pressure x sealed area; keep every sealed port reachable."""
+
+PACKS = {"milling": PACK_MACHINING, "drilling": PACK_MACHINING, "grinding": PACK_MACHINING,
+         "turning": PACK_TURNING, "welding": PACK_WELDING, "brazing": PACK_BRAZING,
+         "assembly": PACK_ASSEMBLY, "inspection": PACK_INSPECTION, "leak_test": PACK_INSPECTION}
+
+# ----------------------------------------------------------------------------- the answer's shape
+
+NUM = {"type": ["number", "null"]}
+STR = {"type": ["string", "null"]}
+
+
+def _obj(props: Dict[str, Any]) -> Dict[str, Any]:
+    return {"type": "object", "properties": props, "required": list(props.keys()),
+            "additionalProperties": False}
+
+
+def _enum(values: List[str], nullable: bool = False) -> Dict[str, Any]:
+    if nullable:
+        return {"type": ["string", "null"], "enum": values + [None]}
+    return {"type": "string", "enum": values}
+
+
+SCHEME_SCHEMA = _obj({
+    "fixture_type": {"type": "string"},
+    "summary": {"type": "string"},
+    "stations": {"type": "integer"},
+    "plate": _obj({"material": {"type": "string"}, "thickness_mm": {"type": "number"}}),
+    "pad_height_mm": {"type": "number"},
+    "locators": {"type": "array", "items": _obj({
+        "id": {"type": "string"},
+        "datum": _enum(["A", "B", "C"]),
+        "type": _enum(LOCATOR_TYPES),
+        "x": {"type": "number"}, "y": {"type": "number"},
+        "dia_mm": NUM,
+        "hole_id": STR,
+        "face": _enum(FACES, nullable=True),
+        "length_mm": NUM,
+        "floating": {"type": "boolean"},
+        "reason": {"type": "string"},
+    })},
+    "supports": {"type": "array", "items": _obj({
+        "id": {"type": "string"},
+        "type": _enum(SUPPORT_TYPES),
+        "x": {"type": "number"}, "y": {"type": "number"},
+        "dia_mm": NUM,
+        "reason": {"type": "string"},
+    })},
+    "clamps": {"type": "array", "items": _obj({
+        "id": {"type": "string"},
+        "type": _enum(CLAMP_TYPES),
+        "x": {"type": "number"}, "y": {"type": "number"},
+        "z": {"type": "number"},
+        "face": _enum(FACES, nullable=True),
+        "side": _enum(FACES, nullable=True),
+        "pushes_onto": {"type": "string"},
+        "bears_on": _enum(BEARS_ON),
+        "reason": {"type": "string"},
+    })},
+    "poka_yoke": {"type": "string"},
+    "cutting": _obj({
+        "kind": _enum(["face_mill", "end_mill", "drill", "bore", "tap", "turn", "none"]),
+        "tool_dia_mm": NUM, "ap_mm": NUM, "ae_mm": NUM, "fz_mm": NUM, "teeth": {"type": ["integer", "null"]},
+        "main_force_direction": _enum(["-x", "+x", "-y", "+y", "-z"], nullable=True),
+    }),
+    "access_notes": {"type": "array", "items": {"type": "string"}},
+    "risks": {"type": "array", "items": {"type": "string"}},
+    "inspection_points": {"type": "array", "items": {"type": "string"}},
+    "operator_steps": {"type": "array", "items": {"type": "string"}},
+    "assumptions": {"type": "array", "items": {"type": "string"}},
+    "open_questions": {"type": "array", "items": {"type": "string"}},
+})
+
+SYSTEM = (
+    "You are a senior jig and fixture design engineer at Denplex Engineering Company, a precision "
+    "machining and jigs & fixtures maker in Gujarat, India. You design PRACTICAL production fixtures "
+    "an Indian SME toolroom can build: standard bought-out elements (rest pads, round and diamond "
+    "pins, swing clamps, toggle clamps, work supports, hydraulic and pneumatic cylinders) on a "
+    "machined sub-plate.\n\n"
+    "You get the part's real geometry: its flat faces and holes, measured from the customer's 3D "
+    "model, already turned so datum A faces down (-Z, the face it sits on), datum B faces the front "
+    "(-Y), and the part fills the box from (0,0,0) to its size. Every coordinate you give is "
+    "in THAT part frame, in millimetres, and will be built exactly as you give it, so place every "
+    "element on a real face or in a real hole from the lists. Never invent a hole.\n\n"
+    "Your scheme is checked by code after you answer: 3-2-1 point count (a round pin in a hole counts "
+    "as two points), spread of the three A pads (they must enclose the part's centre and cover at "
+    "least a quarter of the footprint), one round plus one diamond pin, each clamp within 20 mm of a "
+    "pad or support beneath it, clamps clear of machined areas plus the tool radius, poka-yoke, and the "
+    "clamping force. The ERP sizes the cylinders and works out the force itself from your clamp count "
+    "and the cutting data, so choose enough clamps and say which locator each one pushes onto.\n\n"
+    "Rules for the elements:\n"
+    "- rest_pad: datum A, under the part at (x, y). Must be inside the datum A face.\n"
+    "- round_pin / diamond_pin: in a hole that is NOT machined in this setup; give hole_id; x, y = that "
+    "hole's centre. The round pin is datum B, the diamond pin datum C.\n"
+    "- side_stop: bears on a side face; 'face' says which way that face looks (-y for datum B, -x or +x "
+    "for C); x, y = the contact point on that face, taken from the faces list; use when no hole pair exists.\n"
+    "- v_block: cradles round or tubular parts; x, y = its centre under the part.\n"
+    "- work_support: under the part, set after clamping, against deflection or chatter.\n"
+    "- Clamps: x, y = the contact point on the part; z = the height of the face clamped on (from the "
+    "faces list, for example a flange top); pushes_onto = the id of the locator it pushes the part onto. "
+    "push_cylinder: face = the side face it pushes on; it pushes the part onto the opposite side stop.\n"
+    "- side on top clamps: which side of the part the clamp body stands (leave null to let the ERP pick).\n"
+    "Keep the design as simple as the job allows: fewest elements that locate and hold correctly. "
+    "Give a reason for each element in a few words. In open_questions list anything the engineer "
+    "should confirm; never hide an assumption.\n\n"
+) + FIXTURE_DESIGN_RULES
+
+
+# ----------------------------------------------------------------------------- inputs
+
+def _f(v, default=None):
+    try:
+        if v in (None, ""):
+            return default
+        return float(v)
+    except Exception:
+        return default
+
+
+def readiness(inp: Dict[str, Any], features: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What is still missing before the AI may design. Blocking items keep the button off.
+
+    Asking up front is cheaper than a revision: every item here, if guessed wrong, would cost a
+    second AI run.
+    """
+    missing: List[str] = []
+    warnings: List[str] = []
+    op = (inp.get("operation") or "").lower()
+    has_step = bool(features and features.get("faces"))
+    if not has_step:
+        if not inp.get("has_drawing"):
+            missing.append("Upload the part's 3D model (STEP), or a drawing with the part's size typed in.")
+        else:
+            dims = inp.get("part_size_mm") or {}
+            if not all(_f(dims.get(k)) for k in ("x", "y", "z")):
+                missing.append("Type the part's length, width and height: there is no 3D model to measure.")
+            warnings.append("With no 3D model the fixture is built around a box of the part's size, and pins "
+                            "go where the drawing shows holes. A STEP file gives a far better first concept.")
+    if op not in OPERATIONS:
+        missing.append("Choose the operation the fixture is for.")
+    if not (inp.get("material") or "").strip():
+        missing.append("Enter the part material (for example EN8, SS304, FG260, Al 6061).")
+    if (inp.get("clamping") or "") not in CLAMPING_TYPES:
+        missing.append("Choose manual, hydraulic or pneumatic clamping.")
+    if op in MACHINING_OPS and not inp.get("machine_id"):
+        missing.append("Pick the machine from the Machines list, so the fixture fits its table.")
+    if has_step:
+        d = inp.get("datums") or {}
+        if not d.get("a"):
+            missing.append("Confirm datum A, the face the part sits on.")
+        if not d.get("b"):
+            missing.append("Confirm datum B, the second face it is pushed against.")
+        if not d.get("c"):
+            warnings.append("Datum C is not set; the AI will choose it from the remaining faces or holes.")
+        if op in MACHINING_OPS:
+            mf = inp.get("machined_faces") or []
+            mh = inp.get("machined_holes") or []
+            if not mf and not mh and not (inp.get("machined_text") or "").strip():
+                missing.append("Tick what gets machined in this setup, so nothing is put in the tool's way.")
+    elif op in MACHINING_OPS and not (inp.get("machined_text") or "").strip():
+        missing.append("Say what gets machined in this setup.")
+    if not _f(inp.get("batch_qty")):
+        missing.append("Enter the batch size (parts per month or per order).")
+    if (inp.get("clamping") == "hydraulic" and not _f(inp.get("pressure_bar"))) or \
+            (inp.get("clamping") == "pneumatic" and not _f(inp.get("pressure_bar"))):
+        missing.append("Enter the shop pressure for the clamps (bar).")
+    if not _f(inp.get("part_tol_mm")):
+        warnings.append("The tightest part tolerance is not given, so fixture accuracy can't be checked.")
+    return {"ready": not missing, "missing": missing, "warnings": warnings}
+
+
+def features_text(feat: Dict[str, Any], inp: Dict[str, Any]) -> str:
+    """The part as the AI sees it: size, faces and holes in the oriented part frame."""
+    if not feat or not feat.get("faces"):
+        d = inp.get("part_size_mm") or {}
+        return (f"No 3D model. Part size from the drawing: {d.get('x')} x {d.get('y')} x {d.get('z')} mm "
+                f"(X x Y x Z). Read hole positions from the drawing; give them in this frame.")
+    bb = feat["bbox_mm"]
+    mf = set(inp.get("machined_faces") or [])
+    mh = set(inp.get("machined_holes") or [])
+    lines = [f"Part size after orientation: {bb['x']} x {bb['y']} x {bb['z']} mm (X x Y x Z)."]
+    if feat.get("volume_cm3"):
+        lines.append(f"Volume {feat['volume_cm3']} cm3.")
+    lines.append("FLAT FACES (id | faces | centre x,y,z | extent x,y,z | area mm2 | machined in this setup):")
+    for f in feat.get("faces") or []:
+        lines.append(f"  {f['id']} | {f.get('label')} | {f['center']} | {f['extent']} | {f['area_mm2']} | "
+                     f"{'YES' if f['id'] in mf else 'no'}")
+    lines.append("HOLES AND BOSSES (id | kind | dia mm | axis | centre x,y,z | length | through | machined in this setup):")
+    for h in feat.get("holes") or []:
+        lines.append(f"  {h['id']} | {h['kind']} | {h['diameter_mm']} | {h['axis']} | {h['center']} | "
+                     f"{h['length_mm']} | {'through' if h['through'] else 'blind'} | {'YES' if h['id'] in mh else 'no'}")
+    d = inp.get("datums") or {}
+    lines.append(f"Datums confirmed by the engineer: A = {d.get('a')} (faces down, -Z), B = {d.get('b')} "
+                 f"(faces the front, -Y), C = {d.get('c') or 'not set: choose a face or the second pin hole'}. "
+                 f"Their positions are in the faces list.")
+    return "\n".join(lines)
+
+
+def job_text(inp: Dict[str, Any], machine: Optional[Dict[str, Any]]) -> str:
+    m = machine or {}
+    mline = "not given"
+    if m:
+        mline = (f"{m.get('name')} ({m.get('machine_type') or ''}), travel X {m.get('travel_x_mm') or '?'} "
+                 f"Y {m.get('travel_y_mm') or '?'} Z {m.get('travel_z_mm') or '?'} mm, axes {m.get('axes') or '?'}"
+                 + (f", rotary/trunnion {m.get('rotary_table_model') or ''} dia {m.get('rotary_table_dia_mm')} mm"
+                    if _f(m.get("rotary_table_dia_mm")) else ""))
+    return "\n".join([
+        f"Part: {inp.get('part_name') or 'unnamed'}; customer: {inp.get('customer') or 'not given'}.",
+        f"Material: {inp.get('material')}.",
+        f"Operation: {inp.get('operation')}. What is machined/done in this setup: {inp.get('machined_text') or 'see the ticked faces and holes'}.",
+        f"Machine: {mline}.",
+        f"Clamping: {inp.get('clamping')}" + (f" at {inp.get('pressure_bar')} bar" if inp.get("pressure_bar") else "") + ".",
+        f"Batch: {inp.get('batch_qty')} ; parts per load wanted: {inp.get('stations') or 'decide (1 if unsure)'}.",
+        f"Thin or flexible part: {'yes' if inp.get('part_flexible') else 'no'}.",
+        f"Tightest part tolerance: {inp.get('part_tol_mm') or 'not given'} mm.",
+        f"Cutting data from the engineer: tool dia {inp.get('tool_dia_mm') or 'choose'} mm, depth of cut "
+        f"{inp.get('ap_mm') or 'choose'} mm.",
+        f"Notes: {inp.get('notes') or 'none'}.",
+    ])
+
+
+# ----------------------------------------------------------------------------- arithmetic
+
+MATERIALS = [  # (keywords, kc1.1 N/mm2, mc) -- specific cutting force, typical values
+    (("uhmw", "nylon", "delrin", "pom", "ptfe", "plastic", "pe ", "pvc", "acetal"), 200.0, 0.20),
+    (("al", "alum", "6061", "6082", "7075"), 700.0, 0.25),
+    (("brass", "bronze"), 780.0, 0.18),
+    (("copper", "cu"), 1000.0, 0.20),
+    (("fg", "grey", "gray", "ci", "cast iron"), 1100.0, 0.28),
+    (("sg", "ductile"), 1400.0, 0.25),
+    (("ss", "stainless", "304", "316", "410"), 2100.0, 0.21),
+    (("d2", "h13", "tool steel", "hss", "hardened"), 2300.0, 0.25),
+    (("en24", "en19", "en36", "4140", "4340", "alloy"), 2000.0, 0.25),
+    (("ms", "mild", "en8", "en9", "c45", "steel", "en1a", "is2062", "sae"), 1700.0, 0.25),
+]
+
+
+def material_kc(material: str) -> Tuple[float, float, str]:
+    m = f" {(material or '').lower()} "
+    for keys, kc, mc in MATERIALS:
+        for k in keys:
+            if (f" {k}" in m) or (k in m and len(k) > 3):
+                return kc, mc, k.strip()
+    return 1700.0, 0.25, "steel (assumed)"
+
+
+def cutting_force(inp: Dict[str, Any], scheme: Dict[str, Any], part_size: Tuple[float, float, float]) -> Dict[str, Any]:
+    """Estimated cutting force in N, with every number used, so an engineer can check it."""
+    op = (inp.get("operation") or "").lower()
+    cut = scheme.get("cutting") or {}
+    kc11, mc, mat = material_kc(inp.get("material") or "")
+    if op not in MACHINING_OPS:
+        return {"force_n": 0.0, "method": f"no cutting load ({op}); clamps hold the part for handling only",
+                "kc11": kc11, "mc": mc, "material_class": mat}
+    kind = cut.get("kind") or ("drill" if op == "drilling" else "face_mill")
+    D = _f(inp.get("tool_dia_mm")) or _f(cut.get("tool_dia_mm")) or min(80.0, max(10.0, 0.6 * min(part_size[0], part_size[1])))
+    if kind in ("drill", "tap"):
+        f = _f(cut.get("fz_mm")) or 0.15                           # feed per rev
+        kr = math.radians(59.0)
+        h = f / 2 * math.sin(kr)
+        kc = kc11 * h ** (-mc)
+        F = 0.5 * kc * (D / 2) * f * math.sin(kr) * 2              # thrust, both lips
+        return {"force_n": round(F, 0), "method": "drilling thrust",
+                "detail": f"D {D:.0f} mm, feed {f} mm/rev, kc {kc:.0f} N/mm2",
+                "kc11": kc11, "mc": mc, "material_class": mat}
+    ap = _f(inp.get("ap_mm")) or _f(cut.get("ap_mm")) or 2.0
+    ae = _f(cut.get("ae_mm")) or 0.7 * D
+    ae = min(ae, D)
+    fz = _f(cut.get("fz_mm")) or 0.12
+    z = int(cut.get("teeth") or (5 if D >= 50 else 4))
+    phi = 2 * math.asin(min(1.0, ae / D))                          # engagement angle, centred cut
+    hm = fz * (2 * (ae / D)) / phi if phi > 0 else fz              # mean chip thickness
+    hm = max(hm, 0.02)
+    kc = kc11 * hm ** (-mc)
+    zc = max(1.0, z * phi / (2 * math.pi))                         # teeth in cut
+    Fc = kc * ap * hm * zc
+    F = 1.3 * Fc                                                   # tangential + feed force resultant
+    return {"force_n": round(F, 0), "method": "milling, Kienzle",
+            "detail": f"D {D:.0f} mm, ap {ap} mm, ae {ae:.0f} mm, fz {fz} mm, {z} teeth, kc {kc:.0f} N/mm2",
+            "kc11": kc11, "mc": mc, "material_class": mat}
+
+
+HYD_BORES = [16, 20, 25, 32, 40, 50, 63]
+PNEU_BORES = [20, 25, 32, 40, 50, 63, 80, 100, 125]
+MANUAL_CAPACITY = [("toggle_clamp", "toggle clamp 900 N", 900), ("toggle_clamp", "toggle clamp 2,270 N", 2270),
+                   ("toggle_clamp", "toggle clamp 3,400 N", 3400), ("screw_clamp", "strap clamp M12", 8000),
+                   ("screw_clamp", "strap clamp M16", 15000), ("screw_clamp", "strap clamp M20", 22000)]
+
+
+def size_clamps(inp: Dict[str, Any], scheme: Dict[str, Any], cut: Dict[str, Any],
+                part_mass_kg: float) -> Dict[str, Any]:
+    """Total clamping force needed (the rules-file inequality) and a bore or size for each clamp."""
+    op = (inp.get("operation") or "").lower()
+    coolant = op in MACHINING_OPS
+    mu = 0.12 if coolant else 0.15
+    sf = 2.5
+    fc = float(cut.get("force_n") or 0)
+    fvib = round(max(200.0, 0.1 * fc), 0) if fc else 0.0
+    if fc:
+        need = sf * (fc / mu) + fvib
+    else:
+        need = max(300.0, part_mass_kg * 9.81 * 4)
+    clamps = scheme.get("clamps") or []
+    n = max(1, len(clamps))          # the scheme describes ONE station; each station has its own set
+    each = need / n
+    ctype = inp.get("clamping") or "manual"
+    p = _f(inp.get("pressure_bar")) or (70.0 if ctype == "hydraulic" else 6.0)
+    total = 0.0
+    for c in clamps:
+        eff = 0.9 if c.get("type") == "push_cylinder" else 0.8
+        if ctype in ("hydraulic", "pneumatic"):
+            bores = HYD_BORES if ctype == "hydraulic" else PNEU_BORES
+            pick = None
+            for b in bores:
+                f = p * 0.1 * math.pi * b * b / 4 * eff
+                if f >= each:
+                    pick = (b, f)
+                    break
+            if not pick:
+                b = bores[-1]
+                pick = (b, p * 0.1 * math.pi * b * b / 4 * eff)
+            c["bore_mm"] = pick[0]
+            c["force_n"] = round(pick[1], 0)
+            c["size"] = f"Ø{pick[0]} bore at {p:g} bar"
+        else:
+            opts = [o for o in MANUAL_CAPACITY if (c.get("type") == "toggle_clamp") == (o[0] == "toggle_clamp")] or MANUAL_CAPACITY
+            pick = next((o for o in opts if o[2] >= each), opts[-1])
+            c["force_n"] = float(pick[2])
+            c["size"] = pick[1]
+        total += c["force_n"]
+    return {"f_cutting_n": fc, "mu": mu, "sf": sf, "f_vibration_n": fvib, "required_n": round(need, 0),
+            "per_clamp_required_n": round(each, 0), "f_clamp_n": round(total, 0), "coolant": coolant,
+            "pressure_bar": p if ctype != "manual" else None, "clamping": ctype,
+            "formula": (f"{sf} x ({fc:,.0f} / {mu}) + {fvib:,.0f} = {need:,.0f} N" if fc else
+                        f"no cutting load: 4 x part weight, at least 300 N = {need:,.0f} N"),
+            "margin_pct": round((total / need - 1) * 100, 0) if need else None}
+
+
+# ----------------------------------------------------------------------------- scheme -> checks
+
+def _hole_map(feat: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return {h["id"]: h for h in (feat or {}).get("holes") or []}
+
+
+def _face_map(feat: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return {f["id"]: f for f in (feat or {}).get("faces") or []}
+
+
+def normalise(scheme: Dict[str, Any], feat: Dict[str, Any], inp: Dict[str, Any]) -> List[Finding]:
+    """Snap pins to their holes and fill derived values. Returns findings for what can't be trusted."""
+    out: List[Finding] = []
+    holes = _hole_map(feat)
+    mh = set(inp.get("machined_holes") or [])
+    rnd = None
+    for l in scheme.get("locators") or []:
+        t = l.get("type")
+        if t in ("round_pin", "diamond_pin"):
+            hid = l.get("hole_id")
+            h = holes.get(hid) if hid else None
+            if holes and not h:
+                out.append(Finding(ERROR, "LOCATING/pin-in-hole",
+                                   f"pin {l.get('id')} is not in a hole from the part's hole list "
+                                   f"(hole_id {hid!r}). Pins must go into real, finished holes.", refs=[l.get("id", "?")]))
+                continue
+            if h:
+                if abs(abs(h["axis"][2]) - 1) > 0.02:
+                    out.append(Finding(ERROR, "LOCATING/pin-in-hole",
+                                       f"pin {l.get('id')} is in hole {hid}, whose axis is not vertical; a pin from "
+                                       f"the plate can only enter a hole square to datum A.", refs=[l.get("id", "?")]))
+                if hid in mh:
+                    out.append(Finding(ERROR, "LOCATING/pin-in-hole",
+                                       f"pin {l.get('id')} is in hole {hid}, which is machined in this setup; "
+                                       f"locate from holes finished before it.", refs=[l.get("id", "?")]))
+                if h.get("kind") != "hole":
+                    out.append(Finding(ERROR, "LOCATING/pin-in-hole",
+                                       f"{hid} is a boss, not a hole.", refs=[l.get("id", "?")]))
+                l["x"], l["y"] = h["center"][0], h["center"][1]
+                l["dia_mm"] = h["diameter_mm"]
+            if t == "round_pin":
+                rnd = l
+    for l in scheme.get("locators") or []:
+        if l.get("type") == "diamond_pin" and rnd:
+            l["relief_deg"] = round(math.degrees(math.atan2(l["y"] - rnd["y"], l["x"] - rnd["x"])) % 180.0, 1)
+    return out
+
+
+def geometry_checks(scheme: Dict[str, Any], feat: Dict[str, Any], inp: Dict[str, Any],
+                    machine: Optional[Dict[str, Any]], build: Optional[Dict[str, Any]],
+                    part_size: Tuple[float, float, float]) -> List[Finding]:
+    """Checks the rules file asks for that need the part's geometry: pads on datum A, tool access,
+    machine fit."""
+    out: List[Finding] = []
+    faces = _face_map(feat)
+    bx, by, bz = part_size
+    a_face = faces.get((inp.get("datums") or {}).get("a") or "")
+    # Rest pads inside the datum A face (its XY extent after orientation).
+    for l in scheme.get("locators") or []:
+        if l.get("type") != "rest_pad":
+            continue
+        x, y = float(l.get("x") or 0), float(l.get("y") or 0)
+        if not (-1 <= x <= bx + 1 and -1 <= y <= by + 1):
+            out.append(Finding(ERROR, "LOCATING/pad-on-face",
+                               f"rest pad {l.get('id')} at ({x:.0f}, {y:.0f}) is outside the part's footprint.",
+                               refs=[l.get("id", "?")]))
+        elif a_face:
+            c, e = a_face["center"], a_face["extent"]
+            if not (c[0] - e[0] / 2 - 1 <= x <= c[0] + e[0] / 2 + 1 and c[1] - e[1] / 2 - 1 <= y <= c[1] + e[1] / 2 + 1):
+                out.append(Finding(ERROR, "LOCATING/pad-on-face",
+                                   f"rest pad {l.get('id')} at ({x:.0f}, {y:.0f}) is not under datum A "
+                                   f"({a_face['id']}).", refs=[l.get("id", "?")]))
+    # Tool access: no clamp contact on, or within the tool radius of, a face or hole machined in this setup.
+    tool_r = (_f(inp.get("tool_dia_mm")) or _f((scheme.get("cutting") or {}).get("tool_dia_mm")) or 20.0) / 2
+    keep_out = []
+    for fid in inp.get("machined_faces") or []:
+        f = faces.get(fid)
+        if f and f["normal"][2] > 0.9:      # faces machined from above
+            c, e = f["center"], f["extent"]
+            keep_out.append((fid, c[0] - e[0] / 2, c[1] - e[1] / 2, c[0] + e[0] / 2, c[1] + e[1] / 2, c[2]))
+    holes = _hole_map(feat)
+    for hid in inp.get("machined_holes") or []:
+        h = holes.get(hid)
+        if h and abs(h["axis"][2]) > 0.9:
+            r = h["diameter_mm"] / 2
+            c = h["center"]
+            keep_out.append((hid, c[0] - r, c[1] - r, c[0] + r, c[1] + r, c[2] + h["length_mm"] / 2))
+    for cl in scheme.get("clamps") or []:
+        if cl.get("type") == "push_cylinder":
+            continue
+        x, y, z = float(cl.get("x") or 0), float(cl.get("y") or 0), float(cl.get("z") or 0)
+        for kid, x0, y0, x1, y1, ztop in keep_out:
+            if x0 - tool_r - 8 <= x <= x1 + tool_r + 8 and y0 - tool_r - 8 <= y <= y1 + tool_r + 8 and z >= ztop - 30:
+                out.append(Finding(ERROR, "ACCESS/tool-path",
+                                   f"clamp {cl.get('id')} at ({x:.0f}, {y:.0f}) is within the tool radius of "
+                                   f"{kid}, which is machined in this setup. Move it to a flange or a face the "
+                                   f"tool never reaches.", refs=[cl.get("id", "?"), kid]))
+                break
+    # Side pushers must push the part onto a side stop on the opposite face.
+    stops = {l.get("face") for l in scheme.get("locators") or [] if l.get("type") == "side_stop"}
+    for cl in scheme.get("clamps") or []:
+        if cl.get("type") != "push_cylinder":
+            continue
+        opp = {"+x": "-x", "-x": "+x", "+y": "-y", "-y": "+y"}.get(cl.get("face") or "")
+        if opp not in stops:
+            out.append(Finding(ERROR, "CLAMPING/placement",
+                               f"push cylinder {cl.get('id')} pushes on face {cl.get('face')} but there is no side "
+                               f"stop on the opposite face ({opp}) to push the part onto.", refs=[cl.get("id", "?")]))
+    # Machine fit.
+    if machine and build:
+        p = build.get("plate") or {}
+        L, W = float(p.get("length_mm") or 0), float(p.get("width_mm") or 0)
+        tx, ty, tz = _f(machine.get("travel_x_mm")), _f(machine.get("travel_y_mm")), _f(machine.get("travel_z_mm"))
+        rot = _f(machine.get("rotary_table_dia_mm"))
+        if rot and "trunnion" in str(machine.get("rotary_axis") or "").lower() + str(machine.get("rotary_table_model") or "").lower():
+            diag = math.hypot(L, W)
+            if diag > rot * 1.25:
+                out.append(Finding(WARN, "MACHINE/fit",
+                                   f"plate {L:.0f} x {W:.0f} mm is large for the {rot:.0f} mm trunnion platter; "
+                                   f"check it clears the trunnion when tilted.", value=diag, limit=rot * 1.25))
+        if tx and ty:
+            if (L > tx or W > ty) and (L > ty or W > tx):
+                out.append(Finding(ERROR, "MACHINE/fit",
+                                   f"plate {L:.0f} x {W:.0f} mm is bigger than the machine travel "
+                                   f"{tx:.0f} x {ty:.0f} mm.", value=max(L, W), limit=max(tx, ty)))
+            else:
+                out.append(Finding(OK, "MACHINE/fit", f"plate {L:.0f} x {W:.0f} mm fits the {tx:.0f} x {ty:.0f} mm travel."))
+        if tz:
+            h = float((build.get("overall_mm") or {}).get("z") or 0)
+            spare = tz - h
+            if spare < 200:
+                out.append(Finding(WARN, "MACHINE/fit",
+                                   f"fixture plus part is {h:.0f} mm tall; only {spare:.0f} mm of Z travel is left "
+                                   f"for the tool and holder. Check the longest tool.", value=spare, limit=200))
+    return out
+
+
+def to_check_scheme(scheme: Dict[str, Any], inp: Dict[str, Any], part_size: Tuple[float, float, float],
+                    clamp_calc: Dict[str, Any], build: Optional[Dict[str, Any]],
+                    feat: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The scheme in fixture_checks.py's format (positions centred on the part, as it expects)."""
+    bx, by, bz = part_size
+    cx, cy = bx / 2, by / 2
+    locs = []
+    for l in scheme.get("locators") or []:
+        t = l.get("type")
+        d = {"id": l.get("id"), "datum": l.get("datum"), "type": t,
+             "pos": (float(l.get("x") or 0) - cx, float(l.get("y") or 0) - cy),
+             "hardness_hrc": 58, "replaceable": True, "floating": bool(l.get("floating")),
+             "points": 2 if t == "round_pin" else 1}
+        if t == "diamond_pin" and l.get("relief_deg") is not None:
+            d["relief_axis"] = l["relief_deg"]
+        if t == "v_block":
+            d["points"] = 2
+        locs.append(d)
+    held = {l.get("id") for l in scheme.get("locators") or [] if l.get("datum") == "A"}
+    held |= {x.get("id") for x in scheme.get("supports") or []}
+    clamps = []
+    for c in scheme.get("clamps") or []:
+        if c.get("type") == "push_cylinder":
+            continue                     # side pushers: checked in geometry_checks against their stop
+        clamps.append({"id": c.get("id"), "pos": (float(c.get("x") or 0) - cx, float(c.get("y") or 0) - cy),
+                       "onto": c.get("bears_on"), "direction_into_locator": c.get("pushes_onto") in held})
+    mass = (build or {}).get("fixture_mass_kg")
+    pt = _f(inp.get("part_tol_mm"))
+    com = (feat or {}).get("center_of_mass") if isinstance(feat, dict) else None
+    return {
+        "part_bbox": [bx, by, bz],
+        "part_com": (com[0] - cx, com[1] - cy) if com else (0.0, 0.0),
+        "part_flexible": bool(inp.get("part_flexible")),
+        "process": inp.get("operation"),
+        "part_tol_mm": pt,
+        "fixture_tol_mm": round(pt * 0.25, 4) if pt else None,
+        "fixture_mass_kg": mass,
+        "lifting_point": bool(mass and mass > 25),
+        "support_reach_mm": 25.0,
+        "poka_yoke": scheme.get("poka_yoke") or "",
+        "locators": locs,
+        "supports": [{"id": s.get("id"), "pos": (float(s.get("x") or 0) - cx, float(s.get("y") or 0) - cy)}
+                     for s in scheme.get("supports") or []],
+        "clamps": clamps,
+        "clamping": {k: clamp_calc.get(k) for k in ("f_cutting_n", "mu", "sf", "f_vibration_n", "f_clamp_n", "coolant")},
+    }
+
+
+def run_checks(scheme, feat, inp, machine, build, part_size, clamp_calc) -> Dict[str, Any]:
+    pre = normalise(scheme, feat, inp)
+    cs = to_check_scheme(scheme, inp, part_size, clamp_calc, build, feat)
+    r = review(cs)
+    # The force check in fixture_checks uses the total; add the per-clamp view the engineer needs.
+    extra = pre + geometry_checks(scheme, feat, inp, machine, build, part_size)
+    if clamp_calc.get("f_clamp_n", 0) < clamp_calc.get("required_n", 0):
+        extra.append(Finding(ERROR, "CLAMPING/force",
+                             f"the largest standard clamps give {clamp_calc['f_clamp_n']:,.0f} N in total, below the "
+                             f"{clamp_calc['required_n']:,.0f} N needed. Add clamps, change the clamp type, or reduce the cut.",
+                             value=clamp_calc["f_clamp_n"], limit=clamp_calc["required_n"]))
+    findings = [f.as_dict() for f in extra if f.severity != OK] + r["findings"]
+    passes = [f.as_dict() for f in extra if f.severity == OK]
+    errors = [f for f in findings if f["severity"] == ERROR]
+    warns = [f for f in findings if f["severity"] == WARN]
+    nc = [f for f in findings if f["severity"] == NOT_CHECKED]
+    verdict = "FAILED" if errors else ("NOT FULLY CHECKED" if nc else "OK")
+    return {"verdict": verdict, "counts": {"error": len(errors), "warn": len(warns), "not_checked": len(nc)},
+            "findings": findings, "passed": passes + _passed_rules(r, errors), "checks_run": r.get("checks_run")}
+
+
+def _passed_rules(r, errors) -> List[Dict[str, Any]]:
+    """Name the rule groups that raised nothing, so the engineer sees what WAS checked."""
+    raised = {f["rule"].split("/")[0] + "/" + f["rule"].split("/")[1] if "/" in f["rule"] else f["rule"]
+              for f in r["findings"]}
+    names = {"LOCATING/3-2-1": "3-2-1 point count", "LOCATING/spread": "primary pads spread and enclose the centre",
+             "LOCATING/diamond-pin": "one round and one diamond pin, relief on the right axis",
+             "CLAMPING/force": "clamping force covers the cutting force", "CLAMPING/placement": "clamps over support, into locators",
+             "CHECKLIST/7-poka-yoke": "wrong-way loading blocked", "MATERIALS/hardening": "locators hardened",
+             "TOLERANCES/1-to-5": "fixture accuracy against part tolerance",
+             "CHECKLIST/13-handling": "weight and lifting", "CHECKLIST/8-heat": "free to expand under heat"}
+    return [{"severity": OK, "rule": k, "message": v} for k, v in names.items() if k not in raised]
+
+
+# ----------------------------------------------------------------------------- builder spec
+
+def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) -> Dict[str, Any]:
+    els: List[Dict[str, Any]] = []
+    for l in scheme.get("locators") or []:
+        els.append({"id": l.get("id"), "type": l.get("type"), "x": l.get("x"), "y": l.get("y"),
+                    "dia_mm": l.get("dia_mm"), "face": l.get("face"), "length_mm": l.get("length_mm"),
+                    "relief_deg": l.get("relief_deg")})
+    for s in scheme.get("supports") or []:
+        els.append({"id": s.get("id"), "type": "work_support", "x": s.get("x"), "y": s.get("y"),
+                    "dia_mm": s.get("dia_mm")})
+    for c in scheme.get("clamps") or []:
+        els.append({"id": c.get("id"), "type": c.get("type"), "x": c.get("x"), "y": c.get("y"), "z": c.get("z"),
+                    "face": c.get("face"), "side": c.get("side"), "bore_mm": c.get("bore_mm")})
+    plate = scheme.get("plate") or {}
+    return {"part_bbox": list(part_size), "pad_height_mm": scheme.get("pad_height_mm") or 15,
+            "stations": scheme.get("stations") or 1,
+            "plate": {"thickness_mm": plate.get("thickness_mm") or 25, "material": plate.get("material") or "MS",
+                      "margin_mm": 20}, "elements": els}
+
+
+# ----------------------------------------------------------------------------- parts list and cost
+
+DEFAULT_PARTS = [
+    # key, name, unit (price and lead time are Denplex's to fill in)
+    ("rest_pad", "Rest pad, hardened and ground (by diameter)"),
+    ("round_pin", "Round locating pin, g6, hardened (by diameter)"),
+    ("diamond_pin", "Diamond (relieved) locating pin, hardened (by diameter)"),
+    ("side_stop", "Side stop with hardened insert (made in-house)"),
+    ("v_block", "V-block / cradle (made in-house)"),
+    ("work_support_hydraulic", "Hydraulic work support"),
+    ("work_support", "Work support, mechanical / spring"),
+    ("swing_clamp_hydraulic", "Hydraulic swing clamp (by bore)"),
+    ("swing_clamp_pneumatic", "Pneumatic swing clamp (by bore)"),
+    ("push_cylinder_hydraulic", "Hydraulic block cylinder (by bore)"),
+    ("push_cylinder_pneumatic", "Pneumatic cylinder (by bore)"),
+    ("toggle_clamp", "Toggle clamp"),
+    ("strap_clamp", "Strap clamp set with stud and nut"),
+    ("hyd_manifold", "Hydraulic manifold, fittings and hoses"),
+    ("pneu_valve", "Pneumatic valve, fittings and tubing"),
+    ("eye_bolt", "Eye bolt M12"),
+    ("fasteners", "SHCS, dowels and tags (set)"),
+]
+
+
+def default_parts() -> List[Dict[str, Any]]:
+    return [{"key": k, "name": n, "unit_price_inr": 0.0, "lead_days": 0} for k, n in DEFAULT_PARTS]
+
+
+def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Dict[str, Any]],
+                 parts: List[Dict[str, Any]], settings: Dict[str, Any], machine_rate: float) -> Dict[str, Any]:
+    pmap = {p["key"]: p for p in parts or []}
+    st = max(1, int(scheme.get("stations") or 1))
+    ctype = inp.get("clamping") or "manual"
+    lines: List[Dict[str, Any]] = []
+
+    def add(key, label, qty, size=""):
+        p = pmap.get(key) or {}
+        price = float(p.get("unit_price_inr") or 0)
+        lines.append({"key": key, "item": label + (f", {size}" if size else ""), "qty": qty,
+                      "unit_price_inr": price or None, "amount_inr": round(price * qty, 0) if price else None,
+                      "lead_days": int(p.get("lead_days") or 0) or None})
+
+    groups: Dict[Tuple[str, str], int] = {}
+    for l in scheme.get("locators") or []:
+        t = l.get("type")
+        size = f"Ø{l.get('dia_mm'):g}" if l.get("dia_mm") else ""
+        groups[(t, size)] = groups.get((t, size), 0) + 1
+    for s in scheme.get("supports") or []:
+        key = "work_support_hydraulic" if ctype == "hydraulic" else "work_support"
+        groups[(key, "")] = groups.get((key, ""), 0) + 1
+    for c in scheme.get("clamps") or []:
+        t = c.get("type")
+        if t in ("swing_clamp", "push_cylinder") and ctype in ("hydraulic", "pneumatic"):
+            key = f"{t}_{ctype}"
+        elif t == "screw_clamp":
+            key = "strap_clamp"
+        elif t in ("swing_clamp", "push_cylinder"):
+            key = "toggle_clamp"
+        else:
+            key = t
+        groups[(key, c.get("size") or "")] = groups.get((key, c.get("size") or ""), 0) + 1
+    names = dict(DEFAULT_PARTS)
+    for (key, size), q in groups.items():
+        add(key, names.get(key, key.replace("_", " ")), q * st, size)
+    if ctype == "hydraulic":
+        add("hyd_manifold", names["hyd_manifold"], 1)
+    elif ctype == "pneumatic":
+        add("pneu_valve", names["pneu_valve"], 1)
+    mass = float((build or {}).get("fixture_mass_kg") or 0)
+    if mass > 25:
+        add("eye_bolt", names["eye_bolt"], 2)
+    add("fasteners", names["fasteners"], 1)
+
+    # Sub-plate: material by weight, machining by hours at the machine's rate.
+    plate = (build or {}).get("plate") or {}
+    L, W, T = (float(plate.get(k) or 0) for k in ("length_mm", "width_mm", "thickness_mm"))
+    pm = str((scheme.get("plate") or {}).get("material") or "MS")
+    dens = 2.7 if pm.lower().startswith("al") else 7.85
+    plate_kg = round(L * W * T / 1e6 * dens, 1) if L else 0.0
+    rate_kg = float(settings.get("plate_rate_per_kg_inr") or 0)
+    n_mount = sum(groups.values()) * st
+    hours = round(2.0 + 0.25 * n_mount + (1.0 if ctype == "hydraulic" else 0.0) + (1.0 if L > 600 else 0.0), 1)
+    lines.insert(0, {"key": "plate_material", "item": f"Sub-plate {pm} {L:.0f} x {W:.0f} x {T:.0f} mm ({plate_kg} kg)",
+                     "qty": 1, "unit_price_inr": None, "amount_inr": round(plate_kg * rate_kg, 0) if rate_kg else None,
+                     "lead_days": None})
+    lines.insert(1, {"key": "machining", "item": f"Plate machining, drilling, tapping, grinding ({hours} h)",
+                     "qty": hours, "unit_price_inr": machine_rate or None,
+                     "amount_inr": round(hours * machine_rate, 0) if machine_rate else None, "lead_days": None})
+    priced = [l for l in lines if l["amount_inr"] is not None]
+    missing = [l["item"] for l in lines if l["amount_inr"] is None]
+    total = round(sum(l["amount_inr"] for l in priced), 0)
+    leads = [l["lead_days"] for l in lines if l.get("lead_days")]
+    lead = (max(leads) if leads else 0) + math.ceil(hours / 8) + 3 if leads else None
+    return {"lines": lines, "total_known_inr": total, "unpriced": missing, "lead_time_days": lead,
+            "machining_hours": hours, "plate_kg": plate_kg}
+
+
+# ----------------------------------------------------------------------------- AI calls
+
+class FixtureAIError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def cost_usd(model: str, usage: Dict[str, Any]) -> Optional[float]:
+    price = PRICE_PER_MTOK.get(model)
+    if not price or not usage:
+        return None
+    inp = (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0) * 1.25 \
+        + (usage.get("cache_read_input_tokens") or 0) * 0.1
+    out = usage.get("output_tokens") or 0
+    return round(inp / 1e6 * price[0] + out / 1e6 * price[1], 4)
+
+
+async def ask_scheme(api_key: str, base_url: str, content: List[Dict[str, Any]],
+                     model: Optional[str] = None, effort: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """One structured design call. Returns (scheme, info with tokens and cost)."""
+    import anthropic
+
+    model = model or FIXTURE_MODEL
+    effort = effort or FIXTURE_EFFORT
+    client = anthropic.AsyncAnthropic(api_key=api_key, base_url=base_url or None, max_retries=2, timeout=900.0)
+    output_config: Dict[str, Any] = {"format": {"type": "json_schema", "schema": SCHEME_SCHEMA}}
+    if effort and not any(old in model for old in ("-4-5", "-4-1", "-4-0", "claude-3")):
+        output_config["effort"] = effort
+    kw: Dict[str, Any] = {}
+    if model in _FALLBACK_MODELS:
+        kw = {"betas": [FALLBACK_BETA], "fallbacks": "default"}
+
+    async def _run(cfg, sys_text):
+        async with client.beta.messages.stream(model=model, max_tokens=32000, system=sys_text,
+                                               messages=[{"role": "user", "content": content}],
+                                               output_config=cfg, **kw) as stream:
+            return await stream.get_final_message()
+
+    try:
+        try:
+            msg = await _run(output_config, SYSTEM)
+        except anthropic.BadRequestError as e:
+            text = (getattr(e, "message", "") or str(e)).lower()
+            if "schema" not in text and "format" not in text and "output_config" not in text:
+                raise
+            cfg = {k: v for k, v in output_config.items() if k != "format"}
+            msg = await _run(cfg, SYSTEM + "\n\nAnswer with ONE JSON object only, matching this JSON schema:\n"
+                             + json.dumps(SCHEME_SCHEMA))
+    except anthropic.AuthenticationError:
+        raise FixtureAIError(503, "The Anthropic API key was refused. Check ANTHROPIC_API_KEY in the backend settings.")
+    except (anthropic.PermissionDeniedError, anthropic.NotFoundError):
+        raise FixtureAIError(503, f"This API key cannot use the model {model}. Set FIXTURE_MODEL to a model it can use.")
+    except anthropic.RateLimitError:
+        raise FixtureAIError(429, "The AI service is busy or the usage limit was reached. Try again in a minute.")
+    except anthropic.BadRequestError as e:
+        raise FixtureAIError(400, f"The AI service rejected the request: {(getattr(e, 'message', '') or str(e))[:300]}")
+    except anthropic.APIConnectionError:
+        raise FixtureAIError(502, "Could not reach the AI service. Try again.")
+    except anthropic.APIStatusError as e:
+        raise FixtureAIError(502, f"AI service error {e.status_code}. Try again.")
+
+    usage = msg.usage.model_dump() if getattr(msg, "usage", None) else {}
+    used = getattr(msg, "model", None) or model
+    info = {"model": used, "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+            "cost_usd": cost_usd(used, usage) or cost_usd(model, usage) or 0.0}
+    if msg.stop_reason == "refusal":
+        raise FixtureAIError(422, "The AI declined this request. Check the files and notes, then try again.")
+    if msg.stop_reason == "max_tokens":
+        raise FixtureAIError(422, "The design ran longer than one answer allows. Simplify the notes and try again.")
+    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
+    try:
+        data = json.loads(text)
+    except Exception:
+        s, e = text.find("{"), text.rfind("}")
+        try:
+            data = json.loads(text[s:e + 1])
+        except Exception:
+            raise FixtureAIError(502, "The AI answer could not be read. Try again.")
+    return data, info
+
+
+def design_content(inp: Dict[str, Any], feat: Dict[str, Any], machine: Optional[Dict[str, Any]],
+                   part_views: List[str], drawing: Optional[Dict[str, str]]) -> List[Dict[str, Any]]:
+    op = (inp.get("operation") or "").lower()
+    content: List[Dict[str, Any]] = []
+    if drawing and drawing.get("data"):
+        mt = drawing.get("mime") or "image/png"
+        b64 = drawing["data"].split(",")[-1]
+        if mt == "application/pdf":
+            content.append({"type": "document", "source": {"type": "base64", "media_type": mt, "data": b64}})
+        else:
+            content.append({"type": "image", "source": {"type": "base64", "media_type": mt, "data": b64}})
+    for v in (part_views or [])[:3]:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": v}})
+    content.append({"type": "text", "text": "\n\n".join([
+        PACKS.get(op, PACK_MACHINING),
+        "THE JOB\n" + job_text(inp, machine),
+        "THE PART (oriented on its datums)\n" + features_text(feat, inp),
+        ("The pictures are renders of the oriented part (iso, top, right)." if part_views else "")
+        + (" The first attachment is the customer's drawing: use it for tolerances and finished holes." if drawing else ""),
+        "Design the fixture now. Return the scheme as JSON.",
+    ])})
+    return content
+
+
+def fix_content(inp, feat, machine, scheme, findings, request: Optional[str] = None) -> List[Dict[str, Any]]:
+    """A follow-up call with no pictures: the current scheme plus what to change. Cheap on purpose."""
+    op = (inp.get("operation") or "").lower()
+    errs = [f for f in findings if f.get("severity") in (ERROR, WARN)]
+    parts = [PACKS.get(op, PACK_MACHINING), "THE JOB\n" + job_text(inp, machine),
+             "THE PART (oriented on its datums)\n" + features_text(feat, inp),
+             "YOUR CURRENT SCHEME (JSON)\n" + json.dumps(_strip(scheme), ensure_ascii=False)]
+    if errs:
+        parts.append("THE CHECKS FOUND THESE PROBLEMS. Fix every ERROR; fix a WARN if it is cheap to:\n"
+                     + "\n".join(f"- {f['severity']} {f['rule']}: {f['message']}" for f in errs))
+    if request:
+        parts.append("THE ENGINEER ASKS FOR THIS CHANGE (change only what it needs; keep the rest exactly):\n" + request)
+    parts.append("Return the complete corrected scheme as JSON.")
+    return [{"type": "text", "text": "\n\n".join(parts)}]
+
+
+def _strip(scheme: Dict[str, Any]) -> Dict[str, Any]:
+    """The scheme as the AI wrote it, without the values the ERP added."""
+    s = json.loads(json.dumps(scheme))
+    for c in s.get("clamps") or []:
+        for k in ("bore_mm", "force_n", "size"):
+            c.pop(k, None)
+    for l in s.get("locators") or []:
+        l.pop("relief_deg", None)
+    return s
+
+
+def part_size_of(feat: Optional[Dict[str, Any]], inp: Dict[str, Any]) -> Tuple[float, float, float]:
+    if feat and feat.get("bbox_mm"):
+        b = feat["bbox_mm"]
+        return float(b["x"]), float(b["y"]), float(b["z"])
+    d = inp.get("part_size_mm") or {}
+    return float(_f(d.get("x"), 100.0)), float(_f(d.get("y"), 100.0)), float(_f(d.get("z"), 50.0))
+
+
+def part_mass_kg(feat: Optional[Dict[str, Any]], inp: Dict[str, Any]) -> float:
+    vol = (feat or {}).get("volume_cm3")
+    kc11, _mc, mat = material_kc(inp.get("material") or "")
+    dens = 7.85
+    if mat in ("al", "alum", "6061", "6082", "7075"):
+        dens = 2.7
+    elif kc11 <= 200:
+        dens = 1.0
+    elif mat in ("brass", "bronze", "copper", "cu"):
+        dens = 8.6
+    elif kc11 in (1100.0, 1400.0):
+        dens = 7.2
+    if vol:
+        return round(float(vol) * dens / 1000.0, 2)
+    x, y, z = part_size_of(feat, inp)
+    return round(x * y * z / 1000.0 * dens / 1000.0 * 0.5, 2)
+
+
+def finalise(scheme, feat, inp, machine, build, cut=None) -> Dict[str, Any]:
+    """Everything the ERP computes around a scheme: forces, clamp sizes, checks."""
+    size = part_size_of(feat, inp)
+    cut = cut or cutting_force(inp, scheme, size)
+    calc = size_clamps(inp, scheme, cut, part_mass_kg(feat, inp))
+    checks = run_checks(scheme, feat, inp, machine, build, size, calc)
+    return {"cutting": cut, "clamping": calc, "checks": checks}
+
+
+def ai_cost_inr(usd: float, rate: float) -> float:
+    return round((usd or 0) * (rate or 88.0), 1)
+
+
+def estimate_first_run_inr(rate: float, has_drawing: bool, n_views: int) -> Dict[str, float]:
+    """A rough figure shown before the first run, so nobody is surprised.
+
+    Typical sizes: about 9k tokens of rules and part data, about 1.6k per picture, a drawing page
+    about 3k; the answer with its reasoning runs 8-14k tokens. A fix round sends no pictures.
+    """
+    p_in, p_out = PRICE_PER_MTOK.get(FIXTURE_MODEL, (4.0, 20.0))
+    tin = 9000 + 1600 * n_views + (3000 if has_drawing else 0)
+    first = (tin * p_in + 11000 * p_out) / 1e6
+    fix = ((9000) * p_in + 8000 * p_out) / 1e6
+    return {"first_inr": round(first * rate, 0), "fix_or_revision_inr": round(fix * rate, 0),
+            "worst_case_three_runs_inr": round((first + 2 * fix) * rate, 0)}
