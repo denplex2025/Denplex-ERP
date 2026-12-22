@@ -309,7 +309,8 @@ def build_coresignal_query(kind: str, roles: List[str], fields: List[str], area:
 
     kind: candidate | buyer. roles: keys of that kind's role groups (empty = all of them).
     fields: keys of FIELDS (required for candidates; optional for buyers).
-    area: {"city": "Vadodara"} or {"radius_km": 100} or {"state": "Gujarat"} or {} for all India.
+    area: {"city": "Vadodara"} or {"radius_km": 100} or {"state": "Gujarat"} or {} for all India,
+    or {"countries": ["Germany", "United States"]} for buyers abroad.
     """
     if kind not in KINDS:
         raise ValueError("kind")
@@ -318,7 +319,6 @@ def build_coresignal_query(kind: str, roles: List[str], fields: List[str], area:
     role_words = [w.strip() for k in picked for w in role_set[k]["words"]]
     must: List[Dict[str, Any]] = [
         {"term": {"is_working": 1}} if kind == "buyer" else {"match_all": {}},
-        {"match_phrase": {"location_country": "India"}},
         {"bool": {"should": _any_phrase("active_experience_title", role_words) + _any_phrase("headline", role_words),
                   "minimum_should_match": 1}},
     ]
@@ -338,9 +338,14 @@ def build_coresignal_query(kind: str, roles: List[str], fields: List[str], area:
             "must": [{"term": {"experience.active_experience": 1}}],
             "should": _any_phrase("experience.company_industry", BUYER_INDUSTRY_WORDS),
             "minimum_should_match": 1}}}})
-    place = place_clause(area)
-    if place:
-        must.append(place)
+    overseas = country_clause((area or {}).get("countries") or [])
+    if overseas:
+        must.append(overseas)       # overseas: the countries stand in for city, radius and state
+    else:
+        must.append({"match_phrase": {"location_country": "India"}})
+        place = place_clause(area)
+        if place:
+            must.append(place)
     return {"query": {"bool": {"must": [m for m in must if "match_all" not in m]}}}
 
 
@@ -359,6 +364,119 @@ def place_clause(area: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if area.get("state"):
         return {"match_phrase": {"location_state": str(area["state"])[:40]}}
     return None
+
+
+# ---------------------------------------------------------------- overseas buyers by country
+# Country name as the ERP shows it -> the names a profile may carry for it. Coresignal writes the
+# country out in English ("United States"); the short forms cover a CSV or a typed location.
+COUNTRIES: Dict[str, List[str]] = {
+    "United States": ["United States", "USA", "United States of America"],
+    "Germany": ["Germany", "Deutschland"],
+    "United Arab Emirates": ["United Arab Emirates", "UAE"],
+    "Netherlands": ["Netherlands", "The Netherlands"],
+    "Israel": ["Israel"],
+    "China": ["China"],
+    "Russia": ["Russia", "Russian Federation"],
+    "France": ["France"],
+    "United Kingdom": ["United Kingdom", "UK", "England", "Scotland", "Wales"],
+    "Mexico": ["Mexico"],
+    "Japan": ["Japan"],
+    "Italy": ["Italy"],
+    "South Africa": ["South Africa"],
+    "Singapore": ["Singapore"],
+    "Nigeria": ["Nigeria"],
+    "Turkey": ["Turkey", "Türkiye", "Turkiye"],
+    "South Korea": ["South Korea", "Korea", "Republic of Korea"],
+    "Saudi Arabia": ["Saudi Arabia"],
+    "Australia": ["Australia"],
+    "Belgium": ["Belgium"],
+    "Canada": ["Canada"],
+    "Spain": ["Spain"],
+    "Poland": ["Poland"],
+    "Czech Republic": ["Czech Republic", "Czechia"],
+    "Sweden": ["Sweden"],
+    "Thailand": ["Thailand"],
+    "Vietnam": ["Vietnam", "Viet Nam"],
+    "Malaysia": ["Malaysia"],
+    "Indonesia": ["Indonesia"],
+    "Brazil": ["Brazil"],
+}
+
+# India's exports by country, US$ million, April 2025 to March 2026 (revised), from the
+# Ministry of Commerce's TradeStat (DGCI&S data), Commodity-wise all Countries, read 23 Dec 2026.
+# Only each code's top 10 countries were read, so None means "not in that code's top 10", and a
+# country's total counts only the codes where it was in the top 10.
+EXPORT_SOURCE = {
+    "name": "TradeStat, Ministry of Commerce (DGCI&S data)",
+    "period": "April 2025 to March 2026, revised",
+    "read_on": "2026-12-23",
+    "unit": "US$ million",
+    "codes": {
+        "8466": "Parts and accessories for machine tools (jigs, fixtures, work and tool holders)",
+        "8480": "Mould boxes, mould bases and moulds for metal",
+        "8487": "Machinery parts not specified elsewhere",
+    },
+    "totals": {"8466": 259.06, "8480": 240.32, "8487": 213.52},
+}
+EXPORTS: Dict[str, Dict[str, Optional[float]]] = {
+    "United States": {"8466": 56.80, "8480": 29.36, "8487": 100.06},
+    "Germany": {"8466": 39.51, "8480": 9.25, "8487": 13.62},
+    "United Arab Emirates": {"8466": 5.97, "8480": 17.83, "8487": 9.20},
+    "Netherlands": {"8466": 28.20, "8480": None, "8487": 4.43},
+    "Israel": {"8466": 4.82, "8480": None, "8487": 14.11},
+    "China": {"8466": 10.35, "8480": 7.86, "8487": None},
+    "Russia": {"8466": 16.47, "8480": None, "8487": None},
+    "France": {"8466": 5.01, "8480": 7.85, "8487": 3.01},
+    "United Kingdom": {"8466": 6.08, "8480": None, "8487": 8.45},
+    "Mexico": {"8466": 4.34, "8480": 9.89, "8487": None},
+    "Japan": {"8466": 4.02, "8480": 9.57, "8487": None},
+    "South Africa": {"8466": None, "8480": 11.10, "8487": None},
+    "Nigeria": {"8466": None, "8480": 9.14, "8487": None},
+    "Singapore": {"8466": 5.25, "8480": None, "8487": 3.09},
+    "Italy": {"8466": 7.79, "8480": None, "8487": None},
+    "Turkey": {"8466": None, "8480": 6.48, "8487": None},
+    "South Korea": {"8466": 6.01, "8480": None, "8487": None},
+    "Saudi Arabia": {"8466": None, "8480": None, "8487": 5.37},
+    "Australia": {"8466": None, "8480": None, "8487": 5.06},
+    "Belgium": {"8466": 4.07, "8480": None, "8487": None},
+    "Canada": {"8466": 3.95, "8480": None, "8487": None},
+}
+TARGET_PICKS = 8   # how many of the ranked countries the Find dialog ticks to start with
+
+
+def find_country(name: Any) -> Optional[str]:
+    s = str(name or "").strip().lower()
+    if not s:
+        return None
+    for country, names in COUNTRIES.items():
+        if s == country.lower() or s in (n.lower() for n in names):
+            return country
+    return None
+
+
+def is_overseas(country: Any) -> bool:
+    s = str(country or "").strip()
+    return bool(s) and s.lower() not in ("india", "in", "bharat")
+
+
+def target_countries() -> List[Dict[str, Any]]:
+    """Countries ranked by India's exports of machine-tool parts, moulds and machined parts."""
+    out = []
+    for country, vals in EXPORTS.items():
+        known = [v for v in vals.values() if v is not None]
+        out.append({"country": country, "values": vals, "total": round(sum(known), 2)})
+    out.sort(key=lambda r: -r["total"])
+    for i, r in enumerate(out):
+        r["rank"] = i + 1
+        r["picked"] = i < TARGET_PICKS
+    return out
+
+
+def country_clause(countries: List[str]) -> Optional[Dict[str, Any]]:
+    names = [n for c in countries for n in COUNTRIES.get(find_country(c) or "", [])]
+    if not names:
+        return None
+    return {"bool": {"should": _any_phrase("location_country", names), "minimum_should_match": 1}}
 
 
 def _month_text(s: Any) -> str:

@@ -36,6 +36,7 @@ const copy = async (text, what) => {
   catch { toast.error("Couldn't copy"); }
 };
 
+const abroad = (c) => !!c && !["india", "in", "bharat"].includes(String(c).trim().toLowerCase());
 const kmText = (d) => (d === null || d === undefined ? "" : d < 1 ? "at Denplex" : `${Math.round(d)} km away`);
 
 function Notes({ row, onSaved }) {
@@ -105,7 +106,7 @@ function PersonRow({ row, checked, onCheck, onChange, labels, canRemove, onFind 
       </Td>
       <Td className="whitespace-nowrap">
         <div className="text-slate-800">{row.city || row.location || "—"}</div>
-        <div className="text-xs text-slate-500">{kmText(row.distance_km)}</div>
+        <div className="text-xs text-slate-500">{abroad(row.country) ? row.country : kmText(row.distance_km)}</div>
       </Td>
       <Td className="min-w-[12rem]">
         {row.email ? (
@@ -142,11 +143,67 @@ function PersonRow({ row, checked, onCheck, onChange, labels, canRemove, onFind 
   );
 }
 
-function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, onAdded }) {
+function CountryPicker({ targets, allCountries, source, picked, setPicked }) {
+  const [more, setMore] = useState(false);
+  const ranked = targets.map((t) => t.country);
+  const others = allCountries.filter((c) => !ranked.includes(c));
+  const flip = (c) => setPicked(picked.includes(c) ? picked.filter((x) => x !== c) : [...picked, c]);
+  const v = (x) => (x === null || x === undefined ? "–" : x.toFixed(1));
+  return (
+    <div className="rounded-sm border border-slate-200" data-testid="people-countries">
+      <div className="flex items-baseline justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2">
+        <span className="text-slate-800">Countries that buy these parts from India</span>
+        <span className="text-xs text-slate-500">{picked.length} picked</span>
+      </div>
+      <div className="max-h-56 overflow-y-auto">
+        <table className="w-full text-[13px]">
+          <thead>
+            <tr className="text-left text-xs text-slate-500">
+              <th className="w-8 px-3 py-1.5 font-normal"> </th>
+              <th className="py-1.5 font-normal">Country</th>
+              <th className="py-1.5 pr-2 text-right font-normal" title={source?.codes?.["8466"]}>8466</th>
+              <th className="py-1.5 pr-2 text-right font-normal" title={source?.codes?.["8480"]}>8480</th>
+              <th className="py-1.5 pr-2 text-right font-normal" title={source?.codes?.["8487"]}>8487</th>
+              <th className="py-1.5 pr-3 text-right font-normal">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {targets.map((t) => (
+              <tr key={t.country} className="border-t border-slate-100 hover:bg-slate-50 cursor-pointer" onClick={() => flip(t.country)}>
+                <td className="px-3 py-1.5"><input type="checkbox" readOnly checked={picked.includes(t.country)} className="h-4 w-4 accent-red-600" aria-label={t.country} /></td>
+                <td className="py-1.5 text-slate-800">{t.country}</td>
+                <td className="py-1.5 pr-2 text-right tabular-nums text-slate-600">{v(t.values["8466"])}</td>
+                <td className="py-1.5 pr-2 text-right tabular-nums text-slate-600">{v(t.values["8480"])}</td>
+                <td className="py-1.5 pr-2 text-right tabular-nums text-slate-600">{v(t.values["8487"])}</td>
+                <td className="py-1.5 pr-3 text-right tabular-nums font-medium text-slate-900">{t.total.toFixed(1)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {more ? (
+          <div className="flex flex-wrap gap-1.5 border-t border-slate-200 px-3 py-2">
+            {others.map((c) => (
+              <button key={c} type="button" onClick={() => flip(c)}
+                className={`rounded-sm border px-2 py-0.5 text-[12.5px] ${picked.includes(c) ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 text-slate-700 hover:bg-slate-50"}`}>{c}</button>
+            ))}
+          </div>
+        ) : (
+          <button type="button" className="w-full border-t border-slate-200 px-3 py-1.5 text-left text-xs text-slate-600 hover:bg-slate-50" onClick={() => setMore(true)}>More countries</button>
+        )}
+      </div>
+      <p className="border-t border-slate-200 px-3 py-1.5 text-[11.5px] leading-snug text-slate-500">
+        India&rsquo;s exports, {source?.unit || "US$ million"}, {source?.period || ""}. From {source?.name || "TradeStat"}. 8466 machine-tool parts, jigs and fixtures; 8480 moulds; 8487 machinery parts. A dash means the country wasn&rsquo;t in that code&rsquo;s top 10.
+      </p>
+    </div>
+  );
+}
+
+function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, onAdded, targets, allCountries, exportSource }) {
   const [kind, setKind] = useState(defaultKind === "candidate" ? "candidate" : "buyer");
   const [roles, setRoles] = useState([]);
   const [fields, setFields] = useState([]);
   const [area, setArea] = useState("r:100");
+  const [countries, setCountries] = useState([]);
   const [count, setCount] = useState(null);
   const [n, setN] = useState(20);
   const [busy, setBusy] = useState("");
@@ -171,10 +228,11 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
     }, 1500);
     return () => clearInterval(t);
   }, [running, job?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { setRoles([]); setCount(null); }, [kind]);
+  useEffect(() => { setRoles([]); setCount(null); if (kind !== "buyer" && area === "abroad") setArea("r:100"); }, [kind]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (area === "abroad" && !countries.length) setCountries(targets.filter((t) => t.picked).map((t) => t.country)); }, [area]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggle = (list, set, k) => { set(list.includes(k) ? list.filter((x) => x !== k) : [...list, k]); setCount(null); };
-  const areaBody = () => area.startsWith("r:") ? { radius_km: Number(area.slice(2)) }
+  const areaBody = () => area === "abroad" ? { countries } : area.startsWith("r:") ? { radius_km: Number(area.slice(2)) }
     : area.startsWith("c:") ? { city: area.slice(2) } : area === "gujarat" ? { state: "Gujarat" } : {};
 
   const doCount = async () => {
@@ -239,8 +297,17 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
                 <option value="gujarat">All of Gujarat</option>
                 <option value="india">All of India</option>
               </optgroup>
+              {kind === "buyer" ? (
+                <optgroup label="Abroad">
+                  <option value="abroad">Buyers in other countries</option>
+                </optgroup>
+              ) : null}
             </select>
           </label>
+          {area === "abroad" && kind === "buyer" ? (
+            <CountryPicker targets={targets} allCountries={allCountries} source={exportSource} picked={countries}
+              setPicked={(c) => { setCountries(c); setCount(null); }} />
+          ) : null}
           {job ? (
             <div className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2.5" data-testid="people-progress" aria-live="polite">
               <p className="text-slate-900">
@@ -286,7 +353,7 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
               {busy === "add" ? "Adding…" : `Add ${n} people`}
             </Button>
           ) : (
-            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={doCount} disabled={!!busy}>{busy === "count" ? "Counting…" : "Count matches"}</Button>
+            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={doCount} disabled={!!busy || (area === "abroad" && !countries.length)}>{busy === "count" ? "Counting…" : "Count matches"}</Button>
           )}
         </DialogFooter>
       </DialogContent>
@@ -376,6 +443,8 @@ export default function People() {
     if (area.startsWith("r:")) p.radius = Number(area.slice(2));
     if (area.startsWith("c:")) p.city = area.slice(2);
     if (area === "gujarat") p.state = "Gujarat";
+    if (area === "india" || area === "overseas") p.country = area;
+    if (area.startsWith("k:")) p.country = area.slice(2);
     return p;
   }, [tab, role, field, area, looking, has, q]);
 
@@ -489,6 +558,11 @@ export default function People() {
               {cities.map((c) => <option key={c} value={`c:${c}`}>{c}</option>)}
             </optgroup>
             <option value="gujarat">All of Gujarat</option>
+            <option value="india">All of India</option>
+            <optgroup label="Abroad">
+              <option value="overseas">All other countries</option>
+              {(data?.countries || []).map((c) => <option key={c} value={`k:${c}`}>{c}</option>)}
+            </optgroup>
           </select>
           {Object.keys(roleOptions).length ? (
             <select value={role} onChange={(e) => setRole(e.target.value)} className={sel} aria-label="Job">
@@ -547,11 +621,12 @@ export default function People() {
       </Card>
       {data?.total > rows.length ? <p className="text-xs text-slate-500 mt-3">Showing the first {rows.length} of {data.total}. Narrow the filters to see the rest.</p> : null}
       <p className="text-xs text-slate-500 mt-3">
-        &ldquo;Open to work&rdquo; is read from what the person wrote (&ldquo;seeking new opportunities&rdquo;, #OpenToWork) or from having no current job. LinkedIn&rsquo;s own badge isn&rsquo;t in either service&rsquo;s data. Distances are straight-line from the nearer of Santej and Vatva.
+        &ldquo;Open to work&rdquo; is read from what the person wrote (&ldquo;seeking new opportunities&rdquo;, #OpenToWork) or from having no current job. LinkedIn&rsquo;s own badge isn&rsquo;t in either service&rsquo;s data. Distances are straight-line from the nearer of Santej and Vatva; people abroad show their country instead.
       </p>
 
       <FindDialog open={find} onOpenChange={setFind} labels={labels} cities={cities} radii={radii}
-        defaultKind={tab} onAdded={load} />
+        defaultKind={tab} onAdded={load} targets={data?.targets || []} allCountries={data?.all_countries || []}
+        exportSource={data?.export_source} />
       <ContactDialog ids={contact?.ids} note={contact?.note} onClose={() => setContact(null)} onDone={() => { setPicked([]); load(); }} />
     </div>
   );

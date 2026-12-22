@@ -14105,7 +14105,10 @@ async def put_people_settings(body: PeopleSettingsIn, user=Depends(require_roles
 
 def _pd_row_out(r: Dict[str, Any]) -> Dict[str, Any]:
     r.pop("_id", None)
-    r["distance_km"] = _pd.distance_km(r.get("city") if r.get("city") in _pd.CITIES else None, r.get("lat"), r.get("lng"))
+    if _pd.is_overseas(r.get("country")):
+        r["distance_km"] = None     # abroad: no distance from Santej or Vatva
+    else:
+        r["distance_km"] = _pd.distance_km(r.get("city") if r.get("city") in _pd.CITIES else None, r.get("lat"), r.get("lng"))
     return r
 
 
@@ -14141,7 +14144,8 @@ async def _pd_save(recs: List[Dict[str, Any]], by: str) -> tuple:
 @api.get("/people")
 async def list_people(kind: str = Query(""), role: str = Query(""), field: str = Query(""),
                       looking: str = Query(""), city: str = Query(""), radius: int = Query(0),
-                      state: str = Query(""), status_: str = Query("", alias="status"), has: str = Query(""),
+                      state: str = Query(""), country: str = Query(""),
+                      status_: str = Query("", alias="status"), has: str = Query(""),
                       q: str = Query(""), sort: str = Query("nearest"),
                       user=Depends(require_roles(*_PD_ROLES))):
     rows = [_pd_row_out(r) async for r in db.people.find({}, {"_id": 0})]
@@ -14152,6 +14156,7 @@ async def list_people(kind: str = Query(""), role: str = Query(""), field: str =
         if r.get("status") == "shortlisted":
             counts["shortlisted"] += 1
     city_pick = _pd.find_city(city) if city else None
+    country_pick = (_pd.find_country(country) or country.strip()) if country not in ("", "india", "overseas") else None
     words = [w for w in re.split(r"\s+", q.lower().strip()) if w]
     out = []
     for r in rows:
@@ -14173,6 +14178,13 @@ async def list_people(kind: str = Query(""), role: str = Query(""), field: str =
         if radius and (r.get("distance_km") is None or r["distance_km"] > radius):
             continue
         if state and (r.get("state") or "").lower() != state.lower():
+            continue
+        abroad = _pd.is_overseas(r.get("country"))
+        if country == "india" and abroad:
+            continue
+        if country == "overseas" and not abroad:
+            continue
+        if country_pick and (_pd.find_country(r.get("country")) or r.get("country")) != country_pick:
             continue
         if has == "email" and not r.get("email"):
             continue
@@ -14197,6 +14209,10 @@ async def list_people(kind: str = Query(""), role: str = Query(""), field: str =
         "with_email": sum(1 for r in out if r.get("email")), "with_phone": sum(1 for r in out if r.get("phone")),
         "looking": sum(1 for r in out if (r.get("looking") or {}).get("level")),
         "cities": cities, "radii": list(_pd.RADII), "sites": [s["label"] for s in _pd.SITES.values()],
+        "countries": sorted({_pd.find_country(r.get("country")) or r.get("country") for r in rows
+                             if _pd.is_overseas(r.get("country"))}),
+        "all_countries": list(_pd.COUNTRIES),
+        "targets": _pd.target_countries(), "export_source": _pd.EXPORT_SOURCE,
         "roles": {k: _pd.labels(k) for k in _pd.KINDS},
         "fields": {k: v["label"] for k, v in _pd.FIELDS.items()},
         "connected": {k: v["connected"] for k, v in _pd_public(await _pd_cfg()).items() if k != "credits"},
@@ -14212,6 +14228,7 @@ class PeopleFindIn(BaseModel):
     city: Optional[str] = ""
     radius_km: Optional[int] = 0
     state: Optional[str] = ""
+    countries: List[str] = []    # buyers abroad; when set, city, radius and state are ignored
 
 
 async def _pd_coresignal_key() -> str:
@@ -14286,7 +14303,11 @@ async def people_find_count(body: PeopleFindIn, user=Depends(require_roles(*_PD_
     if body.kind not in _pd.KINDS:
         raise HTTPException(400, "Pick candidates or buyers")
     key = await _pd_coresignal_key()
-    area = {"city": body.city or "", "radius_km": body.radius_km or 0, "state": body.state or ""}
+    countries = [c for c in (_pd.find_country(x) for x in (body.countries or [])[:30]) if c]
+    if body.countries and not countries:
+        raise HTTPException(400, "Pick at least one country from the list")
+    area = ({"countries": countries} if countries else
+            {"city": body.city or "", "radius_km": body.radius_km or 0, "state": body.state or ""})
     query = _pd.build_coresignal_query(body.kind, body.roles, body.fields, area)
     try:
         async with httpx.AsyncClient(timeout=60) as cx:
