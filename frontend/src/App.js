@@ -30,6 +30,7 @@ const Invoices = lazy(() => import("@/pages/Invoices"));
 const Leads = lazy(() => import("@/pages/Leads"));
 const EmailDocs = lazy(() => import("@/pages/EmailDocs"));
 const Tenders = lazy(() => import("@/pages/Tenders"));
+const People = lazy(() => import("@/pages/People"));
 const Customers = lazy(() => import("@/pages/Customers"));
 const Suppliers = lazy(() => import("@/pages/Suppliers"));
 const QC = lazy(() => import("@/pages/QC"));
@@ -171,6 +172,7 @@ function App() {
               <Route path="leads" element={page(Leads)} />
               <Route path="email-docs" element={page(EmailDocs)} />
               <Route path="tenders" element={page(Tenders)} />
+              <Route path="people" element={page(People)} />
               <Route path="customers" element={page(Customers)} />
               <Route path="suppliers" element={page(Suppliers)} />
               <Route path="qc" element={page(QC)} />

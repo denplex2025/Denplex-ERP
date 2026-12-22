@@ -14017,6 +14017,450 @@ async def import_tenders(file: UploadFile = File(...), user=Depends(require_role
     return {"read": len(rows), "new": new, "message": f"{len(rows)} tenders read, {new} new."}
 
 
+# ================ People directory (Sales > People, HR > People) ================
+# Candidates for hiring and buyers for sales, in one list. Profiles come from Coresignal's
+# Employee API and a CSV export (Apollo or Coresignal); work email and mobile from Apollo's People
+# Enrichment. LinkedIn pages are never opened or scraped by the ERP. people_dir.py holds the lists,
+# the query builder, the "may be looking" signal and the distances; here are the keys, storage
+# and routes.
+#
+# Settings: db.settings _id "people_dir": coresignal_key_encrypted, apollo_key_encrypted, hints,
+#   connected_at/by. Keys are write-only and never sent back.
+# People: db.people, one row per person (key = LinkedIn handle, else provider id, else name+company).
+#   Business fields only: name, headline, current role and company, place, career lines, work
+#   email, a phone Apollo returns, status and notes. Read by admin, manager and sales; nobody is
+#   contacted from here.
+# Searches: db.people_searches keeps a Coresignal search's ids for an hour so "Add" fetches what
+#   the count showed.
+import people_dir as _pd
+
+_PD_KEY = "people_dir"
+_PD_ROLES = ("admin", "manager", "sales")
+_PD_MAX_ADD = 100
+_PD_MAX_CONTACT = 50
+_pd_tasks: set = set()
+
+
+async def _pd_cfg() -> Dict[str, Any]:
+    return await get_setting(_PD_KEY) or {}
+
+
+def _pd_public(c: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "coresignal": {"connected": bool(c.get("coresignal_key_encrypted")), "key_hint": c.get("coresignal_hint", ""),
+                       "connected_at": c.get("coresignal_at", ""), "connected_by": c.get("coresignal_by", ""),
+                       "last_error": c.get("coresignal_error", "")},
+        "apollo": {"connected": bool(c.get("apollo_key_encrypted")), "key_hint": c.get("apollo_hint", ""),
+                   "connected_at": c.get("apollo_at", ""), "connected_by": c.get("apollo_by", ""),
+                   "last_error": c.get("apollo_error", "")},
+        "credits": {"apollo_email": _pd.APOLLO_EMAIL_CREDITS, "apollo_phone": _pd.APOLLO_PHONE_CREDITS},
+    }
+
+
+def _pd_redact(msg: str, *secrets: str) -> str:
+    s = str(msg or "")[:300]
+    for x in secrets:
+        if x:
+            s = s.replace(x, "•••")
+    return s
+
+
+async def _pd_note_error(provider: str, msg: str):
+    await db.settings.update_one({"_id": _PD_KEY}, {"$set": {f"{provider}_error": msg[:300],
+                                                             f"{provider}_error_at": now_iso()}}, upsert=True)
+
+
+class PeopleSettingsIn(BaseModel):
+    coresignal_key: Optional[str] = ""   # write-only; blank keeps the saved key
+    apollo_key: Optional[str] = ""
+    remove: Optional[str] = None         # "coresignal" | "apollo"
+
+
+@api.get("/settings/people")
+async def get_people_settings(user=Depends(require_roles("admin"))):
+    return _pd_public(await _pd_cfg())
+
+
+@api.put("/settings/people")
+async def put_people_settings(body: PeopleSettingsIn, user=Depends(require_roles("admin"))):
+    upd: Dict[str, Any] = {}
+    audit: Dict[str, Any] = {}
+    for prov, key in (("coresignal", body.coresignal_key), ("apollo", body.apollo_key)):
+        key = (key or "").strip()
+        if not key:
+            continue
+        if len(key) < 12 or len(key) > 4000 or re.search(r"\s", key):
+            raise HTTPException(400, f"That {prov.title()} key doesn't look right. Copy it again without spaces.")
+        upd.update({f"{prov}_key_encrypted": _enc(key), f"{prov}_hint": _pd.mask_secret(key),
+                    f"{prov}_at": now_iso(), f"{prov}_by": user["name"], f"{prov}_error": ""})
+        audit[prov] = "key saved"
+    if body.remove in ("coresignal", "apollo"):
+        upd.update({f"{body.remove}_key_encrypted": "", f"{body.remove}_hint": "", f"{body.remove}_error": ""})
+        audit[body.remove] = "removed"
+    if upd:
+        await db.settings.update_one({"_id": _PD_KEY}, {"$set": upd}, upsert=True)
+        await write_audit(user["name"], "people_settings", "settings", _PD_KEY, audit)
+    return _pd_public(await _pd_cfg())
+
+
+def _pd_row_out(r: Dict[str, Any]) -> Dict[str, Any]:
+    r.pop("_id", None)
+    r["distance_km"] = _pd.distance_km(r.get("city") if r.get("city") in _pd.CITIES else None, r.get("lat"), r.get("lng"))
+    return r
+
+
+async def _pd_save(recs: List[Dict[str, Any]], by: str) -> tuple:
+    """Upsert enriched records. Keeps status, notes, email and phone already on a row."""
+    new = upd = 0
+    now = now_iso()
+    for rec in recs:
+        r = _pd.enrich(rec)
+        key = _pd.dedupe_key(r)
+        old = await db.people.find_one({"key": key}, {"_id": 0})
+        fields = {k: v for k, v in r.items() if k not in ("email", "phone", "email_source", "phone_source")}
+        fields.update({"key": key, "updated_at": now})
+        if old:
+            fields["source_ids"] = {**(old.get("source_ids") or {}), **(r.get("source_ids") or {})}
+            for k in ("email", "phone"):
+                if r.get(k) and not old.get(k):
+                    fields[k] = r[k]
+                    fields[f"{k}_source"] = r.get(f"{k}_source", r.get("source", ""))
+            await db.people.update_one({"key": key}, {"$set": fields})
+            upd += 1
+        else:
+            for k in ("email", "phone"):
+                if r.get(k):
+                    fields[k] = r[k]
+                    fields[f"{k}_source"] = r.get(f"{k}_source", r.get("source", ""))
+            fields.update({"id": new_id(), "status": "new", "notes": "", "added_at": now, "added_by": by})
+            await db.people.insert_one(fields)
+            new += 1
+    return new, upd
+
+
+@api.get("/people")
+async def list_people(kind: str = Query(""), role: str = Query(""), field: str = Query(""),
+                      looking: str = Query(""), city: str = Query(""), radius: int = Query(0),
+                      state: str = Query(""), status_: str = Query("", alias="status"), has: str = Query(""),
+                      q: str = Query(""), sort: str = Query("nearest"),
+                      user=Depends(require_roles(*_PD_ROLES))):
+    rows = [_pd_row_out(r) async for r in db.people.find({}, {"_id": 0})]
+    counts = {"candidate": 0, "buyer": 0, "shortlisted": 0, "all": len(rows)}
+    for r in rows:
+        if r.get("kind") in counts:
+            counts[r["kind"]] += 1
+        if r.get("status") == "shortlisted":
+            counts["shortlisted"] += 1
+    city_pick = _pd.find_city(city) if city else None
+    words = [w for w in re.split(r"\s+", q.lower().strip()) if w]
+    out = []
+    for r in rows:
+        if kind in _pd.KINDS and r.get("kind") != kind:
+            continue
+        if status_ and (r.get("status") or "new") != status_:
+            continue
+        if role and role not in (r.get("roles") or []):
+            continue
+        if field and field not in (r.get("fields") or []):
+            continue
+        lv = (r.get("looking") or {}).get("level", "")
+        if looking == "any" and not lv:
+            continue
+        if looking == "says" and lv != "says":
+            continue
+        if city_pick and r.get("city") != city_pick:
+            continue
+        if radius and (r.get("distance_km") is None or r["distance_km"] > radius):
+            continue
+        if state and (r.get("state") or "").lower() != state.lower():
+            continue
+        if has == "email" and not r.get("email"):
+            continue
+        if has == "phone" and not r.get("phone"):
+            continue
+        if words:
+            hay = " ".join(str(r.get(k) or "") for k in ("full_name", "title", "company", "headline", "city", "notes")).lower()
+            if not all(w in hay for w in words):
+                continue
+        out.append(r)
+    if sort == "newest":
+        out.sort(key=lambda r: r.get("added_at") or "", reverse=True)
+    elif sort == "name":
+        out.sort(key=lambda r: (r.get("full_name") or "").lower())
+    else:
+        out.sort(key=lambda r: (r.get("distance_km") is None, r.get("distance_km") or 0, (r.get("full_name") or "").lower()))
+    shown = out[:500]
+    cities = sorted({r["city"] for r in rows if r.get("city")} | set(_pd.CITIES),
+                    key=lambda c: (_pd.distance_km(c) is None, _pd.distance_km(c) or 0, c))
+    return {
+        "rows": shown, "total": len(out), "counts": counts,
+        "with_email": sum(1 for r in out if r.get("email")), "with_phone": sum(1 for r in out if r.get("phone")),
+        "looking": sum(1 for r in out if (r.get("looking") or {}).get("level")),
+        "cities": cities, "radii": list(_pd.RADII), "sites": [s["label"] for s in _pd.SITES.values()],
+        "roles": {k: _pd.labels(k) for k in _pd.KINDS},
+        "fields": {k: v["label"] for k, v in _pd.FIELDS.items()},
+        "connected": {k: v["connected"] for k, v in _pd_public(await _pd_cfg()).items() if k != "credits"},
+        "is_admin": user.get("role") == "admin",
+        "can_remove": user.get("role") in ("admin", "manager"),
+    }
+
+
+class PeopleFindIn(BaseModel):
+    kind: str
+    roles: List[str] = []
+    fields: List[str] = []
+    city: Optional[str] = ""
+    radius_km: Optional[int] = 0
+    state: Optional[str] = ""
+
+
+async def _pd_coresignal_key() -> str:
+    c = await _pd_cfg()
+    key = _dec(c.get("coresignal_key_encrypted", ""))
+    if not key:
+        raise HTTPException(400, "Add the Coresignal API key in Settings, People data first")
+    return key
+
+
+@api.post("/people/find/count")
+async def people_find_count(body: PeopleFindIn, user=Depends(require_roles(*_PD_ROLES))):
+    """Runs one Coresignal search and says how many profiles match. Fetches no profile."""
+    if body.kind not in _pd.KINDS:
+        raise HTTPException(400, "Pick candidates or buyers")
+    key = await _pd_coresignal_key()
+    area = {"city": body.city or "", "radius_km": body.radius_km or 0, "state": body.state or ""}
+    query = _pd.build_coresignal_query(body.kind, body.roles, body.fields, area)
+    try:
+        async with httpx.AsyncClient(timeout=60) as cx:
+            res = await cx.post(f"{_pd.CORESIGNAL_BASE}/search/es_dsl", json=query,
+                                headers={"apikey": key, "accept": "application/json"})
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"Couldn't reach Coresignal ({type(e).__name__})")
+    if res.status_code >= 400:
+        msg = _pd_redact(res.text, key)
+        await _pd_note_error("coresignal", f"Search refused ({res.status_code}): {msg}")
+        raise HTTPException(502, f"Coresignal refused the search ({res.status_code}). {msg[:160]}")
+    ids = _pd.search_ids(res.json())
+    try:
+        total = int(res.headers.get("x-total-count") or len(ids))
+    except ValueError:
+        total = len(ids)
+    have = set()
+    async for r in db.people.find({"source_ids.coresignal": {"$in": ids}}, {"_id": 0, "source_ids": 1}):
+        have.add((r.get("source_ids") or {}).get("coresignal"))
+    fresh = [i for i in ids if i not in have]
+    sid = new_id()
+    await db.people_searches.insert_one({"id": sid, "kind": body.kind, "ids": fresh, "total": total,
+                                         "area": area, "roles": body.roles, "fields": body.fields,
+                                         "by": user["name"], "at": now_iso(), "at_dt": datetime.now(timezone.utc)})
+    await write_audit(user["name"], "people_search", "people", sid,
+                      {"kind": body.kind, "roles": body.roles, "fields": body.fields, "area": area, "total": total})
+    return {"search_id": sid, "total": total, "page": len(ids), "already_in": len(ids) - len(fresh),
+            "can_add": min(len(fresh), _PD_MAX_ADD), "max_add": _PD_MAX_ADD}
+
+
+class PeopleAddIn(BaseModel):
+    search_id: str
+    limit: int = 20
+
+
+@api.post("/people/find/add")
+async def people_find_add(body: PeopleAddIn, user=Depends(require_roles(*_PD_ROLES))):
+    """Fetches up to `limit` profiles from a counted search. Coresignal bills each one fetched."""
+    s = await db.people_searches.find_one({"id": body.search_id}, {"_id": 0})
+    if not s:
+        raise HTTPException(404, "That search has expired. Count again.")
+    key = await _pd_coresignal_key()
+    limit = max(1, min(_PD_MAX_ADD, int(body.limit or 1)))
+    ids = (s.get("ids") or [])[:limit]
+    sem = asyncio.Semaphore(4)
+    recs: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    async def one(cx, pid):
+        async with sem:
+            try:
+                r = await cx.get(f"{_pd.CORESIGNAL_BASE}/collect/{pid}", headers={"apikey": key, "accept": "application/json"})
+                if r.status_code == 200:
+                    recs.append(_pd.from_coresignal(r.json(), s["kind"]))
+                elif r.status_code != 404:
+                    errors.append(f"{r.status_code}: {_pd_redact(r.text, key)[:120]}")
+            except httpx.HTTPError as e:
+                errors.append(type(e).__name__)
+
+    async with httpx.AsyncClient(timeout=60) as cx:
+        await asyncio.gather(*(one(cx, i) for i in ids))
+    new, upd = await _pd_save(recs, user["name"])
+    await db.people_searches.update_one({"id": body.search_id}, {"$set": {"ids": (s.get("ids") or [])[limit:]}})
+    if errors:
+        await _pd_note_error("coresignal", f"Some profiles weren't fetched: {errors[0]}")
+    await write_audit(user["name"], "people_add", "people", body.search_id,
+                      {"asked": len(ids), "fetched": len(recs), "new": new})
+    return {"asked": len(ids), "fetched": len(recs), "new": new, "updated": upd, "errors": errors[:3]}
+
+
+class PeopleContactIn(BaseModel):
+    ids: List[str]
+    phone: bool = False
+
+
+async def _pd_poll_phone(pid: str, request_id: str, key: str):
+    for _ in range(30):
+        await asyncio.sleep(20)
+        try:
+            async with httpx.AsyncClient(timeout=30) as cx:
+                r = await cx.get(_pd.APOLLO_RESULT_URL.format(request_id=request_id), headers={"x-api-key": key})
+        except httpx.HTTPError:
+            continue
+        if r.status_code == 404 and "RESULT_PENDING" in r.text:
+            continue
+        if r.status_code >= 400:
+            await db.people.update_one({"id": pid}, {"$set": {"phone_state": "none", "phone_request_id": ""}})
+            return
+        state, phone = _pd.phone_from_poll(r.json())
+        if state == "pending":
+            continue
+        upd: Dict[str, Any] = {"phone_state": "done" if phone else "none", "phone_request_id": "",
+                               "phone_checked_at": now_iso()}
+        if phone:
+            upd.update({"phone": phone, "phone_source": "apollo"})
+        await db.people.update_one({"id": pid}, {"$set": upd})
+        return
+    await db.people.update_one({"id": pid}, {"$set": {"phone_state": "none", "phone_request_id": ""}})
+
+
+@api.post("/people/contact")
+async def people_contact(body: PeopleContactIn, user=Depends(require_roles(*_PD_ROLES))):
+    """Asks Apollo for each person's work email, and a mobile number when phone is true. Apollo
+    bills 1 credit per email found and 8 more per mobile found; a miss costs nothing."""
+    ids = list(dict.fromkeys(body.ids))[:_PD_MAX_CONTACT]
+    if not ids:
+        raise HTTPException(400, "Pick at least one person")
+    c = await _pd_cfg()
+    key = _dec(c.get("apollo_key_encrypted", ""))
+    if not key:
+        raise HTTPException(400, "Add the Apollo API key in Settings, People data first")
+    found_email = found_phone = pending = 0
+    errors: List[str] = []
+    async with httpx.AsyncClient(timeout=45) as cx:
+        for pid in ids:
+            r = await db.people.find_one({"id": pid}, {"_id": 0})
+            if not r:
+                continue
+            try:
+                res = await cx.post(_pd.APOLLO_MATCH_URL, params=_pd.apollo_params(r, body.phone),
+                                    headers={"x-api-key": key, "accept": "application/json"})
+            except httpx.HTTPError as e:
+                errors.append(type(e).__name__)
+                continue
+            if res.status_code >= 400:
+                errors.append(f"{res.status_code}: {_pd_redact(res.text, key)[:120]}")
+                if res.status_code in (401, 403, 422, 429):
+                    break
+                continue
+            got = _pd.from_apollo_match(res.json())
+            upd: Dict[str, Any] = {"contact_checked_at": now_iso(), "contact_checked_by": user["name"]}
+            if got.get("apollo_id"):
+                upd["source_ids.apollo"] = got["apollo_id"]
+            if got.get("email") and got["email"] != r.get("email"):
+                upd.update({"email": got["email"], "email_status": got.get("email_status", ""), "email_source": "apollo"})
+                found_email += 1
+            elif not r.get("email"):
+                upd["email_state"] = "none"
+            if got.get("phone") and not r.get("phone"):
+                upd.update({"phone": got["phone"], "phone_source": "apollo", "phone_state": "done"})
+                found_phone += 1
+            elif body.phone and got.get("phone_request_id"):
+                upd.update({"phone_state": "pending", "phone_request_id": got["phone_request_id"]})
+                pending += 1
+                t = asyncio.get_running_loop().create_task(_pd_poll_phone(pid, got["phone_request_id"], key))
+                _pd_tasks.add(t)
+                t.add_done_callback(_pd_tasks.discard)
+            elif body.phone and not r.get("phone"):
+                upd["phone_state"] = "none"
+            await db.people.update_one({"id": pid}, {"$set": upd})
+    if errors:
+        await _pd_note_error("apollo", errors[0])
+    await write_audit(user["name"], "people_contact", "people", None,
+                      {"asked": len(ids), "phone": body.phone, "emails": found_email, "phones": found_phone})
+    return {"asked": len(ids), "emails": found_email, "phones": found_phone, "phones_pending": pending,
+            "errors": errors[:3]}
+
+
+class PeopleUpdateIn(BaseModel):
+    status: Optional[str] = None
+    notes: Optional[str] = None
+    kind: Optional[str] = None
+
+
+@api.patch("/people/{pid}")
+async def update_person(pid: str, body: PeopleUpdateIn, user=Depends(require_roles(*_PD_ROLES))):
+    upd: Dict[str, Any] = {}
+    if body.status is not None:
+        if body.status not in _pd.STATUSES:
+            raise HTTPException(400, "Unknown status")
+        upd["status"] = body.status
+    if body.notes is not None:
+        upd["notes"] = body.notes[:2000]
+    if body.kind is not None:
+        if body.kind not in _pd.KINDS:
+            raise HTTPException(400, "Unknown list")
+        r = await db.people.find_one({"id": pid}, {"_id": 0, "title": 1, "headline": 1})
+        upd["kind"] = body.kind
+        upd["roles"] = _pd.match_roles(body.kind, f"{(r or {}).get('title') or ''} {(r or {}).get('headline') or ''}")
+    if not upd:
+        raise HTTPException(400, "Nothing to change")
+    upd.update({"updated_at": now_iso(), "updated_by": user["name"]})
+    res = await db.people.update_one({"id": pid}, {"$set": upd})
+    if not res.matched_count:
+        raise HTTPException(404, "Person not found")
+    await write_audit(user["name"], "person_update", "people", pid, {k: v for k, v in upd.items() if k in ("status", "kind")})
+    return _pd_row_out(await db.people.find_one({"id": pid}, {"_id": 0}))
+
+
+@api.delete("/people/{pid}")
+async def delete_person(pid: str, user=Depends(require_roles("admin", "manager"))):
+    """Removes the person and everything stored about them (no recycle bin copy)."""
+    res = await db.people.delete_one({"id": pid})
+    if not res.deleted_count:
+        raise HTTPException(404, "Person not found")
+    await write_audit(user["name"], "person_delete", "people", pid, {})
+    return {"ok": True}
+
+
+@api.post("/people/import")
+async def import_people(file: UploadFile = File(...), kind: str = Form(""),
+                        user=Depends(require_roles(*_PD_ROLES))):
+    data = await file.read()
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "That file is over 8 MB")
+    if not (file.filename or "").lower().endswith(".csv"):
+        raise HTTPException(400, "Save the sheet as CSV first (Apollo and Coresignal both export CSV)")
+    try:
+        recs = _pd.parse_csv(data, kind)
+    except Exception as e:
+        raise HTTPException(400, f"Couldn't read that file ({type(e).__name__})")
+    if not recs:
+        raise HTTPException(400, "No rows with a name in that file")
+    recs = recs[:2000]
+    new, upd = await _pd_save(recs, user["name"])
+    await write_audit(user["name"], "people_import", "people", None, {"file": file.filename, "rows": len(recs), "new": new})
+    return {"read": len(recs), "new": new, "updated": upd,
+            "message": f"{len(recs)} people read, {new} new, {upd} already here and updated."}
+
+
+@app.on_event("startup")
+async def _pd_startup():
+    try:
+        await db.people.create_index("key", unique=True)
+        await db.people.create_index("id", unique=True)
+        await db.people.create_index("source_ids.coresignal")
+        await db.people_searches.create_index("at_dt", expireAfterSeconds=3600)
+        await db.people_searches.create_index("id", unique=True)
+    except Exception as e:
+        logging.warning("people index: %s", type(e).__name__)
+
+
 # ================ Email Accounts (Gmail App Password — SMTP + IMAP) ================
 # No OAuth: users connect each Gmail/Workspace mailbox by providing the email + a
 # Google "App Password" (16 chars). Same flow works for Outlook/Yahoo via SMTP/IMAP.

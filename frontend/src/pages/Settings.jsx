@@ -14,6 +14,7 @@ import SocialSettings from "@/components/erp/SocialSettings";
 import MarketplaceSettings from "@/components/erp/MarketplaceSettings";
 import MailDocsSettings from "@/components/erp/MailDocsSettings";
 import TenderSettings from "@/components/erp/TenderSettings";
+import PeopleSettings from "@/components/erp/PeopleSettings";
 import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database } from "lucide-react";
 import { toast } from "sonner";
 import { CURRENCIES, money, getCurrency, setCurrency } from "@/lib/currency";
@@ -186,6 +187,7 @@ export default function Settings() {
           <TabsTrigger value="marketplaces" className="rounded-sm" data-testid="tab-marketplaces">IndiaMART & TradeIndia</TabsTrigger>
           <TabsTrigger value="mail-docs" className="rounded-sm" data-testid="tab-mail-docs">POs & Payments from Email</TabsTrigger>
           <TabsTrigger value="tenders" className="rounded-sm" data-testid="tab-tenders">Tenders</TabsTrigger>
+          <TabsTrigger value="people" className="rounded-sm" data-testid="tab-people">People data</TabsTrigger>
           <TabsTrigger value="2fa" className="rounded-sm" data-testid="tab-2fa">Security & 2FA</TabsTrigger>
         </TabsList>
 
@@ -437,6 +439,9 @@ export default function Settings() {
 
         <TabsContent value="tenders">
           <TenderSettings />
+        </TabsContent>
+        <TabsContent value="people">
+          <PeopleSettings />
         </TabsContent>
         <TabsContent value="mail-docs">
           <MailDocsSettings />
