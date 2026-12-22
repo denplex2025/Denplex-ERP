@@ -371,6 +371,7 @@ MODULE_PATHS = [
     ("/api/sale-returns", "sales"),
     ("/api/payments-in", "sales"),
     ("/api/email-docs", "sales"),
+    ("/api/tenders", "sales"),
     # accounts
     ("/api/accounting", "accounts"),
     ("/api/accounts", "accounts"),
@@ -13580,6 +13581,440 @@ async def totp_status(user=Depends(get_current_user)):
     u = await db.users.find_one({"id": user["id"]}, {"_id": 0})
     return {"enabled": bool(u.get("totp_enabled"))}
 
+
+
+# ---------- Tenders from Tender247 and TenderApproach alert mail ----------
+# Neel subscribes to both for Denplex but has no time to sift them (Dec 2026). Neither has an API,
+# feed or export for subscribers, and both email a daily alert, so the ERP reads those mails the
+# same read-only way it reads POs and IndiaMART enquiries (the mailbox's app password from Settings >
+# Email Accounts; nobody's login to either site is used or stored). tenders.py does the parsing and
+# the first screen of which tenders suit Denplex; here are the settings, the IMAP read, storage and
+# the routes behind Sales > Tenders.
+#
+# Settings: db.settings _id "tenders": boxes (same shape as mail_docs), enabled, interval_min,
+#   profile (tenders.DEFAULT_PROFILE: turnover, value limits, MSME, states, extra words...),
+#   last_alerts {source: {at, shown, total}} (Tender247's mail lists only 5 of the day's tenders),
+#   last_call_at.
+# Tenders: db.tenders, one row per tender ("tender247:107328408"), raw fields only. Whether it
+#   suits Denplex is worked out when the list is read, so a changed profile or a passing deadline
+#   shows at once. db.tenders_seen keeps the message ids already read.
+import tenders as _tn
+
+_TN_KEY = "tenders"
+_TN_FIRST_LOOKBACK = timedelta(days=30)
+_TN_OVERLAP = timedelta(days=2)
+_TN_MAX_FETCH = 200
+_TN_DEFAULT_INTERVAL = 60
+_TN_READ_ROLES = ("admin", "manager", "sales")
+_TN_STATUSES = ("new", "shortlisted", "bidding", "submitted", "won", "lost", "skipped")
+
+
+def _tn_public(c: Dict[str, Any]) -> Dict[str, Any]:
+    boxes = _md_boxes(c)
+    interval = _ml.clamp_interval(c.get("interval_min", _TN_DEFAULT_INTERVAL))
+    last_call = _ml_parse(c.get("last_call_at"))
+    next_at = ""
+    if boxes and c.get("enabled", True):
+        next_at = _ml_iso((last_call + timedelta(minutes=interval)) if last_call else _ml_now())
+    oks = [b.get("last_ok_at") for b in boxes if b.get("last_ok_at")]
+    return {
+        "connected": bool(boxes),
+        "mailboxes": [{k: b.get(k, "") for k in ("id", "email", "connected_at", "connected_by", "last_ok_at",
+                                                    "last_found", "last_error")} for b in boxes],
+        "account_ids": [b["id"] for b in boxes],
+        "account_email": ", ".join(b.get("email", "") for b in boxes),
+        "enabled": bool(c.get("enabled", True)), "interval_min": interval,
+        "profile": _tn.merge_profile(c.get("profile")),
+        "last_alerts": c.get("last_alerts") or {},
+        "last_ok_at": max(oks) if oks else "",
+        "last_found": sum(int(b.get("last_found") or 0) for b in boxes),
+        "last_error": " ".join(b["last_error"] for b in boxes if b.get("last_error")),
+        "next_check_at": next_at,
+    }
+
+
+async def _tn_cfg() -> Dict[str, Any]:
+    return await get_setting(_TN_KEY) or {}
+
+
+def _tn_imap_from(terms: List[str]) -> List[str]:
+    """IMAP's OR takes two keys, so 'from any of these' nests: OR FROM a OR FROM b FROM c."""
+    if len(terms) == 1:
+        return ["FROM", f'"{terms[0]}"']
+    return ["OR", "FROM", f'"{terms[0]}"'] + _tn_imap_from(terms[1:])
+
+
+def _tn_fetch_sync(host: str, port: int, login: str, password: str, since: datetime, seen: set) -> List[bytes]:
+    """Read-only, like _md_fetch_sync: the folder is opened read-only and every fetch is a PEEK."""
+    out: List[bytes] = []
+    m = imaplib.IMAP4_SSL(host, int(port), timeout=60)
+    try:
+        m.login(login, password)
+        folder = _md_all_mail_folder(m)
+        typ, _ = m.select(f'"{folder}"' if " " in folder and not folder.startswith('"') else folder, readonly=True)
+        if typ != "OK":
+            m.select("INBOX", readonly=True)
+        typ, data = m.search(None, "SINCE", _md.imap_since(since), *_tn_imap_from(list(_tn.IMAP_FROM_TERMS)))
+        if typ != "OK" or not data or not data[0]:
+            return out
+        ids = data[0].split()
+        wanted: List[bytes] = []
+        for i in range(0, len(ids), 300):
+            typ, rows = m.fetch(b",".join(ids[i:i + 300]), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT)])")
+            if typ != "OK":
+                continue
+            for part in rows or []:
+                if not (isinstance(part, tuple) and len(part) >= 2):
+                    continue
+                hdr = {k.decode().lower(): v for k, v in
+                       ((mm.group(1), mm.group(2)) for mm in _MD_HDR.finditer(part[1] or b""))}
+                mid = _tn.decode_str(hdr.get("message-id", b"").decode("utf-8", "replace")).strip().strip("<>")
+                subj = _tn.decode_str(re.sub(rb"\r?\n[ \t]+", b" ", hdr.get("subject", b"")).decode("utf-8", "replace"))
+                if mid and mid in seen:
+                    continue
+                if not re.search(r"new\s+tender|fresh\s+tender", subj, re.I):
+                    continue
+                wanted.append(part[0].split()[0])
+        for num in wanted[-_TN_MAX_FETCH:]:
+            typ, msg_data = m.fetch(num, "(BODY.PEEK[])")
+            if typ != "OK" or not msg_data:
+                continue
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    out.append(bytes(part[1]))
+                    break
+    finally:
+        try:
+            m.logout()
+        except Exception:
+            pass
+    return out
+
+
+_TN_FIELDS = ("title", "org", "location", "city", "state", "value_text", "value_inr", "emd_inr", "deadline")
+
+
+async def _tn_store(rows: List[Dict[str, Any]], mid: str = "", mailbox: str = "", by: str = "") -> int:
+    """Upsert tenders; returns how many were new. A corrigendum updates the same tender's row."""
+    new = 0
+    now = now_iso()
+    for t in rows:
+        if not t.get("source_id") or not t.get("title"):
+            continue
+        tid = f"{t['source']}:{t['source_id']}"
+        setf = {k: t.get(k) for k in _TN_FIELDS if t.get(k) not in (None, "")}
+        if t.get("link"):
+            setf["link"] = t["link"]
+        if t.get("corrigendum"):
+            setf["corrigendum"] = True
+        setf["updated_at"] = now
+        add: Dict[str, Any] = {}
+        if mid:
+            add["message_ids"] = mid
+        if mailbox:
+            add["mailboxes"] = mailbox
+        res = await db.tenders.update_one(
+            {"id": tid},
+            {"$setOnInsert": {"id": tid, "source": t["source"], "source_id": t["source_id"], "first_seen_at": now,
+                              "status": "new", "notes": "", "added_by": by or "mail"},
+             "$set": setf, **({"$addToSet": add} if add else {})},
+            upsert=True)
+        new += 1 if res.upserted_id is not None else 0
+    return new
+
+
+async def _tn_run_box(box: Dict[str, Any], now: datetime, result: Dict[str, Any], alerts: Dict[str, Any]) -> Dict[str, Any]:
+    box = dict(box)
+    a = await db.email_accounts.find_one({"id": box["id"]})
+    if not a:
+        box["last_error"] = f"{box.get('email') or 'A mailbox'} was removed from Email Accounts. Take it off here or add it back."
+        return box
+    box["email"] = a["email"]
+    pw = _dec(a.get("encrypted_password", ""))
+    last = _ml_parse(box.get("synced_until"))
+    since = (last - _TN_OVERLAP) if last else (now - _TN_FIRST_LOOKBACK)
+    seen = {r["mid"] async for r in db.tenders_seen.find({}, {"_id": 0, "mid": 1})}
+    try:
+        raws = await asyncio.to_thread(_tn_fetch_sync, a["imap_host"], a["imap_port"], a["email"], pw, since, seen)
+        found = 0
+        for raw in raws:
+            try:
+                al = _tn.parse_alert(raw)
+            except Exception as e:
+                logging.warning("tender alert parse error: %s", type(e).__name__)
+                al = None
+            mid = ""
+            if al:
+                mid = al["message_id"]
+                found += await _tn_store(al["tenders"], mid, a["email"])
+                prev = alerts.get(al["source"]) or {}
+                if al.get("received_at") and al["received_at"] > (prev.get("at") or ""):
+                    alerts[al["source"]] = {"at": al["received_at"], "shown": len(al["tenders"]), "total": al["total"]}
+            else:
+                try:
+                    mid = _tn.message_meta(emaillib.message_from_bytes(raw))["message_id"]
+                except Exception:
+                    mid = ""
+            if mid:
+                await db.tenders_seen.update_one({"mid": mid}, {"$setOnInsert": {"at": _ml_iso(now), "mailbox": a["email"]}},
+                                                 upsert=True)
+        result["found"] += found
+        result["read"] += len(raws)
+        box.update({"last_ok_at": _ml_iso(now), "last_found": found, "last_error": "", "synced_until": _ml_iso(now)})
+    except imaplib.IMAP4.error:
+        box["last_error"] = f"Couldn't sign in to {a['email']}. Check the app password in Settings, Email Accounts."
+    except Exception as e:
+        box["last_error"] = _ml.redact(f"Couldn't read {a['email']}: {type(e).__name__}", [pw])
+    return box
+
+
+async def _tn_run(by: str = "auto", gap: Optional[timedelta] = None, only: Optional[List[str]] = None) -> Dict[str, Any]:
+    cfg = await _tn_cfg()
+    boxes = _md_boxes(cfg)
+    if not boxes:
+        return {"ok": False, "skipped": "not_connected", "message": "Pick the mailbox that gets the tender alerts in Settings, Tenders."}
+    now = _ml_now()
+    if not only:
+        cutoff = _ml_iso(now - (gap or timedelta(minutes=1)))
+        claimed = await db.settings.find_one_and_update(
+            {"_id": _TN_KEY, "$or": [{"last_call_at": {"$exists": False}}, {"last_call_at": ""}, {"last_call_at": {"$lt": cutoff}}]},
+            {"$set": {"last_call_at": _ml_iso(now)}})
+        if not claimed:
+            return {"ok": True, "skipped": "too_soon", "found": 0, "message": "The tender mail was read a moment ago."}
+    result: Dict[str, Any] = {"ok": False, "found": 0, "read": 0}
+    alerts = dict(cfg.get("last_alerts") or {})
+    new_boxes = []
+    for b in boxes:
+        if only and b["id"] not in only:
+            new_boxes.append(b)
+            continue
+        new_boxes.append(await _tn_run_box(b, now, result, alerts))
+    cur = _md_boxes(await _tn_cfg())
+    by_id = {b["id"]: b for b in new_boxes}
+    merged = [{**b, **{k: by_id[b["id"]].get(k) for k in ("email", "synced_until", "last_ok_at", "last_found", "last_error")
+                       if k in by_id.get(b["id"], {})}} if b["id"] in by_id else b for b in cur]
+    await db.settings.update_one({"_id": _TN_KEY}, {"$set": {"boxes": merged, "last_alerts": alerts}})
+    errs = [b["last_error"] for b in new_boxes if b.get("last_error") and (not only or b["id"] in only)]
+    result["ok"] = not errs or result["read"] > 0
+    if errs:
+        result["message"] = " ".join(errs)
+    if by != "auto":
+        await write_audit(by, "tenders_read", "tenders", None, {k: result.get(k) for k in ("found", "read", "ok")})
+    result["status"] = _tn_public(await _tn_cfg())
+    return result
+
+
+async def _tn_loop():
+    await asyncio.sleep(125)
+    while True:
+        try:
+            c = await _tn_cfg()
+            if _md_boxes(c) and c.get("enabled", True):
+                gap = timedelta(minutes=_ml.clamp_interval(c.get("interval_min", _TN_DEFAULT_INTERVAL)))
+                await _tn_run("auto", gap - timedelta(seconds=30))
+        except Exception as e:
+            try: logging.warning("tenders loop error: %s", type(e).__name__)
+            except Exception: pass
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def _tn_startup():
+    try:
+        await db.tenders.create_index("id", unique=True)
+        await db.tenders.create_index("deadline")
+        await db.tenders_seen.create_index("mid", unique=True)
+    except Exception as e:
+        logging.warning("tenders index: %s", type(e).__name__)
+    try:
+        asyncio.create_task(_tn_loop())
+    except Exception:
+        pass
+
+
+class TenderProfileIn(BaseModel):
+    turnover_lakh: Optional[float] = None
+    turnover_pct: Optional[float] = None
+    max_value_lakh: Optional[float] = None
+    min_value_lakh: Optional[float] = None
+    max_emd_lakh: Optional[float] = None
+    msme: Optional[bool] = None
+    gem_seller: Optional[bool] = None
+    ireps_vendor: Optional[bool] = None
+    home_state: Optional[str] = None
+    preferred_states: Optional[List[str]] = None
+    min_days_left: Optional[int] = None
+    fit_words: Optional[List[str]] = None
+    skip_words: Optional[List[str]] = None
+
+
+class TenderSettingsIn(BaseModel):
+    account_ids: Optional[List[str]] = None
+    enabled: Optional[bool] = None
+    interval_min: Optional[int] = None
+    profile: Optional[TenderProfileIn] = None
+
+
+def _tn_words(xs: Optional[List[str]]) -> List[str]:
+    return list(dict.fromkeys(w.strip().lower()[:40] for w in (xs or []) if w and w.strip()))[:40]
+
+
+@api.get("/settings/tenders")
+async def get_tender_settings(user=Depends(require_roles("admin"))):
+    return _tn_public(await _tn_cfg())
+
+
+@api.put("/settings/tenders")
+async def put_tender_settings(body: TenderSettingsIn, user=Depends(require_roles("admin"))):
+    c = await _tn_cfg()
+    upd: Dict[str, Any] = {}
+    added: List[str] = []
+    if body.account_ids is not None:
+        have = {b["id"]: b for b in _md_boxes(c)}
+        nb = []
+        for aid in dict.fromkeys(x for x in body.account_ids if x):
+            if aid in have:
+                nb.append(have[aid])
+                continue
+            acct = await db.email_accounts.find_one({"id": aid, "user_id": user["id"]}, {"_id": 0, "email": 1})
+            if not acct:
+                raise HTTPException(400, "Pick your mailboxes from Settings, Email Accounts")
+            nb.append({"id": aid, "email": acct["email"], "connected_at": now_iso(), "connected_by": user["name"],
+                       "synced_until": "", "last_ok_at": "", "last_found": 0, "last_error": ""})
+            added.append(aid)
+        upd["boxes"] = nb
+    if body.enabled is not None:
+        upd["enabled"] = bool(body.enabled)
+    if body.interval_min is not None:
+        upd["interval_min"] = _ml.clamp_interval(body.interval_min)
+    if body.profile is not None:
+        p = _tn.merge_profile(c.get("profile"))
+        given = body.profile.dict(exclude_unset=True)
+        for k, v in given.items():
+            if k in ("fit_words", "skip_words"):
+                p[k] = _tn_words(v)
+            elif k == "preferred_states":
+                p[k] = [s.strip()[:40] for s in (v or []) if s and s.strip()][:36]
+            elif k == "home_state":
+                p[k] = (v or "").strip()[:40]
+            elif k in ("turnover_lakh", "max_value_lakh", "min_value_lakh", "max_emd_lakh"):
+                p[k] = None if v is None or v <= 0 else round(float(v), 2)
+            elif k == "turnover_pct":
+                p[k] = 30 if v is None else max(1, min(100, float(v)))
+            elif k == "min_days_left":
+                p[k] = 0 if v is None else max(0, min(30, int(v)))
+            else:
+                p[k] = v
+        upd["profile"] = p
+    if upd:
+        await db.settings.update_one({"_id": _TN_KEY}, {"$set": upd}, upsert=True)
+        await write_audit(user["name"], "tenders_settings", "settings", _TN_KEY,
+                          {k: ([b["email"] for b in v] if k == "boxes" else v) for k, v in upd.items()})
+    if added:
+        res = await _tn_run(user["name"], only=added)
+        return {"status": res["status"], "test": {k: res.get(k) for k in ("ok", "found", "read", "message", "skipped")}}
+    return {"status": _tn_public(await _tn_cfg()), "test": None}
+
+
+@api.post("/settings/tenders/disconnect")
+async def disconnect_tenders(user=Depends(require_roles("admin"))):
+    await db.settings.update_one({"_id": _TN_KEY}, {"$set": {"boxes": []}}, upsert=True)
+    await write_audit(user["name"], "tenders_disconnect", "settings", _TN_KEY, {})
+    return {"status": _tn_public(await _tn_cfg())}
+
+
+_TN_VIEWS = ("fit", "maybe", "no", "shortlisted", "skipped", "closed", "all")
+
+
+@api.get("/tenders")
+async def list_tenders(view: str = Query("fit"), q: str = Query(""), source: str = Query(""),
+                       user=Depends(require_roles(*_TN_READ_ROLES))):
+    c = await _tn_cfg()
+    prof = c.get("profile") or {}
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()  # deadlines are Indian dates
+    oldest = (today - timedelta(days=60)).isoformat()
+    mq: Dict[str, Any] = {"$or": [{"deadline": {"$gte": oldest}}, {"deadline": {"$in": ["", None]}},
+                                  {"status": {"$in": ["shortlisted", "bidding", "submitted", "won", "lost"]}}]}
+    if source in _tn.SOURCES:
+        mq["source"] = source
+    rows = await db.tenders.find(mq, {"_id": 0, "message_ids": 0}).to_list(5000)
+    words = [w for w in re.split(r"\s+", q.lower().strip()) if w]
+    counts = {v: 0 for v in _TN_VIEWS}
+    out = []
+    for r in rows:
+        m = _tn.match(r, prof, today)
+        r["fit"] = m
+        r["source_label"] = _tn.SOURCE_LABEL.get(r.get("source"), r.get("source"))
+        st = r.get("status") or "new"
+        tags = {"all"}
+        if st in ("shortlisted", "bidding", "submitted", "won", "lost"):
+            tags.add("shortlisted")
+        if st == "skipped":
+            tags.add("skipped")
+        elif m["verdict"] == "closed":
+            tags.add("closed")
+        else:
+            tags.add(m["verdict"])
+        for tg in tags:
+            counts[tg] += 1
+        if words and not all(w in " ".join(str(r.get(k) or "") for k in ("title", "org", "location", "source_id")).lower() for w in words):
+            continue
+        if view in tags:
+            out.append(r)
+    if view in ("fit", "maybe", "shortlisted"):
+        out.sort(key=lambda r: (r["fit"]["days_left"] is None, r["fit"]["days_left"] if r["fit"]["days_left"] is not None else 0, -r["fit"]["score"]))
+    else:
+        out.sort(key=lambda r: r.get("first_seen_at") or "", reverse=True)
+    week = sum(1 for r in rows if r.get("status") != "skipped" and r["fit"]["verdict"] == "fit"
+               and r["fit"]["days_left"] is not None and 0 <= r["fit"]["days_left"] <= 7)
+    new_today = sum(1 for r in rows if (r.get("first_seen_at") or "")[:10] == _ml_now().date().isoformat())
+    return {"rows": out[:500], "counts": counts, "closing_this_week": week, "new_today": new_today,
+            "status": _tn_public(c), "profile_set": bool(prof.get("turnover_lakh"))}
+
+
+class TenderUpdateIn(BaseModel):
+    status: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@api.patch("/tenders/{tid}")
+async def update_tender(tid: str, body: TenderUpdateIn, user=Depends(require_roles(*_TN_READ_ROLES))):
+    upd: Dict[str, Any] = {}
+    if body.status is not None:
+        if body.status not in _TN_STATUSES:
+            raise HTTPException(400, "Unknown status")
+        upd["status"] = body.status
+    if body.notes is not None:
+        upd["notes"] = body.notes[:2000]
+    if not upd:
+        raise HTTPException(400, "Nothing to change")
+    upd.update({"updated_at": now_iso(), "updated_by": user["name"]})
+    res = await db.tenders.update_one({"id": tid}, {"$set": upd})
+    if not res.matched_count:
+        raise HTTPException(404, "Tender not found")
+    await write_audit(user["name"], "tender_update", "tenders", tid, {k: v for k, v in upd.items() if k in ("status", "notes")})
+    return await db.tenders.find_one({"id": tid}, {"_id": 0, "message_ids": 0})
+
+
+@api.post("/tenders/check")
+async def check_tenders(user=Depends(require_roles(*_TN_READ_ROLES))):
+    return await _tn_run(user["name"])
+
+
+@api.post("/tenders/import")
+async def import_tenders(file: UploadFile = File(...), user=Depends(require_roles("admin", "manager", "sales"))):
+    data = await file.read()
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "That file is over 8 MB")
+    try:
+        rows, msg = _tn.parse_sheet(file.filename or "", data)
+    except Exception as e:
+        raise HTTPException(400, f"Couldn't read that file ({type(e).__name__})")
+    if not rows:
+        raise HTTPException(400, msg)
+    new = await _tn_store(rows, by=user["name"])
+    await write_audit(user["name"], "tenders_import", "tenders", None, {"file": file.filename, "rows": len(rows), "new": new})
+    return {"read": len(rows), "new": new, "message": f"{len(rows)} tenders read, {new} new."}
 
 
 # ================ Email Accounts (Gmail App Password — SMTP + IMAP) ================
