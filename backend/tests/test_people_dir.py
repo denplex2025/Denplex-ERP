@@ -127,3 +127,27 @@ def test_clean_key_drops_pasted_wrapping():
     assert P.clean_key("Bearer eyJhbGciOi.x.y") == "eyJhbGciOi.x.y"
     assert P.clean_key("\u201cabcDEF123456789\u201d") == "abcDEF123456789"
     assert P.clean_key("abcDEF123456789") == "abcDEF123456789"
+def test_overseas_query_swaps_india_for_countries():
+    q = P.build_coresignal_query("buyer", ["purchase"], [], {"countries": ["Germany", "usa"], "city": "Vadodara"})
+    text = json.dumps(q)
+    assert '"India"' not in text
+    assert "Germany" in text and "United States" in text
+    assert "Vadodara" not in text          # countries stand in for the city
+    home = json.dumps(P.build_coresignal_query("buyer", [], [], {"city": "Vadodara"}))
+    assert '"India"' in home and "Vadodara" in home
+
+
+def test_target_countries_ranked_from_trade_figures():
+    t = P.target_countries()
+    assert t[0]["country"] == "United States" and t[0]["total"] == 186.22
+    assert t[1]["country"] == "Germany"
+    assert [r["rank"] for r in t] == list(range(1, len(t) + 1))
+    assert sum(r["picked"] for r in t) == P.TARGET_PICKS
+    assert all(c in P.COUNTRIES for c in P.EXPORTS)
+
+
+def test_country_names():
+    assert P.find_country("UAE") == "United Arab Emirates"
+    assert P.find_country("the netherlands") == "Netherlands"
+    assert P.find_country("Narnia") is None
+    assert P.is_overseas("Germany") and not P.is_overseas("India") and not P.is_overseas("")
