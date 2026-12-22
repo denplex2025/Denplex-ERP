@@ -25,7 +25,8 @@ const MACHINING = new Set(["milling", "drilling", "turning", "grinding"]);
 const CLAMPING = [["manual", "Manual"], ["hydraulic", "Hydraulic"], ["pneumatic", "Pneumatic"]];
 const LOC_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block"];
 const SUP_TYPES = ["work_support", "adjustable_screw", "spring_support"];
-const CLAMP_TYPES = ["swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp", "push_cylinder"];
+const CLAMP_TYPES = ["swing_clamp", "strap_clamp", "screw_clamp", "cam_clamp", "wedge_clamp", "toggle_clamp", "push_cylinder"];
+const MAKE_OR_BUY = [["made", "Make in-house"], ["bought", "Bought toggle clamps"], ["either", "Either, AI picks"]];
 const nice = (s) => String(s || "").replace(/_/g, " ");
 const rs = (n) => (n == null ? "—" : `₹${Math.round(n).toLocaleString("en-IN")}`);
 const fileToB64 = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
@@ -128,6 +129,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
   const [f, setF] = useState({
     part_name: "", customer: "", material: "", operation: "milling", machine_id: "", clamping: "hydraulic",
     pressure_bar: "", batch_qty: "", stations: "", part_tol_mm: "", tool_dia_mm: "", ap_mm: "",
+    make_or_buy: "either",
     part_flexible: false, machined_text: "", notes: "", datums: { a: "", b: "", c: "" },
     machined_faces: [], machined_holes: [], part_size_mm: { x: "", y: "", z: "" },
   });
@@ -308,6 +310,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
             </select>
           </Field>
           <Field label="Clamping"><Pills options={CLAMPING} value={f.clamping} onChange={(v) => { set("clamping", v); if (settings) set("pressure_bar", v === "pneumatic" ? settings.pneumatic_bar : settings.hydraulic_bar); }} /></Field>
+          {f.clamping === "manual" && <Field label="Manual clamps" hint="Made in-house: strap, screw, cam and wedge clamps, sized and drawn by the ERP."><Pills options={MAKE_OR_BUY} value={f.make_or_buy} onChange={(v) => set("make_or_buy", v)} /></Field>}
           <div className="grid grid-cols-2 gap-3">
             <Field label="Batch (parts per month or order)"><Input type="number" value={f.batch_qty} onChange={(e) => set("batch_qty", e.target.value)} /></Field>
             {f.clamping !== "manual"
@@ -364,6 +367,7 @@ function ConceptView({ id, onBack }) {
       actions={c.status === "draft" || c.scheme ? <>
         <span className={`px-3 py-1.5 rounded-full text-[13px] font-semibold ${REVIEW_CLS[rv]}`}>{REVIEW_LABEL[rv]}</span>
         {c.build?.files?.step && <DownloadBtn id={c.id} kind="fixture_step" label="Download STEP" name={`${c.code}_rev${c.revision}.step`} />}
+        {c.build?.files?.made && <DownloadBtn id={c.id} kind="made_zip" label="Made parts (STEP)" name={`${c.code}_rev${c.revision}_made_parts.zip`} />}
       </> : null} />
   );
   if (c.status === "designing") {
@@ -519,7 +523,7 @@ function SchemeTab({ c, onSaved }) {
         {renderTable("supports", [["id", "Id"], ["type", "Type", SUP_TYPES], ["x", "x"], ["y", "y"], ["dia_mm", "Dia"]])}
         <button type="button" onClick={() => add("supports")} className="text-sm underline mt-1">Add support</button></section>
       <section><h3 className="font-semibold mb-2">Clamps</h3>
-        {renderTable("clamps", [["id", "Id"], ["type", "Type", CLAMP_TYPES], ["x", "x"], ["y", "y"], ["z", "z (face height)"], ["pushes_onto", "Pushes onto"], ["bears_on", "Bears on", ["flange", "rib", "boss", "solid_wall", "thin_wall", "finished_face", "weld_joint", "braze_joint", "machined_datum"]], ["face", "Face (pushers)", ["", "-x", "+x", "-y", "+y"]]])}
+        {renderTable("clamps", [["id", "Id"], ["type", "Type", CLAMP_TYPES], ["x", "x"], ["y", "y"], ["z", "z (face height)"], ["pushes_onto", "Pushes onto"], ["bears_on", "Bears on", ["flange", "rib", "boss", "solid_wall", "thin_wall", "finished_face", "weld_joint", "braze_joint", "machined_datum"]], ["face", "Face (side push)", ["", "-x", "+x", "-y", "+y"]], ["toggle_style", "Toggle style", ["", "vertical", "horizontal", "push_pull"]]])}
         <button type="button" onClick={() => add("clamps")} className="text-sm underline mt-1">Add clamp</button></section>
       <div className="flex flex-wrap gap-2 items-center">
         <Button onClick={save} disabled={!dirty || busy} className="bg-red-600 hover:bg-red-700">{busy ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Wrench className="h-4 w-4 mr-1" />} Save and rebuild (free)</Button>
@@ -565,7 +569,10 @@ function ChecksTab({ c }) {
         <div>Friction {cl.mu}{cl.coolant ? " (coolant)" : ""}, safety factor {cl.sf}, vibration {cl.f_vibration_n} N</div>
         <div>Needed: <strong>{cl.formula}</strong></div>
         <div>Given: <strong className={cl.f_clamp_n >= cl.required_n ? "text-green-700" : "text-red-700"}>{Math.round(cl.f_clamp_n || 0).toLocaleString("en-IN")} N</strong>{cl.margin_pct != null ? `, ${cl.margin_pct}% margin` : ""}</div>
-        <ul className="mt-2 text-slate-700">{(c.scheme?.clamps || []).map((k) => <li key={k.id}>{k.id}: {nice(k.type)}, {k.size || "—"}, {Math.round(k.force_n || 0).toLocaleString("en-IN")} N</li>)}</ul>
+        <ul className="mt-2 text-slate-700 flex flex-col gap-1.5">{(c.scheme?.clamps || []).map((k) => (
+          <li key={k.id}>{k.id}: {k.size || nice(k.type)}, <strong>{Math.round(k.force_n || 0).toLocaleString("en-IN")} N</strong>{k.made ? <span className="ml-1 text-[12px] px-1.5 rounded bg-orange-100 text-orange-800">made in-house</span> : null}
+            {k.calc && <div className="text-xs text-slate-500">{k.calc}</div>}
+            {k.strength?.text && k.made && <div className={`text-xs ${k.strength.ok ? "text-green-700" : "text-red-700"}`}>{k.strength.text}</div>}</li>))}</ul>
         <p className="text-xs text-slate-500 mt-2">Friction-only sum, as the fixture rules require. Where the cut pushes into a locator the real margin is larger.</p>
       </Card>
     </div>
@@ -584,6 +591,16 @@ function BomTab({ c }) {
           <tfoot><tr><Td className="font-semibold">Total of priced lines</Td><Td /><Td /><Td className="text-right font-semibold tabular-nums">{rs(b.total_known_inr)}</Td><Td className="text-right">{b.lead_time_days ? `${b.lead_time_days} days` : "—"}</Td></tr></tfoot>
         </table>
       </Card>
+      {!!b.made_parts?.length && (
+        <Card className="overflow-x-auto p-0">
+          <div className="px-4 pt-3 font-semibold text-sm">Made in-house ({b.made_hours} h in the toolroom)</div>
+          <table className="w-full text-sm min-w-[620px]">
+            <thead><tr><Th>Part</Th><Th>Size</Th><Th>Material</Th><Th className="text-right">Qty</Th><Th className="text-right">kg each</Th><Th className="text-right">Hours each</Th></tr></thead>
+            <tbody>{b.made_parts.map((m, i) => (
+              <tr key={i}><Td className="font-medium">{m.name}</Td><Td>{m.size}</Td><Td className="text-slate-600">{m.material || "—"}</Td><Td className="text-right tabular-nums">{m.qty}</Td><Td className="text-right tabular-nums">{m.mass_kg}</Td><Td className="text-right tabular-nums">{m.hours}</Td></tr>))}</tbody>
+          </table>
+          <p className="text-xs text-slate-500 px-4 pb-3">Each part's STEP is in Made parts (STEP) at the top, for its drawing. Sizes come from the clamping force and a bending check; see Checks.</p>
+        </Card>)}
       {!!b.unpriced?.length && <p className="text-sm text-amber-800">{b.unpriced.length} lines have no price yet. Fill them once in Parts and prices on the concepts list; every concept after that is priced.</p>}
       <p className="text-xs text-slate-500">Machining hours are a rule of thumb (2 h plus 15 min per mounted element), at the chosen machine's hourly rate. Lead time is the longest bought-out item plus machining and 3 days for assembly.</p>
     </div>
@@ -671,6 +688,7 @@ function PartsDialog({ open, onOpenChange }) {
               <Field label="Hydraulic pressure (bar)"><Input type="number" value={s.hydraulic_bar} onChange={(e) => setS({ ...s, hydraulic_bar: e.target.value })} /></Field>
               <Field label="Pneumatic pressure (bar)"><Input type="number" value={s.pneumatic_bar} onChange={(e) => setS({ ...s, pneumatic_bar: e.target.value })} /></Field>
               <Field label="Plate steel (₹ per kg)"><Input type="number" value={s.plate_rate_per_kg_inr} onChange={(e) => setS({ ...s, plate_rate_per_kg_inr: e.target.value })} /></Field>
+              <Field label="EN8 for made parts (₹ per kg)"><Input type="number" value={s.steel_rate_per_kg_inr} onChange={(e) => setS({ ...s, steel_rate_per_kg_inr: e.target.value })} placeholder="same as plate" /></Field>
               <Field label="Machining rate if the machine has none (₹/h)"><Input type="number" value={s.machine_rate_inr} onChange={(e) => setS({ ...s, machine_rate_inr: e.target.value })} /></Field>
               <Field label="US dollar in rupees (AI cost)"><Input type="number" value={s.usd_inr} onChange={(e) => setS({ ...s, usd_inr: e.target.value })} /></Field>
             </div>

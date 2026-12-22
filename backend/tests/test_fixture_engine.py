@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import fixture_engine as fe  # noqa: E402
+import fixture_manual as fm  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FEAT = json.load(open(os.path.join(HERE, "fixture_housing_features.json")))
@@ -180,3 +181,104 @@ def test_schema_is_strict():
             for v in n:
                 walk(v)
     walk(fe.SCHEME_SCHEMA)
+
+
+# ----------------------------------------------------------------------------- manual clamping
+
+MANUAL = dict(INP, clamping="manual", pressure_bar=None, make_or_buy="made")
+
+
+def _with_types(t, **extra):
+    s = copy.deepcopy(GOOD)
+    for c in s["clamps"]:
+        c["type"] = t
+        c.update(extra)
+    return s
+
+
+def test_manual_strap_clamps_are_sized_and_strength_checked():
+    s, out = run(_with_types("strap_clamp"), inp=MANUAL)
+    assert not errors(out), errors(out)
+    for c in s["clamps"]:
+        assert c["made"] and c["stud_d"] in (10, 12, 16, 20, 24)
+        assert c["strength"]["ok"] and c["strength"]["stress_mpa"] <= c["strength"]["allow_mpa"]
+        assert c["dims"]["strap_t"] in (10, 12, 16, 20, 25, 32, 40, 50)
+        assert c["force_n"] >= out["clamping"]["per_clamp_required_n"]
+    assert out["clamping"]["f_clamp_n"] >= out["clamping"]["required_n"]
+
+
+def test_strap_force_follows_the_lever_rule():
+    c = {"id": "C1", "type": "strap_clamp", "x": 12, "y": 84, "z": 20}
+    r = fm.size_manual(c, 1.0, (214, 168, 92))          # tiny need: smallest stud
+    fs = fm.STRAP_TORQUE[10] / (0.2 * 0.010)
+    a, b = r["dims"]["a_mm"], r["dims"]["b_mm"]
+    assert abs(r["force_n"] - round(fs * b / (a + b))) <= 1
+
+
+def test_swing_clamps_become_strap_clamps_with_manual_clamping():
+    s, out = run(GOOD, inp=MANUAL)
+    assert all(c["type"] == "strap_clamp" for c in s["clamps"])
+    assert any(f["rule"] == "CLAMPING/type" for f in out["checks"]["findings"])
+
+
+def test_toggle_clamp_uses_exerted_force_not_holding_capacity():
+    c = {"id": "T1", "type": "toggle_clamp", "toggle_style": "vertical", "x": 12, "y": 84, "z": 20}
+    fm.size_manual(c, 500.0, (214, 168, 92))
+    assert c["holding_n"] * 0.3 == c["force_n"] and c["force_n"] >= 500
+    assert not c["made"]
+
+
+def test_toggle_clamps_cannot_hold_a_heavy_milling_cut():
+    weak = dict(MANUAL, make_or_buy="bought", ap_mm=4)
+    _, out = run(_with_types("toggle_clamp", toggle_style="vertical"), inp=weak)
+    assert any(f["rule"] == "CLAMPING/force" for f in errors(out))
+
+
+def test_overreaching_strap_fails_the_strength_check():
+    c = {"id": "C1", "type": "strap_clamp", "x": 100, "y": 84, "z": 20, "side": "-x"}   # 100 mm reach
+    fm.size_manual(c, 60000.0, (214, 168, 92), "MS")
+    assert not c["strength"]["ok"]
+
+
+def test_side_screw_and_wedge_clamps_need_an_opposite_stop():
+    bad = copy.deepcopy(GOOD)
+    bad["clamps"][0].update(type="wedge_clamp", face="+x")
+    bad["clamps"][1].update(type="screw_clamp", face="+y")
+    _, out = run(bad, inp=MANUAL)
+    msgs = " ".join(f["message"] for f in errors(out))
+    assert "wedge clamp C1" in msgs and "screw clamp C2" in msgs
+
+
+def test_bom_lists_made_parts_and_hardware():
+    s, out = run(_with_types("strap_clamp"), inp=MANUAL)
+    bom = fe.bom_and_cost(s, MANUAL, BUILD, fe.default_parts(),
+                          {"steel_rate_per_kg_inr": 90}, 900.0)
+    made = [l for l in bom["lines"] if l.get("made")]
+    assert any("Strap M" in l["item"] for l in made) and any("Heel block" in l["item"] for l in made)
+    assert all(l["amount_inr"] for l in made)
+    assert any(l["key"] == "strap_hardware" for l in bom["lines"])
+    assert bom["made_hours"] > 0
+
+
+def test_build_spec_carries_made_clamp_dimensions():
+    s, _ = run(_with_types("strap_clamp"), inp=MANUAL)
+    spec = fe.build_spec(s, (214, 168, 92))
+    els = [e for e in spec["elements"] if e["type"] == "strap_clamp"]
+    assert els and all(e["made"] and e["stud_xy"] and e["dims"]["strap_t"] for e in els)
+
+
+def test_strip_removes_erp_values():
+    s, _ = run(_with_types("strap_clamp"), inp=MANUAL)
+    st = fe._strip(s)
+    assert "clamp_notes" not in st and all("dims" not in c and "strength" not in c for c in st["clamps"])
+
+
+def test_type_change_note_is_kept_once_across_reruns_and_dropped_after_an_edit():
+    s = copy.deepcopy(GOOD)
+    fe.finalise(s, FEAT, MANUAL, MACHINE, None)
+    out = fe.finalise(s, FEAT, MANUAL, MACHINE, BUILD)
+    notes = [f for f in out["checks"]["findings"] if f["rule"] == "CLAMPING/type"]
+    assert len(notes) == 3
+    s["clamps"][0]["type"] = "cam_clamp"          # the engineer changes one clamp by hand
+    out = fe.finalise(s, FEAT, MANUAL, MACHINE, BUILD)
+    assert len([f for f in out["checks"]["findings"] if f["rule"] == "CLAMPING/type"]) == 2

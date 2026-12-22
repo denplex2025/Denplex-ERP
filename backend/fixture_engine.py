@@ -34,6 +34,7 @@ import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+import fixture_manual as fm
 from fixture_checks import ERROR, NOT_CHECKED, OK, WARN, Finding, review
 
 try:
@@ -61,7 +62,9 @@ MACHINING_OPS = {"milling", "drilling", "turning", "grinding"}
 CLAMPING_TYPES = ["manual", "hydraulic", "pneumatic"]
 LOCATOR_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block"]
 SUPPORT_TYPES = ["work_support", "adjustable_screw", "spring_support"]
-CLAMP_TYPES = ["swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp", "push_cylinder"]
+CLAMP_TYPES = ["swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp", "cam_clamp", "wedge_clamp",
+               "push_cylinder"]
+MAKE_OR_BUY = ["made", "bought", "either"]
 FACES = ["-x", "+x", "-y", "+y"]
 BEARS_ON = ["flange", "rib", "boss", "solid_wall", "thin_wall", "finished_face", "weld_joint",
             "braze_joint", "machined_datum"]
@@ -83,7 +86,10 @@ PACK_MACHINING = """OPERATION PACK: MACHINING FIXTURE (VMC milling / drilling / 
 - Chips and coolant must drain: leave gaps under the part, no pockets in the plate that trap swarf.
 - Two or more stations per plate when the batch is large and the machine table allows it.
 - Hydraulic: swing clamps / work supports at shop pressure (typically 50-70 bar from a power pack).
-  Pneumatic: 6 bar shop air, larger bores, weaker clamps; use only for light cuts or drilling."""
+  Pneumatic: 6 bar shop air, larger bores, weaker clamps; use only for light cuts or drilling.
+- Manual: in-house strap clamps on studs are the workhorse for heavy cuts at low batch; screw and
+  wedge clamps push sideways onto side stops; toggle clamps are quick but exert little force, so
+  keep them for drilling, light cuts and holding parts down for loading."""
 
 PACK_TURNING = """OPERATION PACK: TURNING FIXTURE
 - The fixture spins: it must be balanced (add a counterweight opposite heavy offsets) and every
@@ -176,6 +182,7 @@ SCHEME_SCHEMA = _obj({
     "clamps": {"type": "array", "items": _obj({
         "id": {"type": "string"},
         "type": _enum(CLAMP_TYPES),
+        "toggle_style": _enum(["vertical", "horizontal", "push_pull"], nullable=True),
         "x": {"type": "number"}, "y": {"type": "number"},
         "z": {"type": "number"},
         "face": _enum(FACES, nullable=True),
@@ -202,8 +209,9 @@ SYSTEM = (
     "You are a senior jig and fixture design engineer at Denplex Engineering Company, a precision "
     "machining and jigs & fixtures maker in Gujarat, India. You design PRACTICAL production fixtures "
     "an Indian SME toolroom can build: standard bought-out elements (rest pads, round and diamond "
-    "pins, swing clamps, toggle clamps, work supports, hydraulic and pneumatic cylinders) on a "
-    "machined sub-plate.\n\n"
+    "pins, swing clamps, toggle clamps, work supports, hydraulic and pneumatic cylinders) and "
+    "non-standard parts Denplex machines itself (strap clamps with heel blocks, screw clamp brackets, "
+    "cam clamps, wedge clamps, side stops, V-blocks) on a machined sub-plate.\n\n"
     "You get the part's real geometry: its flat faces and holes, measured from the customer's 3D "
     "model, already turned so datum A faces down (-Z, the face it sits on), datum B faces the front "
     "(-Y), and the part fills the box from (0,0,0) to its size. Every coordinate you give is "
@@ -227,6 +235,22 @@ SYSTEM = (
     "faces list, for example a flange top); pushes_onto = the id of the locator it pushes the part onto. "
     "push_cylinder: face = the side face it pushes on; it pushes the part onto the opposite side stop.\n"
     "- side on top clamps: which side of the part the clamp body stands (leave null to let the ERP pick).\n"
+    "Clamp types (the ERP sizes each one, its stud, bracket or cam, and checks its strength):\n"
+    "- swing_clamp: hydraulic or pneumatic only, presses down.\n"
+    "- strap_clamp: MADE in-house. Strap on a stud with flange nut, heel block behind; presses down on a "
+    "flange or top face. Gives 6-16 kN by hand; the choice for heavy milling with manual clamping.\n"
+    "- screw_clamp: MADE in-house. Bracket with hand screw and swivel pad. face null = presses down from "
+    "an arm over the part; face set = pushes sideways on that face onto the opposite side stop.\n"
+    "- cam_clamp: MADE in-house. Strap closed by an eccentric cam lever; quick, about 2 kN; light cuts, "
+    "drilling, assembly.\n"
+    "- wedge_clamp: MADE in-house. Low-profile edge clamp pushing sideways on 'face' onto the opposite side "
+    "stop; high force, nothing above the part, good when the top is machined all over.\n"
+    "- toggle_clamp: BOUGHT. toggle_style vertical or horizontal presses down; push_pull pushes on 'face'. "
+    "A toggle clamp exerts only about a third of its catalogue holding capacity, under 1.7 kN; use it for "
+    "welding, assembly, inspection and drilling, not for heavy milling.\n"
+    "- push_cylinder: hydraulic or pneumatic side pusher on 'face'.\n"
+    "With MANUAL clamping use only strap, screw, cam, wedge and toggle clamps. Follow the engineer's "
+    "make-or-buy choice in THE JOB.\n"
     "Keep the design as simple as the job allows: fewest elements that locate and hold correctly. "
     "Give a reason for each element in a few words. In open_questions list anything the engineer "
     "should confirm; never hide an assumption.\n\n"
@@ -336,7 +360,11 @@ def job_text(inp: Dict[str, Any], machine: Optional[Dict[str, Any]]) -> str:
         f"Material: {inp.get('material')}.",
         f"Operation: {inp.get('operation')}. What is machined/done in this setup: {inp.get('machined_text') or 'see the ticked faces and holes'}.",
         f"Machine: {mline}.",
-        f"Clamping: {inp.get('clamping')}" + (f" at {inp.get('pressure_bar')} bar" if inp.get("pressure_bar") else "") + ".",
+        f"Clamping: {inp.get('clamping')}" + (f" at {inp.get('pressure_bar')} bar" if inp.get("pressure_bar") else "") + "."
+        + ({"made": " Clamps: make them in-house (strap, screw, cam or wedge clamps); no bought toggle clamps.",
+            "bought": " Clamps: use bought toggle clamps where their force is enough; make in-house only where it is not.",
+            "either": " Clamps: choose made-in-house or bought toggle clamps, whichever suits the force and loading."}
+           .get(inp.get("make_or_buy") or "either", "") if (inp.get("clamping") or "manual") == "manual" else ""),
         f"Batch: {inp.get('batch_qty')} ; parts per load wanted: {inp.get('stations') or 'decide (1 if unsure)'}.",
         f"Thin or flexible part: {'yes' if inp.get('part_flexible') else 'no'}.",
         f"Tightest part tolerance: {inp.get('part_tol_mm') or 'not given'} mm.",
@@ -409,13 +437,10 @@ def cutting_force(inp: Dict[str, Any], scheme: Dict[str, Any], part_size: Tuple[
 
 HYD_BORES = [16, 20, 25, 32, 40, 50, 63]
 PNEU_BORES = [20, 25, 32, 40, 50, 63, 80, 100, 125]
-MANUAL_CAPACITY = [("toggle_clamp", "toggle clamp 900 N", 900), ("toggle_clamp", "toggle clamp 2,270 N", 2270),
-                   ("toggle_clamp", "toggle clamp 3,400 N", 3400), ("screw_clamp", "strap clamp M12", 8000),
-                   ("screw_clamp", "strap clamp M16", 15000), ("screw_clamp", "strap clamp M20", 22000)]
 
 
 def size_clamps(inp: Dict[str, Any], scheme: Dict[str, Any], cut: Dict[str, Any],
-                part_mass_kg: float) -> Dict[str, Any]:
+                part_mass_kg: float, part_size: Optional[Tuple[float, float, float]] = None) -> Dict[str, Any]:
     """Total clamping force needed (the rules-file inequality) and a bore or size for each clamp."""
     op = (inp.get("operation") or "").lower()
     coolant = op in MACHINING_OPS
@@ -435,7 +460,9 @@ def size_clamps(inp: Dict[str, Any], scheme: Dict[str, Any], cut: Dict[str, Any]
     total = 0.0
     for c in clamps:
         eff = 0.9 if c.get("type") == "push_cylinder" else 0.8
-        if ctype in ("hydraulic", "pneumatic"):
+        if c.get("type") in fm.MADE_TYPES or c.get("type") == "toggle_clamp":
+            fm.size_manual(c, each, part_size or (100.0, 100.0, 50.0), inp.get("made_material") or "EN8")
+        elif ctype in ("hydraulic", "pneumatic"):
             bores = HYD_BORES if ctype == "hydraulic" else PNEU_BORES
             pick = None
             for b in bores:
@@ -449,12 +476,9 @@ def size_clamps(inp: Dict[str, Any], scheme: Dict[str, Any], cut: Dict[str, Any]
             c["bore_mm"] = pick[0]
             c["force_n"] = round(pick[1], 0)
             c["size"] = f"Ø{pick[0]} bore at {p:g} bar"
-        else:
-            opts = [o for o in MANUAL_CAPACITY if (c.get("type") == "toggle_clamp") == (o[0] == "toggle_clamp")] or MANUAL_CAPACITY
-            pick = next((o for o in opts if o[2] >= each), opts[-1])
-            c["force_n"] = float(pick[2])
-            c["size"] = pick[1]
-        total += c["force_n"]
+        else:                            # swing / push cylinder with manual clamping: normalise converts these
+            fm.size_manual(c, each, part_size or (100.0, 100.0, 50.0), inp.get("made_material") or "EN8")
+        total += float(c.get("force_n") or 0)
     return {"f_cutting_n": fc, "mu": mu, "sf": sf, "f_vibration_n": fvib, "required_n": round(need, 0),
             "per_clamp_required_n": round(each, 0), "f_clamp_n": round(total, 0), "coolant": coolant,
             "pressure_bar": p if ctype != "manual" else None, "clamping": ctype,
@@ -471,6 +495,39 @@ def _hole_map(feat: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 def _face_map(feat: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {f["id"]: f for f in (feat or {}).get("faces") or []}
+
+
+def normalise_clamps(scheme: Dict[str, Any], inp: Dict[str, Any]) -> None:
+    """Make the clamp types match the clamping chosen. With manual clamping there is no swing clamp
+    or cylinder: a swing clamp becomes a strap clamp and a push cylinder a side screw clamp (or a
+    push-pull toggle clamp when bought clamps were asked for). Notes say what changed."""
+    # A note stays only while its clamp still has the type it was changed to (an engineer's edit
+    # to that clamp drops it), and is never added twice when the checks run again.
+    by_id = {str(c.get("id")): c for c in scheme.get("clamps") or []}
+    notes = [n for n in scheme.get("clamp_notes") or [] if isinstance(n, dict)
+             and (by_id.get(n.get("id")) or {}).get("type") == n.get("to")]
+    scheme["clamp_notes"] = notes
+    if (inp.get("clamping") or "manual") != "manual":
+        return
+    mob = inp.get("make_or_buy") or "either"
+
+    def note(c, to, text):
+        c["type"] = to
+        notes.append({"id": str(c.get("id")), "to": to, "text": f"clamp {c.get('id')}: {text}"})
+
+    for c in scheme.get("clamps") or []:
+        t = c.get("type")
+        if t == "swing_clamp":
+            note(c, "strap_clamp", "a swing clamp needs hydraulics or air, so it is a strap clamp made in-house instead.")
+        elif t == "push_cylinder":
+            if mob == "bought":
+                c["toggle_style"] = "push_pull"
+                note(c, "toggle_clamp", "a push cylinder needs hydraulics or air, so it is a push-pull toggle clamp instead.")
+            else:
+                note(c, "screw_clamp", "a push cylinder needs hydraulics or air, so it is a side screw clamp made "
+                     "in-house instead.")
+        if c.get("type") == "toggle_clamp" and not c.get("toggle_style"):
+            c["toggle_style"] = "push_pull" if c.get("face") else "vertical"
 
 
 def normalise(scheme: Dict[str, Any], feat: Dict[str, Any], inp: Dict[str, Any]) -> List[Finding]:
@@ -564,13 +621,33 @@ def geometry_checks(scheme: Dict[str, Any], feat: Dict[str, Any], inp: Dict[str,
     # Side pushers must push the part onto a side stop on the opposite face.
     stops = {l.get("face") for l in scheme.get("locators") or [] if l.get("type") == "side_stop"}
     for cl in scheme.get("clamps") or []:
-        if cl.get("type") != "push_cylinder":
+        if not (cl.get("type") == "push_cylinder" or fm.is_side_acting(cl)):
+            continue
+        what = (cl.get("type") or "").replace("_", " ")
+        if not cl.get("face"):
+            out.append(Finding(ERROR, "CLAMPING/placement",
+                               f"{what} {cl.get('id')} pushes sideways but no face is given for it to push on.",
+                               refs=[cl.get("id", "?")]))
             continue
         opp = {"+x": "-x", "-x": "+x", "+y": "-y", "-y": "+y"}.get(cl.get("face") or "")
         if opp not in stops:
             out.append(Finding(ERROR, "CLAMPING/placement",
-                               f"push cylinder {cl.get('id')} pushes on face {cl.get('face')} but there is no side "
+                               f"{what} {cl.get('id')} pushes on face {cl.get('face')} but there is no side "
                                f"stop on the opposite face ({opp}) to push the part onto.", refs=[cl.get("id", "?")]))
+    # Made clamps: the bending check on each strap or bracket.
+    for cl in scheme.get("clamps") or []:
+        st = cl.get("strength") or {}
+        if cl.get("made") and st and not st.get("ok", True):
+            out.append(Finding(ERROR, "CLAMPING/strength",
+                               f"{(cl.get('type') or '').replace('_', ' ')} {cl.get('id')}: {st.get('text')}. "
+                               f"Shorten the reach, use a thicker or stronger strap, or use another clamp.",
+                               refs=[cl.get("id", "?")], value=st.get("stress_mpa"), limit=st.get("allow_mpa")))
+    if (inp.get("clamping") or "manual") == "manual" and (inp.get("make_or_buy") or "either") == "made":
+        for cl in scheme.get("clamps") or []:
+            if cl.get("type") == "toggle_clamp":
+                out.append(Finding(WARN, "CLAMPING/make-or-buy",
+                                   f"clamp {cl.get('id')} is a bought toggle clamp, but made-in-house clamps were asked "
+                                   f"for.", refs=[cl.get("id", "?")]))
     # Machine fit.
     if machine and build:
         p = build.get("plate") or {}
@@ -622,7 +699,7 @@ def to_check_scheme(scheme: Dict[str, Any], inp: Dict[str, Any], part_size: Tupl
     held |= {x.get("id") for x in scheme.get("supports") or []}
     clamps = []
     for c in scheme.get("clamps") or []:
-        if c.get("type") == "push_cylinder":
+        if c.get("type") == "push_cylinder" or fm.is_side_acting(c):
             continue                     # side pushers: checked in geometry_checks against their stop
         clamps.append({"id": c.get("id"), "pos": (float(c.get("x") or 0) - cx, float(c.get("y") or 0) - cy),
                        "onto": c.get("bears_on"), "direction_into_locator": c.get("pushes_onto") in held})
@@ -654,6 +731,7 @@ def run_checks(scheme, feat, inp, machine, build, part_size, clamp_calc) -> Dict
     r = review(cs)
     # The force check in fixture_checks uses the total; add the per-clamp view the engineer needs.
     extra = pre + geometry_checks(scheme, feat, inp, machine, build, part_size)
+    extra += [Finding(WARN, "CLAMPING/type", n["text"]) for n in scheme.get("clamp_notes") or []]
     if clamp_calc.get("f_clamp_n", 0) < clamp_calc.get("required_n", 0):
         extra.append(Finding(ERROR, "CLAMPING/force",
                              f"the largest standard clamps give {clamp_calc['f_clamp_n']:,.0f} N in total, below the "
@@ -676,6 +754,7 @@ def _passed_rules(r, errors) -> List[Dict[str, Any]]:
     names = {"LOCATING/3-2-1": "3-2-1 point count", "LOCATING/spread": "primary pads spread and enclose the centre",
              "LOCATING/diamond-pin": "one round and one diamond pin, relief on the right axis",
              "CLAMPING/force": "clamping force covers the cutting force", "CLAMPING/placement": "clamps over support, into locators",
+             "CLAMPING/strength": "made-in-house clamp straps and brackets strong enough",
              "CHECKLIST/7-poka-yoke": "wrong-way loading blocked", "MATERIALS/hardening": "locators hardened",
              "TOLERANCES/1-to-5": "fixture accuracy against part tolerance",
              "CHECKLIST/13-handling": "weight and lifting", "CHECKLIST/8-heat": "free to expand under heat"}
@@ -695,7 +774,9 @@ def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) ->
                     "dia_mm": s.get("dia_mm")})
     for c in scheme.get("clamps") or []:
         els.append({"id": c.get("id"), "type": c.get("type"), "x": c.get("x"), "y": c.get("y"), "z": c.get("z"),
-                    "face": c.get("face"), "side": c.get("side"), "bore_mm": c.get("bore_mm")})
+                    "face": c.get("face"), "side": c.get("side"), "bore_mm": c.get("bore_mm"),
+                    "toggle_style": c.get("toggle_style"), "stud_d": c.get("stud_d"), "cam_d": c.get("cam_d"),
+                    "stud_xy": c.get("stud_xy"), "dims": c.get("dims"), "made": bool(c.get("made"))})
     plate = scheme.get("plate") or {}
     return {"part_bbox": list(part_size), "pad_height_mm": scheme.get("pad_height_mm") or 15,
             "stations": scheme.get("stations") or 1,
@@ -718,8 +799,13 @@ DEFAULT_PARTS = [
     ("swing_clamp_pneumatic", "Pneumatic swing clamp (by bore)"),
     ("push_cylinder_hydraulic", "Hydraulic block cylinder (by bore)"),
     ("push_cylinder_pneumatic", "Pneumatic cylinder (by bore)"),
-    ("toggle_clamp", "Toggle clamp"),
-    ("strap_clamp", "Strap clamp set with stud and nut"),
+    ("toggle_clamp_vertical", "Toggle clamp, vertical hold-down"),
+    ("toggle_clamp_horizontal", "Toggle clamp, horizontal hold-down"),
+    ("toggle_clamp_push_pull", "Toggle clamp, push-pull"),
+    ("strap_hardware", "Strap clamp hardware: stud, flange nut, spherical washers, spring (set)"),
+    ("clamp_screw", "Clamp screw with swivel pad and tommy bar"),
+    ("cam_hardware", "Cam pivot pin, circlips and screws (set)"),
+    ("wedge_screw", "Wedge clamp screw with spring (set)"),
     ("hyd_manifold", "Hydraulic manifold, fittings and hoses"),
     ("pneu_valve", "Pneumatic valve, fittings and tubing"),
     ("eye_bolt", "Eye bolt M12"),
@@ -753,17 +839,20 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
     for s in scheme.get("supports") or []:
         key = "work_support_hydraulic" if ctype == "hydraulic" else "work_support"
         groups[(key, "")] = groups.get((key, ""), 0) + 1
+    hw_keys = {"strap_clamp": "strap_hardware", "screw_clamp": "clamp_screw", "cam_clamp": "cam_hardware",
+               "wedge_clamp": "wedge_screw"}
     for c in scheme.get("clamps") or []:
         t = c.get("type")
         if t in ("swing_clamp", "push_cylinder") and ctype in ("hydraulic", "pneumatic"):
-            key = f"{t}_{ctype}"
-        elif t == "screw_clamp":
-            key = "strap_clamp"
-        elif t in ("swing_clamp", "push_cylinder"):
-            key = "toggle_clamp"
+            key, size = f"{t}_{ctype}", c.get("size") or ""
+        elif t == "toggle_clamp":
+            key, size = f"toggle_clamp_{c.get('toggle_style') or 'vertical'}", f"holding {c.get('holding_n') or '?'} N"
+        elif t in hw_keys:
+            key = hw_keys[t]
+            size = f"M{c['stud_d']}" if c.get("stud_d") else (f"cam Ø{c['cam_d']}" if c.get("cam_d") else "")
         else:
-            key = t
-        groups[(key, c.get("size") or "")] = groups.get((key, c.get("size") or ""), 0) + 1
+            key, size = t, c.get("size") or ""
+        groups[(key, size)] = groups.get((key, size), 0) + 1
     names = dict(DEFAULT_PARTS)
     for (key, size), q in groups.items():
         add(key, names.get(key, key.replace("_", " ")), q * st, size)
@@ -783,6 +872,19 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
     dens = 2.7 if pm.lower().startswith("al") else 7.85
     plate_kg = round(L * W * T / 1e6 * dens, 1) if L else 0.0
     rate_kg = float(settings.get("plate_rate_per_kg_inr") or 0)
+    # Non-standard parts made in-house: steel by weight plus toolroom hours.
+    steel_rate = float(settings.get("steel_rate_per_kg_inr") or settings.get("plate_rate_per_kg_inr") or 0)
+    made = fm.made_parts_list(scheme, st)
+    made_hours = 0.0
+    for m in made:
+        kg = round(float(m.get("mass_kg") or 0) * m["qty"], 2)
+        h = round(float(m.get("hours") or 0) * m["qty"], 2)
+        made_hours += h
+        amt = (kg * steel_rate if steel_rate else 0) + (h * machine_rate if machine_rate else 0)
+        lines.append({"key": "made_part", "item": f"Made in-house: {m['name']}, {m['size']}", "qty": m["qty"],
+                      "unit_price_inr": round(amt / m["qty"], 0) if (steel_rate and machine_rate) else None,
+                      "amount_inr": round(amt, 0) if (steel_rate and machine_rate) else None, "lead_days": None,
+                      "made": True, "mass_kg": kg, "hours": h, "material": m.get("material")})
     n_mount = sum(groups.values()) * st
     hours = round(2.0 + 0.25 * n_mount + (1.0 if ctype == "hydraulic" else 0.0) + (1.0 if L > 600 else 0.0), 1)
     lines.insert(0, {"key": "plate_material", "item": f"Sub-plate {pm} {L:.0f} x {W:.0f} x {T:.0f} mm ({plate_kg} kg)",
@@ -795,9 +897,10 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
     missing = [l["item"] for l in lines if l["amount_inr"] is None]
     total = round(sum(l["amount_inr"] for l in priced), 0)
     leads = [l["lead_days"] for l in lines if l.get("lead_days")]
-    lead = (max(leads) if leads else 0) + math.ceil(hours / 8) + 3 if leads else None
+    lead = (max(leads) if leads else 0) + math.ceil((hours + made_hours) / 8) + 3 if leads else None
     return {"lines": lines, "total_known_inr": total, "unpriced": missing, "lead_time_days": lead,
-            "machining_hours": hours, "plate_kg": plate_kg}
+            "machining_hours": hours, "plate_kg": plate_kg, "made_parts": made,
+            "made_hours": round(made_hours, 1)}
 
 
 # ----------------------------------------------------------------------------- AI calls
@@ -926,8 +1029,10 @@ def fix_content(inp, feat, machine, scheme, findings, request: Optional[str] = N
 def _strip(scheme: Dict[str, Any]) -> Dict[str, Any]:
     """The scheme as the AI wrote it, without the values the ERP added."""
     s = json.loads(json.dumps(scheme))
+    s.pop("clamp_notes", None)
     for c in s.get("clamps") or []:
-        for k in ("bore_mm", "force_n", "size"):
+        for k in ("bore_mm", "force_n", "size", "made", "stud_d", "cam_d", "dims", "stud_xy", "holding_n",
+                  "calc", "strength", "made_parts", "hardware", "material", "torque_nm"):
             c.pop(k, None)
     for l in s.get("locators") or []:
         l.pop("relief_deg", None)
@@ -964,7 +1069,8 @@ def finalise(scheme, feat, inp, machine, build, cut=None) -> Dict[str, Any]:
     """Everything the ERP computes around a scheme: forces, clamp sizes, checks."""
     size = part_size_of(feat, inp)
     cut = cut or cutting_force(inp, scheme, size)
-    calc = size_clamps(inp, scheme, cut, part_mass_kg(feat, inp))
+    normalise_clamps(scheme, inp)
+    calc = size_clamps(inp, scheme, cut, part_mass_kg(feat, inp), size)
     checks = run_checks(scheme, feat, inp, machine, build, size, calc)
     return {"cutting": cut, "clamping": calc, "checks": checks}
 

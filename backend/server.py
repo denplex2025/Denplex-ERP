@@ -16772,6 +16772,7 @@ async def _fx_settings() -> Dict[str, Any]:
     have = {p.get("key") for p in parts}
     parts += [p for p in _fx.default_parts() if p["key"] not in have]
     return {"parts": parts, "plate_rate_per_kg_inr": float(val.get("plate_rate_per_kg_inr") or 0),
+            "steel_rate_per_kg_inr": float(val.get("steel_rate_per_kg_inr") or 0),
             "usd_inr": float(val.get("usd_inr") or 88.0),
             "hydraulic_bar": float(val.get("hydraulic_bar") or 70.0),
             "pneumatic_bar": float(val.get("pneumatic_bar") or 6.0),
@@ -16795,7 +16796,8 @@ async def fixture_v2_settings_put(body: Dict[str, Any], user=Depends(require_rol
                       "unit_price_inr": max(0.0, float(p.get("unit_price_inr") or 0)),
                       "lead_days": max(0, int(p.get("lead_days") or 0))})
     val = {"parts": parts}
-    for k in ("plate_rate_per_kg_inr", "usd_inr", "hydraulic_bar", "pneumatic_bar", "machine_rate_inr"):
+    for k in ("plate_rate_per_kg_inr", "steel_rate_per_kg_inr", "usd_inr", "hydraulic_bar", "pneumatic_bar",
+              "machine_rate_inr"):
         v = body.get(k, cur.get(k))
         val[k] = max(0.0, float(v or 0))
     await db.settings.update_one({"_id": _FX_SETTINGS_ID}, {"$set": {"value": val}}, upsert=True)
@@ -16924,6 +16926,10 @@ async def _fx_build_and_finish(doc: Dict[str, Any], scheme: Dict[str, Any], st: 
             "step": await _fx_save_file(doc["id"], "fixture_step", b.get("step_base64") or "", f"fixture_rev{stamp}.step"),
             "glb": await _fx_save_file(doc["id"], "fixture_glb", b.get("glb_base64") or "", f"fixture_rev{stamp}.glb"),
         }
+        if b.get("made_zip_base64"):
+            build["files"]["made"] = await _fx_save_file(doc["id"], "made_zip", b["made_zip_base64"],
+                                                         f"made_parts_rev{stamp}.zip")
+            build["made_parts"] = b.get("made_parts") or []
     except HTTPException as e:
         build = {"error": f"The 3D model could not be built: {e.detail}"}
     final = _fx.finalise(scheme, feat, inp, machine, build or None, pre["cutting"])
@@ -17068,13 +17074,13 @@ async def fixture_v2_get(cid: str, user=Depends(require_roles(*_FX_ROLES))):
 
 @api.get("/fixture/v2/concepts/{cid}/file/{kind}")
 async def fixture_v2_file(cid: str, kind: str, user=Depends(require_roles(*_FX_ROLES))):
-    if kind not in ("fixture_step", "fixture_glb", "part_step"):
+    if kind not in ("fixture_step", "fixture_glb", "part_step", "made_zip"):
         raise HTTPException(404, "Unknown file")
     f = await db.fixture_concept_files.find_one({"concept_id": cid, "kind": kind}, {"_id": 0})
     if not f:
         raise HTTPException(404, "File not found")
     raw = base64.b64decode(f["data"].split(",")[-1])
-    mt = "model/gltf-binary" if kind.endswith("glb") else "application/step"
+    mt = "model/gltf-binary" if kind.endswith("glb") else ("application/zip" if kind.endswith("zip") else "application/step")
     return Response(content=raw, media_type=mt,
                     headers={"Content-Disposition": f'attachment; filename="{f.get("name") or kind}"'})
 

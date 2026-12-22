@@ -28,6 +28,8 @@ import os
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from fixture_clamps import build_manual_clamp, footprint_points, made_part_solids
+
 
 # ---------------------------------------------------------------- small vector helpers
 
@@ -320,6 +322,7 @@ LOCATOR_COLOR = (0.15, 0.17, 0.2)
 SUPPORT_COLOR = (0.35, 0.38, 0.45)
 CLAMP_COLOR = (0.86, 0.15, 0.15)
 PART_COLOR = (0.55, 0.75, 0.95)
+MANUAL_CLAMPS = ("strap_clamp", "toggle_clamp", "screw_clamp", "cam_clamp", "wedge_clamp")
 
 
 def _box(w, d, h, cx, cy, z0):
@@ -444,7 +447,10 @@ def build_station(spec: Dict[str, Any], part_shape, ox: float, oy: float):
                 d = float(e.get("width_mm") or 40)
                 h = float(e.get("height_mm") or pad_h + bz / 2)
                 out.append((eid, _vblock(w, d, h, x, y, t, (e.get("axis") or "x").lower()), LOCATOR_COLOR))
-            elif k in ("swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp"):
+            elif k in MANUAL_CLAMPS:
+                for sub, wp, col in build_manual_clamp(e, ox, oy, t, z_part, (bx, by, bz)):
+                    out.append((f"{eid}_{sub}", wp, col))
+            elif k == "swing_clamp":
                 bore = float(e.get("bore_mm") or 32)
                 body_d = bore + 22 if k == "swing_clamp" else 26.0
                 zc = float(e.get("z") if e.get("z") is not None else bz) + z_part
@@ -499,7 +505,10 @@ def element_footprint(spec: Dict[str, Any]) -> Tuple[float, float, float, float]
         k = (e.get("type") or "").lower()
         x, y = float(e.get("x") or 0), float(e.get("y") or 0)
         xs.append(x); ys.append(y)
-        if k in ("swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp"):
+        if k in MANUAL_CLAMPS:
+            for px_, py_ in footprint_points(e, bx, by):
+                xs.append(px_); ys.append(py_)
+        elif k == "swing_clamp":
             bore = float(e.get("bore_mm") or 32)
             body_d = bore + 22 if k == "swing_clamp" else 40.0
             cx, cy, _ = _clamp_body_xy(x, y, bx, by, body_d, (e.get("side") or "").lower() or None)
@@ -574,6 +583,24 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     except Exception:
         pass
 
+    # Made-in-house parts on their own, one STEP each, zipped for the toolroom's drawings.
+    made_names: List[str] = []
+    try:
+        solids_made = made_part_solids(spec.get("elements") or [])
+        if solids_made:
+            import io
+            import zipfile
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for nm, wp in solids_made.items():
+                    pth = os.path.join(tmp, nm + ".step")
+                    cq.exporters.export(wp, pth)
+                    z.write(pth, nm + ".step")
+                    made_names.append(nm)
+            files["made_zip"] = buf.getvalue()
+    except Exception:
+        pass
+
     bb = compound.BoundingBox()
     mass_kg = None
     try:
@@ -587,6 +614,7 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
         "part_offsets": offsets,
         "overall_mm": {"x": _r(bb.xlen), "y": _r(bb.ylen), "z": _r(bb.zlen)},
         "fixture_mass_kg": mass_kg,
+        "made_parts": made_names,
         "files": files,
         "compound": cq.Workplane("XY").add(compound),
     }
