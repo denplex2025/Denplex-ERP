@@ -329,7 +329,10 @@ def readiness(inp: Dict[str, Any], features: Optional[Dict[str, Any]]) -> Dict[s
     if has_step:
         d = inp.get("datums") or {}
         sd = (features or {}).get("suggested_datums") or {}
-        if not d.get("a") and not sd.get("a"):
+        tubes = (features or {}).get("tubes") if op in HEAT_OPS else None
+        if tubes and not d.get("a"):
+            pass                      # a pipe with child tubes is laid out from the part itself
+        elif not d.get("a") and not sd.get("a"):
             warnings.append("The part has no big flat face to sit on, so the AI decides how it sits. Check it "
                             "on the 3D model and correct it if needed.")
         if op in MACHINING_OPS:
@@ -347,7 +350,11 @@ def readiness(inp: Dict[str, Any], features: Optional[Dict[str, Any]]) -> Dict[s
         missing.append("Enter the shop pressure for the clamps (bar).")
     if not _f(inp.get("part_tol_mm")):
         warnings.append("The tightest part tolerance is not given, so fixture accuracy can't be checked.")
-    return {"ready": not missing, "missing": missing, "warnings": warnings}
+    t = (features or {}).get("tubes") if op in HEAT_OPS else None
+    plan = "tube_template" if (t and not (inp.get("datums") or {}).get("a") and not inp.get("use_ai")) else "ai"
+    return {"ready": not missing, "missing": missing, "warnings": warnings, "plan": plan,
+            "tubes": ({"main_od": t.get("main_od"), "children": len(t.get("children") or []),
+                       "legs": len(t.get("legs") or [])} if t else None)}
 
 
 def features_text(feat: Dict[str, Any], inp: Dict[str, Any]) -> str:
@@ -815,13 +822,115 @@ def _passed_rules(r, errors) -> List[Dict[str, Any]]:
 
 # ----------------------------------------------------------------------------- builder spec
 
+# ----------------------------------------------------------------------------- Denplex tube brazing fixture
+
+def tube_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Denplex's standard brazing fixture for one main pipe with child tubes, built without the AI.
+
+    The concept from the D-head fixture (A16387NVUK PR000): the main pipe lies along X with its legs
+    side by side at one height, resting in U-slot posts (two on the long leg, one on the short leg's
+    collar). The child tubes rise to a top bar that runs along the pipe on two end plates, with a slot
+    at each tube's end to hold the pitch. No clamps: the part sits by its own weight. The plate is just
+    longer than the part, with pockets between the posts and a part-number tag.
+    Coordinates are in the oriented part frame (bbox corner at 0; Z up).
+    """
+    t = (feat or {}).get("tubes") or {}
+    if not t.get("oriented") or not t.get("legs") or not t.get("children"):
+        return None
+    bb = feat.get("bbox_mm") or {}
+    bx, by = float(bb.get("x") or 0), float(bb.get("y") or 0)
+    od = float(t.get("main_od") or 10)
+    legs = t["legs"]
+    kids = t["children"]
+    axis_h = float(inp.get("tube_axis_height_mm") or min(90.0, max(45.0, round(6 * od))))
+    z_axis = float(legs[0]["z"])
+    pad = round(axis_h - z_axis, 1)
+    bar_t, bar_w, end_t, gap = 12.0, 30.0, 12.0, 15.0
+
+    locs: List[Dict[str, Any]] = []
+    main = legs[0]
+    x0, x1 = float(main["x0"]), float(main["x1"])
+    kx = [float(c["end"][0]) for c in kids]
+
+    def clear_of_joints(x: float) -> float:
+        # Keep a post 15 mm or more from a child joint, so the torch reaches every joint.
+        for k in kx:
+            if abs(x - k) < 15:
+                x = k + 15 if x >= k else k - 15
+        return min(max(x, x0 + 8), x1 - 8)
+
+    for i, frac in enumerate((0.25, 0.85)):
+        locs.append({"id": f"P{i + 1}", "datum": "A", "type": "cradle_post", "x": round(clear_of_joints(x0 + frac * (x1 - x0)), 1),
+                     "y": round(float(main["y"]), 2), "dia_mm": round(od + 0.5, 2), "hole_id": None, "face": None,
+                     "length_mm": None, "z": round(z_axis, 2), "axis": "x", "slots": [], "floating": i == 1,
+                     "reason": "main pipe rests in the U slot" + ("; the datum end" if i == 0 else "; free to grow with heat")})
+    if len(legs) > 1:
+        L2 = legs[1]
+        seat = float(L2.get("max_od") or L2["od"])
+        # On the collar where the leg has one (it is the stiffest place), else mid-leg.
+        xs = float(L2["seat_x"]) if L2.get("seat_x") is not None and seat > L2["od"] + 0.5 else \
+            (float(L2["x0"]) + float(L2["x1"])) / 2
+        locs.append({"id": "P3", "datum": "B", "type": "cradle_post", "x": round(xs, 1), "y": round(float(L2["y"]), 2),
+                     "dia_mm": round(seat + 0.4, 2), "hole_id": None, "face": None, "length_mm": None,
+                     "z": round(float(L2["z"]), 2), "axis": "x", "slots": [], "floating": True,
+                     "reason": "second leg rests in the U slot, on its collar where it has one"})
+    # Top bar along the pipe, the full plate length, on an end plate at each end.
+    ends_z = [float(c["end"][2]) for c in kids]
+    ends_y = [float(c["end"][1]) for c in kids]
+    plate_x0, plate_x1 = -(end_t + gap), bx + end_t + gap
+    plate_x1 = plate_x0 + math.ceil((plate_x1 - plate_x0) / 5.0) * 5.0
+    bar_len = plate_x1 - plate_x0
+    end_y = sum(ends_y) / len(ends_y)
+    side = 1.0 if float(main["y"]) >= end_y else -1.0          # the main pipe's side of the bar
+    bar_y = end_y + side * 8.0
+    bar_under = min(ends_z) - 0.8 * bar_t
+    # Each slot is open toward the main pipe, so a tube slides in from the side.
+    slot_pts = [{"x": round(float(c["end"][0]), 2), "y": round(float(c["end"][1]), 2), "z": round(float(c["end"][2]), 2),
+                 "dir": c.get("dir") or [0, 0, 1], "dia": round(float(c["od"]) + 0.3, 2), "open": [0, side, 0]}
+                for c in kids]
+    locs.append({"id": "K1", "datum": "C", "type": "comb_bar", "x": round((plate_x0 + plate_x1) / 2, 1), "y": round(bar_y, 2),
+                 "dia_mm": round(float(kids[0]["od"]) + 0.3, 2), "hole_id": None, "face": None, "length_mm": round(bar_len, 1),
+                 "z": round(bar_under, 2), "axis": "x", "floating": True,
+                 "slots": [round(float(c["end"][0]) - (plate_x0 + plate_x1) / 2, 1) for c in kids],
+                 "slot_pts": slot_pts, "end_plates": True, "width_mm": bar_w, "thick_mm": bar_t,
+                 "reason": "keeps every child tube at its pitch while it is brazed"})
+    ys = [float(l["y"]) for l in legs] + ends_y
+    post_w = max(16.0, od + 4.5)
+    y_lo = min(min(ys) - post_w / 2, bar_y - bar_w / 2) - 20
+    y_hi = max(max(ys) + post_w / 2, bar_y + bar_w / 2) + 20
+    y_lo = round(y_lo, 1)
+    y_hi = y_lo + math.ceil((y_hi - y_lo) / 5.0) * 5.0
+    n = len(kids)
+    return {
+        "fixture_type": "Brazing fixture, Denplex tube style", "stations": 1,
+        "summary": (f"Main pipe Ø{od:g} along the plate on {len(locs) - 1} U-slot posts, {n} child tube"
+                    f"{'s' if n > 1 else ''} held at their pitch by a slotted top bar on two end plates. No clamps: "
+                    "the part sits by its own weight and every joint is open to the torch."),
+        "plate": {"material": "MS", "thickness_mm": 12, "lightening_cutouts": True, "tag_plate": True,
+                  "extent": [round(plate_x0, 1), round(y_lo, 1), round(plate_x1, 1), round(y_hi, 1)]},
+        "pad_height_mm": pad, "locators": locs, "supports": [], "clamps": [],
+        "poka_yoke": "the short leg only fits its own post, so the part cannot go in reversed",
+        "cutting": {"kind": "none", "tool_dia_mm": 0, "ap_mm": 0, "ae_mm": 0, "fz_mm": 0, "teeth": 0,
+                    "main_force_direction": ""},
+        "access_notes": [f"Main pipe axis {axis_h:g} mm above the plate, so the torch reaches under every joint."],
+        "risks": [], "inspection_points": [],
+        "operator_steps": ["Lay the main pipe in the U-slot posts, short leg on its own post.",
+                           "Fit each child tube into its hole in the main pipe, its top end in the bar's slot.",
+                           "Braze, let it cool, and lift the part out; the slots are open on one side."],
+        "assumptions": ["Built from Denplex's standard tube brazing fixture; the AI was not needed."],
+        "open_questions": [], "notes": [], "source": "denplex_tube_template",
+        "_bbox": [bx, by, float(bb.get("z") or 0)],
+    }
+
+
 def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) -> Dict[str, Any]:
     els: List[Dict[str, Any]] = []
     for l in scheme.get("locators") or []:
         els.append({"id": l.get("id"), "type": l.get("type"), "x": l.get("x"), "y": l.get("y"),
                     "dia_mm": l.get("dia_mm"), "face": l.get("face"), "length_mm": l.get("length_mm"),
                     "relief_deg": l.get("relief_deg"), "z": l.get("z"), "axis": l.get("axis"),
-                    "slots": l.get("slots") or []})
+                    "slots": l.get("slots") or [], "slot_pts": l.get("slot_pts"), "end_plates": l.get("end_plates"),
+                    "width_mm": l.get("width_mm"), "thick_mm": l.get("thick_mm")})
     for s in scheme.get("supports") or []:
         els.append({"id": s.get("id"), "type": "work_support", "x": s.get("x"), "y": s.get("y"),
                     "dia_mm": s.get("dia_mm")})
@@ -835,7 +944,7 @@ def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) ->
             "stations": scheme.get("stations") or 1,
             "plate": {"thickness_mm": plate.get("thickness_mm") or 25, "material": plate.get("material") or "MS",
                       "margin_mm": 20, "lightening_cutouts": bool(plate.get("lightening_cutouts")),
-                      "tag_plate": bool(plate.get("tag_plate"))}, "elements": els}
+                      "tag_plate": bool(plate.get("tag_plate")), "extent": plate.get("extent")}, "elements": els}
 
 
 # ----------------------------------------------------------------------------- parts list and cost
@@ -911,7 +1020,7 @@ def locator_made_parts(scheme: Dict[str, Any]) -> List[Dict[str, Any]]:
         dia = float(l.get("dia_mm") or 20)
         z = float(l.get("z") or dia / 2)
         if t == "cradle_post":
-            w, d, h = dia + 30, 20.0, pad + z + dia * 0.15
+            w, d, h = max(16.0, round(dia + 4.5)), 16.0, pad + z + dia * 0.15
             out.append({"name": f"Cradle post for Ø{dia:g} tube", "size": f"{w:.0f} x {d:.0f} x {h:.0f} mm, U slot R{dia / 2:g}",
                         "qty": 1, "mass_kg": round(w * d * h * 7.85e-6, 2), "hours": 1.0, "material": "MS",
                         "for": [str(l.get("id"))]})
@@ -919,10 +1028,16 @@ def locator_made_parts(scheme: Dict[str, Any]) -> List[Dict[str, Any]]:
             L = float(l.get("length_mm") or 200)
             n = len(l.get("slots") or [])
             hp = pad + z
-            bw = max(25.0, dia + 12)
-            out.append({"name": "Comb bar", "size": f"{L:.0f} x {bw:.0f} x 20 mm, {n} slots for Ø{dia:g}", "qty": 1,
-                        "mass_kg": round(L * bw * 20 * 7.85e-6, 2), "hours": round(1.5 + 0.2 * n, 1), "material": "MS",
+            bw = float(l.get("width_mm") or max(25.0, dia + 12))
+            bt = float(l.get("thick_mm") or 20)
+            out.append({"name": "Comb bar", "size": f"{L:.0f} x {bw:.0f} x {bt:.0f} mm, {n} slots for Ø{dia:g}", "qty": 1,
+                        "mass_kg": round(L * bw * bt * 7.85e-6, 2), "hours": round(1.5 + 0.2 * n, 1), "material": "MS",
                         "for": [str(l.get("id"))]})
+            if l.get("end_plates"):
+                out.append({"name": "End plate for top bar", "size": f"12 x {bw:.0f} x {hp:.0f} mm", "qty": 2,
+                            "mass_kg": round(12 * bw * hp * 7.85e-6, 2), "hours": 0.5, "material": "MS",
+                            "for": [str(l.get("id"))]})
+                continue
             out.append({"name": "Pillar for comb bar", "size": f"30 x 30 x {hp:.0f} mm", "qty": 2,
                         "mass_kg": round(30 * 30 * hp * 7.85e-6, 2), "hours": 0.5, "material": "MS",
                         "for": [str(l.get("id"))]})
@@ -1237,6 +1352,7 @@ def _strip(scheme: Dict[str, Any]) -> Dict[str, Any]:
     """The scheme as the AI wrote it, without the values the ERP added."""
     s = json.loads(json.dumps(scheme))
     s.pop("clamp_notes", None)
+    s.pop("_bbox", None)
     for c in s.get("clamps") or []:
         for k in ("bore_mm", "force_n", "size", "made", "stud_d", "cam_d", "dims", "stud_xy", "holding_n",
                   "calc", "strength", "made_parts", "hardware", "material", "torque_nm"):

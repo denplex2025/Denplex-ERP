@@ -301,6 +301,12 @@ function NewConcept({ onBack, onStarted, onSettings }) {
             )}
             {feat && (
               <>
+                {feat.tubes && ["brazing", "welding"].includes(f.operation) ? (
+                  <div className="mt-4 rounded-md border border-green-200 bg-green-50 px-3 py-2.5 text-sm" data-testid="fx-tube-plan">
+                    <div className="font-medium text-green-900">Pipe with child tubes: your standard brazing fixture</div>
+                    <div className="text-green-900 mt-0.5">Main pipe Ø{feat.tubes.main_od}{feat.tubes.legs?.length > 1 ? " (U shape)" : ""} with {feat.tubes.children?.length} child tube{feat.tubes.children?.length === 1 ? "" : "s"}. The ERP lays it flat on U-slot posts with the child tubes up in a slotted top bar, sized from the part itself. No AI is needed, so it costs nothing.</div>
+                  </div>
+                ) : (
                 <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm">
                   <div className="font-medium text-slate-800">How the AI will hold it</div>
                   <div className="text-slate-700 mt-0.5">{faceSummary(feat, f.datums)}</div>
@@ -308,6 +314,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
                     {facesOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />} Change the faces (optional)
                   </button>
                 </div>
+                )}
                 {facesOpen && (<>
                 <p className="text-xs text-slate-500 mt-3 mb-2">A is the face it sits on, B the face it is pushed against, C the third. Tick a face only if it gets machined in this setup. You can leave all of this as it is.</p>
                 <div className="overflow-x-auto">
@@ -433,7 +440,8 @@ function NewConcept({ onBack, onStarted, onSettings }) {
               : <div className="font-medium text-slate-800">Before the AI can design it:</div>}
             {!!ready?.missing?.length && <ul className="list-disc pl-5 mt-1 text-slate-700 space-y-0.5">{ready.missing.map((m) => <li key={m}>{m}</li>)}</ul>}
             {!!ready?.warnings?.length && <ul className="list-disc pl-5 mt-1 text-amber-800 space-y-0.5">{ready.warnings.map((m) => <li key={m}>{m}</li>)}</ul>}
-            {ready?.estimate && <div className="text-xs text-slate-600 mt-2">AI cost, roughly: first concept {rs(ready.estimate.first_inr)}, each revision {rs(ready.estimate.fix_or_revision_inr)}, worst case for three runs {rs(ready.estimate.worst_case_three_runs_inr)}. Edits you type into the scheme are free.</div>}
+            {ready?.plan === "tube_template" && <div className="text-xs text-green-800 mt-2">No AI cost for the first concept. A change asked in words later costs about {rs(ready.estimate?.fix_or_revision_inr)}.</div>}
+            {ready?.estimate && ready?.plan !== "tube_template" && <div className="text-xs text-slate-600 mt-2">AI cost, roughly: first concept {rs(ready.estimate.first_inr)}, each revision {rs(ready.estimate.fix_or_revision_inr)}, worst case for three runs {rs(ready.estimate.worst_case_three_runs_inr)}. Edits you type into the scheme are free.</div>}
           </div>
           <Button onClick={generate} disabled={!ready?.ready || busy} className="h-12 bg-red-600 hover:bg-red-700 text-[15px]" data-testid="fx-generate">
             {busy ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Sparkles className="h-4 w-4 mr-1" />} Generate concept

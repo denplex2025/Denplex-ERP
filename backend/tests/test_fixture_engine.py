@@ -373,3 +373,42 @@ def test_brazing_scheme_with_cradles_and_comb_bar_passes_without_clamps():
     spec = fe.build_spec(s2, (214, 168, 92))
     k = next(e for e in spec["elements"] if e["type"] == "comb_bar")
     assert k["slots"] == [-60, -20, 20, 60] and spec["plate"]["lightening_cutouts"]
+
+
+# The D-head (A16387NVUK) as the CAD service reads it after laying it the Denplex way.
+DHEAD_FEAT = {"bbox_mm": {"x": 241.26, "y": 50.41, "z": 59.69}, "holes": [],
+              "faces": [{"id": "F1", "normal": [1, 0, 0], "center": [0, 5, 5], "area_mm2": 60, "extent": [0, 11, 11],
+                         "label": "faces +X"}],
+              "tubes": {"main_od": 9.52, "oriented": True, "axis": [1, 0, 0], "up": [0, 0, 1],
+                        "legs": [{"od": 9.52, "max_od": 9.52, "y": 45.65, "z": 5.65, "x0": 24.76, "x1": 187.06,
+                                  "length": 162.3, "seat_x": 105.9},
+                                 {"od": 9.52, "max_od": 11.3, "y": 5.65, "z": 5.65, "x0": 24.76, "x1": 57.76,
+                                  "length": 33.0, "seat_x": 52.76}],
+                        "children": [{"od": 4.55, "end": [x, 23.85, 58.38], "dir": [0, -0.574, 0.819]}
+                                     for x in (30.76, 94.76, 174.76, 238.76)]}}
+DHEAD_INP = {"part_name": "D-head", "material": "Copper", "operation": "brazing", "clamping": "manual", "batch_qty": 8}
+
+
+def test_tube_template_matches_the_real_dhead_fixture():
+    s = fe.tube_template(DHEAD_FEAT, DHEAD_INP)
+    posts = [l for l in s["locators"] if l["type"] == "cradle_post"]
+    bar = next(l for l in s["locators"] if l["type"] == "comb_bar")
+    assert len(posts) == 3 and not s["clamps"]
+    ext = s["plate"]["extent"]
+    assert ext[2] - ext[0] == 300 and s["plate"]["thickness_mm"] == 12       # Denplex's plate: 300 long, 12 thick
+    assert abs(posts[0]["x"] - 65) < 6 and abs(posts[1]["x"] - 162) < 6       # where PR004 x2 stand
+    assert posts[2]["dia_mm"] > posts[0]["dia_mm"]                            # the short leg sits on its collar
+    assert bar["length_mm"] == 300 and bar["end_plates"] and len(bar["slot_pts"]) == 4
+    axis_above_plate = s["pad_height_mm"] + 5.65
+    assert 50 <= axis_above_plate <= 65                                        # PR004: 59 mm
+    _s, out = run(s, inp=DHEAD_INP, machine=None)
+    assert not errors(out), errors(out)
+    r = fe.readiness(dict(DHEAD_INP, datums={}), DHEAD_FEAT)
+    assert r["ready"] and r["plan"] == "tube_template" and r["tubes"]["children"] == 4
+
+
+def test_tube_template_needs_child_tubes():
+    feat = copy.deepcopy(DHEAD_FEAT)
+    feat["tubes"]["children"] = []
+    assert fe.tube_template(feat, DHEAD_INP) is None
+    assert fe.readiness(dict(DHEAD_INP, operation="milling", machined_text="x"), DHEAD_FEAT)["plan"] == "ai"

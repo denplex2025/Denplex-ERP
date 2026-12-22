@@ -16906,6 +16906,11 @@ class FixtureReadinessIn(BaseModel):
 async def fixture_v2_readiness(body: FixtureReadinessIn, user=Depends(require_roles(*_FX_ROLES))):
     r = _fx.readiness(body.inputs or {}, body.features)
     st = await _fx_settings()
+    if r.get("plan") == "tube_template":
+        r["estimate"] = {"first_inr": 0, "fix_or_revision_inr": _fx.estimate_first_run_inr(st["usd_inr"], False, 0)["fix_or_revision_inr"],
+                         "worst_case_three_runs_inr": 0}
+        r["model"] = _fx.FIXTURE_MODEL
+        return r
     r["estimate"] = _fx.estimate_first_run_inr(st["usd_inr"], bool((body.inputs or {}).get("has_drawing")),
                                                3 if body.features else 0,
                                                int((body.inputs or {}).get("reference_count") or 0))
@@ -17050,8 +17055,9 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
                     if f"{k}_as_modelled" in inp:
                         inp[k] = list(inp[f"{k}_as_modelled"] or [])
             d = dict(inp.get("datums") or {})
+            tubes = raw.get("tubes") if (inp.get("operation") or "").lower() in _fx.HEAT_OPS else None
             # No datums chosen: start from the AI's own pick of faces; the engineer corrects it on revision.
-            sd = raw.get("suggested_datums") or {}
+            sd = {} if tubes else (raw.get("suggested_datums") or {})
             for k in ("a", "b", "c"):
                 if not d.get(k) and sd.get(k):
                     d[k] = sd[k]
@@ -17060,6 +17066,9 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
             a = fm.get(d.get("a") or "")
             b = fm.get(d.get("b") or "")
             orient = {"a": a["normal"], "b": b["normal"] if b else None} if a else None
+            if tubes and not (inp.get("datums_as_modelled") or {}).get("a") and not (inp.get("datums") or {}).get("a"):
+                # A pipe with child tubes: lay it the Denplex way (main pipe along X, child tubes up).
+                orient = tubes.get("orient")
             ori = await _fx_cad("/fixture-v2/part", {"step_base64": step_b64, "orient": orient, "views": 3})
             feat = ori.get("features") or {}
             views = ori.get("views") or []
@@ -17072,6 +17081,18 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
             inp["machined_holes"] = [idmap[x] for x in inp.get("machined_holes") or [] if x in idmap]
             doc.update({"features": feat, "orient": orient, "part_views": views, "inputs": inp})
         machine = await _fx_machine(inp.get("machine_id"))
+        template = None
+        if (inp.get("operation") or "").lower() in _fx.HEAT_OPS and not inp.get("use_ai"):
+            template = _fx.tube_template(feat or {}, inp)
+        if template:
+            # Denplex's standard tube brazing fixture: laid out from the part itself, no AI call.
+            doc["stage"] = "Building the 3D model"
+            await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
+            result = await _fx_build_and_finish(doc, template, st)
+            doc["status"] = "draft"
+            doc["stage"] = ""
+            await _fx_save(doc, result, "template", by)
+            return
         doc["stage"] = "Designing the fixture"
         await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
         refs = await _fx_references(cid, inp)

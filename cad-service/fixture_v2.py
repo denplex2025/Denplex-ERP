@@ -311,6 +311,139 @@ def suggest_datums(feat: Dict[str, Any]) -> Dict[str, Optional[str]]:
     return {"a": a["id"], "b": b["id"] if b else None, "c": c["id"] if c else None}
 
 
+def _cyl_span(face, axis, p0):
+    """Exact (tmin, tmax) of a cylindrical face along its axis, from its vertices and edge ends."""
+    ts = []
+    try:
+        for v in face.Vertices():
+            q = v.toTuple()
+            ts.append(_dot(tuple(q[i] - p0[i] for i in range(3)), axis))
+    except Exception:
+        pass
+    if len(ts) < 2:
+        fb = face.BoundingBox()
+        corners = [(x, y, z) for x in (fb.xmin, fb.xmax) for y in (fb.ymin, fb.ymax) for z in (fb.zmin, fb.zmax)]
+        ts = [_dot(tuple(c[i] - p0[i] for i in range(3)), axis) for c in corners]
+    return min(ts), max(ts)
+
+
+def tube_layout(shape) -> Optional[Dict[str, Any]]:
+    """A brazed or welded tube assembly: one main pipe (straight or a U) with child tubes joined to it.
+
+    Returns the main pipe's straight legs and each child tube's free end, plus the turn that lays the
+    part the way Denplex fixtures hold it: main pipe along X, its legs side by side at one height, and
+    the child tubes rising (+Z) to a slotted bar above. None when the part is not a tube assembly.
+    """
+    try:
+        solids = list(shape.Solids()) or [shape]
+    except Exception:
+        solids = [shape]
+    cyl: List[Dict[str, Any]] = []
+    for si, sol in enumerate(solids):
+        try:
+            faces = sol.Faces()
+        except Exception:
+            continue
+        for f in faces:
+            try:
+                if f.geomType() != "CYLINDER":
+                    continue
+            except Exception:
+                continue
+            info = _cyl_info(f)
+            if not info or info[3]:          # holes (the bore of a tube) are not wanted here
+                continue
+            r, axis, p0, _h = info
+            if r < 0.8:
+                continue
+            t0, t1 = _cyl_span(f, axis, p0)
+            cyl.append({"r": r, "axis": _unit(axis), "p0": p0, "t0": t0, "t1": t1, "len": t1 - t0, "solid": si})
+    if not cyl:
+        return None
+    main = max(cyl, key=lambda c: c["len"])
+    R, m = main["r"], main["axis"]
+    if main["len"] < 6 * R:
+        return None
+
+    def perp(q):
+        rel = tuple(q[i] - main["p0"][i] for i in range(3))
+        a = _dot(rel, m)
+        return tuple(rel[i] - a * m[i] for i in range(3)), a
+
+    # Straight legs of the main pipe: same direction, about the same size, grouped by their axis line.
+    legs: List[Dict[str, Any]] = []
+    for c in cyl:
+        if abs(_dot(c["axis"], m)) < 0.995 or not (0.8 * R <= c["r"] <= 1.35 * R) or c["len"] < 2 * R:
+            continue
+        off, _ = perp(c["p0"])
+        e0 = tuple(c["p0"][i] + c["axis"][i] * c["t0"] for i in range(3))
+        e1 = tuple(c["p0"][i] + c["axis"][i] * c["t1"] for i in range(3))
+        a0, a1 = sorted((perp(e0)[1], perp(e1)[1]))
+        hit = next((L for L in legs if math.dist(L["off"], off) < 1.0), None)
+        if hit:
+            hit["a0"], hit["a1"] = min(hit["a0"], a0), max(hit["a1"], a1)
+            if c["r"] > hit["r"] + 0.05:
+                hit["seat"] = (a0, a1)
+            hit["r"] = max(hit["r"], c["r"])
+            hit["r_pipe"] = min(hit["r_pipe"], c["r"])
+        else:
+            legs.append({"off": off, "a0": a0, "a1": a1, "r": c["r"], "r_pipe": c["r"], "seat": (a0, a1)})
+    legs.sort(key=lambda L: -(L["a1"] - L["a0"]))
+    legs = [L for L in legs if L["a1"] - L["a0"] >= 3 * R][:2]
+
+    # Child tubes: smaller tubes; their free end is the end farthest from the main pipe's axis.
+    small = [c for c in cyl if c["r"] < 0.8 * R]
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    if len(solids) > 1:
+        for c in small:
+            if c["solid"] != main["solid"]:
+                groups.setdefault(c["solid"], []).append(c)
+    children = []
+    for _k, fs in groups.items():
+        best = None
+        for c in fs:
+            for t, sgn in ((c["t0"], -1.0), (c["t1"], 1.0)):
+                q = tuple(c["p0"][i] + c["axis"][i] * t for i in range(3))
+                d = math.sqrt(sum(v * v for v in perp(q)[0]))
+                if best is None or d > best[0]:
+                    best = (d, q, tuple(sgn * c["axis"][i] for i in range(3)), c["r"])
+        if best and best[0] > 2 * R:
+            children.append({"end": best[1], "dir": best[2], "od": 2 * best[3]})
+    if not children:
+        return None
+
+    mean = [sum(perp(ch["end"])[0][i] for ch in children) / len(children) for i in range(3)]
+    if len(legs) >= 2:
+        n = _unit(_cross(m, legs[1]["off"] if math.sqrt(sum(v * v for v in legs[1]["off"])) > 1e-6
+                         else tuple(legs[1]["off"][i] - legs[0]["off"][i] for i in range(3))))
+        if _dot(n, mean) < 0:
+            n = (-n[0], -n[1], -n[2])
+    else:
+        n = _unit(mean)
+    b = _cross(m, n)
+    orient = {"a": [_r(-v, 6) for v in n], "b": [_r(v, 6) for v in b]}
+    oriented = abs(n[2]) > 0.999 and abs(m[0]) > 0.999
+
+    out_legs = []
+    for L in legs:
+        pt = tuple(main["p0"][i] + L["off"][i] for i in range(3))
+        out_legs.append({"od": _r(2 * L["r_pipe"]), "max_od": _r(2 * L["r"]),
+                         "y": _r(pt[1]), "z": _r(pt[2]),
+                         "x0": _r(main["p0"][0] + m[0] * L["a0"]) if oriented else None,
+                         "x1": _r(main["p0"][0] + m[0] * L["a1"]) if oriented else None,
+                         "length": _r(L["a1"] - L["a0"]),
+                         "seat_x": _r(main["p0"][0] + m[0] * (L["seat"][0] + L["seat"][1]) / 2) if oriented else None})
+    if oriented:
+        for L in out_legs:
+            if L["x0"] > L["x1"]:
+                L["x0"], L["x1"] = L["x1"], L["x0"]
+    out_children = [{"od": _r(ch["od"]), "end": [_r(v) for v in ch["end"]], "dir": [_r(v, 3) for v in ch["dir"]]}
+                    for ch in children]
+    out_children.sort(key=lambda c: c["end"][0])
+    return {"main_od": _r(2 * R), "axis": [_r(v, 4) for v in m], "up": [_r(v, 4) for v in n],
+            "orient": orient, "oriented": oriented, "legs": out_legs, "children": out_children}
+
+
 def read_part(step_bytes: bytes, orient: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     shape, m, shift = oriented_part(step_bytes, orient)
     feat = read_features(shape)
@@ -318,6 +451,10 @@ def read_part(step_bytes: bytes, orient: Optional[Dict[str, Any]] = None) -> Dic
     feat["rotation"] = m
     feat["shift"] = [_r(v, 4) for v in shift]
     feat["suggested_datums"] = suggest_datums(feat)
+    try:
+        feat["tubes"] = tube_layout(shape)
+    except Exception:
+        feat["tubes"] = None
     return feat, shape
 
 
@@ -386,8 +523,8 @@ def _cradle_post(dia, axis_z, cx, cy, z0, axis="x"):
     """A machined post with a U slot on top that a tube rests in. axis_z = tube centre height (absolute)."""
     import cadquery as cq
     dia = max(float(dia), 4.0)
-    thick = 20.0                              # along the tube
-    width = dia + 30.0                        # across the tube
+    thick = 16.0                              # along the tube
+    width = max(16.0, round(dia + 4.5))       # across the tube: about 2-3 mm of wall each side of the slot, as Denplex makes them
     top = axis_z + dia * 0.15                 # the U walls rise just above the tube centre
     h = max(top - z0, dia * 0.6 + 8)
     post = cq.Workplane("XY").box(thick, width, h).translate((0, 0, h / 2))
@@ -400,13 +537,39 @@ def _cradle_post(dia, axis_z, cx, cy, z0, axis="x"):
     return post.translate((cx, cy, z0))
 
 
-def _comb_bar(length, dia, underside_z, cx, cy, z0, axis="x", slots=None):
+def _comb_bar(length, dia, underside_z, cx, cy, z0, axis="x", slots=None, width=None, thick=None,
+              end_plates=False, slot_pts=None):
     """A bar across the top on a pillar at each end; open slots from below keep the tubes in line.
+    With end_plates the bar spans the whole plate and rests on a 12 mm end plate at each end, and
+    slot_pts (absolute points with a direction) are drilled along each tube end's own axis.
     Returns (bar, [pillar, pillar])."""
     import cadquery as cq
     dia = max(float(dia), 4.0)
     L = max(float(length), dia * 3)
-    bw, bh = max(25.0, dia + 12.0), 20.0
+    bw, bh = float(width or max(25.0, dia + 12.0)), float(thick or 20.0)
+    if end_plates:
+        ph = max(underside_z - z0, 10.0)
+        bar = cq.Workplane("XY").box(L, bw, bh).translate((cx, cy, z0 + ph + bh / 2))
+        plates = [cq.Workplane("XY").box(12, bw, ph).translate((cx + sx * (L / 2 - 6), cy, z0 + ph / 2)) for sx in (-1, 1)]
+        for sp in slot_pts or []:
+            try:
+                d = _unit(sp.get("dir") or (0, 0, 1))
+                r = float(sp.get("dia") or dia) / 2
+                pt = (float(sp["x"]), float(sp["y"]), float(sp["z"]))
+                ln = bh * 6
+                start = tuple(pt[i] - d[i] * ln / 2 for i in range(3))
+                hole = cq.Workplane(cq.Plane(origin=start, xDir=_perp_dir(d), normal=d)).circle(r).extrude(ln)
+                bar = bar.cut(hole)
+                if sp.get("open"):
+                    # An open slot to the bar's edge, so the tube slides in from the side.
+                    o = tuple(sp["open"])
+                    o = _unit(tuple(o[i] - _dot(o, d) * d[i] for i in range(3)))
+                    gap = (cq.Workplane(cq.Plane(origin=start, xDir=o, normal=d))
+                           .center(bw, 0).rect(2 * bw, 2 * r).extrude(ln))
+                    bar = bar.cut(gap)
+            except Exception:
+                continue
+        return bar, plates
     bar = cq.Workplane("XY").box(L, bw, bh).translate((0, 0, bh / 2))
     for off in (slots or []):
         try:
@@ -423,6 +586,11 @@ def _comb_bar(length, dia, underside_z, cx, cy, z0, axis="x", slots=None):
         bar = bar.rotate((0, 0, 0), (0, 0, 1), 90)
         pillars = [p.rotate((0, 0, 0), (0, 0, 1), 90) for p in pillars]
     return bar.translate((cx, cy, z0)), [p.translate((cx, cy, z0)) for p in pillars]
+
+
+def _perp_dir(d):
+    t = (1.0, 0.0, 0.0) if abs(d[0]) < 0.9 else (0.0, 1.0, 0.0)
+    return _unit(_cross(d, t))
 
 
 def _clamp_body_xy(px, py, part_bx, part_by, body_dia, side=None):
@@ -503,8 +671,11 @@ def build_station(spec: Dict[str, Any], part_shape, ox: float, oy: float):
             elif k == "comb_bar":
                 d = float(e.get("dia_mm") or 16)
                 zu = z_part + float(e.get("z") if e.get("z") is not None else bz)
+                sp_abs = [dict(sp, x=float(sp["x"]) + ox, y=float(sp["y"]) + oy, z=float(sp["z"]) + z_part)
+                          for sp in (e.get("slot_pts") or [])]
                 bar, pillars = _comb_bar(float(e.get("length_mm") or bx), d, zu, x, y, t,
-                                         (e.get("axis") or "x").lower(), e.get("slots") or [])
+                                         (e.get("axis") or "x").lower(), e.get("slots") or [],
+                                         e.get("width_mm"), e.get("thick_mm"), bool(e.get("end_plates")), sp_abs)
                 out.append((eid, bar, LOCATOR_COLOR))
                 for i, pl in enumerate(pillars):
                     out.append((f"{eid}_pillar{i + 1}", pl, PLATE_COLOR))
@@ -583,15 +754,16 @@ def element_footprint(spec: Dict[str, Any]) -> Tuple[float, float, float, float]
             elif face == "+y": ys.append(by + L)
             else: ys.append(-L)
         elif k == "cradle_post":
-            half = (float(e.get("dia_mm") or 16) + 30) / 2
+            half = max(16.0, round(float(e.get("dia_mm") or 16) + 4.5)) / 2
             if (e.get("axis") or "x").lower() == "x":
                 ys += [y - half, y + half]; xs += [x - 10, x + 10]
             else:
                 xs += [x - half, x + half]; ys += [y - 10, y + 10]
         elif k == "comb_bar":
-            half = float(e.get("length_mm") or bx) / 2 + 30
+            half = float(e.get("length_mm") or bx) / 2 + (0 if e.get("end_plates") else 30)
+            hw = float(e.get("width_mm") or 30) / 2
             if (e.get("axis") or "x").lower() == "x":
-                xs += [x - half, x + half]; ys += [y - 15, y + 15]
+                xs += [x - half, x + half]; ys += [y - hw, y + hw]
             else:
                 ys += [y - half, y + half]; xs += [x - 15, x + 15]
         elif k == "side_stop":
@@ -603,29 +775,60 @@ def element_footprint(spec: Dict[str, Any]) -> Tuple[float, float, float, float]
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts, cell=70.0, web=20.0, edge=30.0):
+def _free_rects(L, W, keep_pts, edge, web, step=5.0, min_w=30.0, min_h=24.0, max_n=6):
+    """Largest empty rectangles on the plate, clear of every kept point by web, one after another."""
+    nx, ny = int(L // step), int(W // step)
+    free = [[True] * nx for _ in range(ny)]
+    for j in range(ny):
+        for i in range(nx):
+            cx, cy = (i + 0.5) * step, (j + 0.5) * step
+            if cx < edge or cx > L - edge or cy < edge or cy > W - edge:
+                free[j][i] = False
+                continue
+            for px, py, r in keep_pts:
+                if math.hypot(cx - px, cy - py) < r + web / 2:
+                    free[j][i] = False
+                    break
+    out = []
+    for _ in range(max_n):
+        best = None
+        h = [0] * nx
+        for j in range(ny):
+            for i in range(nx):
+                h[i] = h[i] + 1 if free[j][i] else 0
+            stack = []
+            for i in range(nx + 1):
+                cur = h[i] if i < nx else 0
+                start = i
+                while stack and stack[-1][1] >= cur:
+                    s0, hh = stack.pop()
+                    w_mm, h_mm = (i - s0) * step, hh * step
+                    if w_mm >= min_w and h_mm >= min_h and (best is None or w_mm * h_mm > best[0]):
+                        best = (w_mm * h_mm, s0, j - hh + 1, i - s0, hh)
+                    start = s0
+                stack.append((start, cur))
+        if not best:
+            break
+        _a, i0, j0, wi, hj = best
+        out.append((i0 * step, j0 * step, wi * step, hj * step))
+        pad = int(math.ceil(web / step))
+        for j in range(max(0, j0 - pad), min(ny, j0 + hj + pad)):
+            for i in range(max(0, i0 - pad), min(nx, i0 + wi + pad)):
+                free[j][i] = False
+    return out
+
+
+def _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts, web=16.0, edge=15.0):
     """Through-pockets in the base plate where nothing stands on it: lighter, and heat escapes in brazing."""
     import cadquery as cq
-    nx = max(1, int((plate_l - 2 * edge) // cell))
-    ny = max(1, int((plate_w - 2 * edge) // cell))
-    cw = (plate_l - 2 * edge) / nx
-    ch = (plate_w - 2 * edge) / ny
-    for i in range(nx):
-        for j in range(ny):
-            x0 = edge + i * cw + web / 2
-            y0 = edge + j * ch + web / 2
-            w, h = cw - web, ch - web
-            if w < 30 or h < 30:
-                continue
-            clash = any(x0 - r <= px <= x0 + w + r and y0 - r <= py <= y0 + h + r for px, py, r in keep_pts)
-            if clash:
-                continue
-            try:
-                cut = (cq.Workplane("XY").rect(w, h).extrude(t + 2).edges("|Z").fillet(min(8.0, w / 4, h / 4))
-                       .translate((x0 + w / 2, y0 + h / 2, -1)))
-                plate = plate.cut(cut)
-            except Exception:
-                continue
+    edge = max(edge, min(30.0, 0.15 * min(plate_l, plate_w)))
+    for x0, y0, w, h in _free_rects(plate_l, plate_w, keep_pts, edge, web):
+        try:
+            cut = (cq.Workplane("XY").rect(w, h).extrude(t + 2).edges("|Z").fillet(min(10.0, w / 4, h / 4))
+                   .translate((x0 + w / 2, y0 + h / 2, -1)))
+            plate = plate.cut(cut)
+        except Exception:
+            continue
     return plate
 
 
@@ -636,12 +839,18 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     t = float(spec.get("plate", {}).get("thickness_mm") or 25.0)
     stations = max(1, min(int(spec.get("stations") or 1), 4))
     x0, y0, x1, y1 = element_footprint(spec)
+    ext = (spec.get("plate") or {}).get("extent")
+    if ext and len(ext) == 4 and stations == 1:
+        # The plate's edges were set by the design (a tube fixture sized to the part).
+        x0, y0, x1, y1 = (float(v) for v in ext)
+        margin = 0.0
     w_one = (x1 - x0)
     gap = 30.0
     plate_l = margin * 2 + w_one * stations + gap * (stations - 1)
     plate_w = margin * 2 + (y1 - y0)
-    plate_l = math.ceil(plate_l / 10.0) * 10.0
-    plate_w = math.ceil(plate_w / 10.0) * 10.0
+    if not (ext and stations == 1):
+        plate_l = math.ceil(plate_l / 10.0) * 10.0
+        plate_w = math.ceil(plate_w / 10.0) * 10.0
 
     asm = cq.Assembly(name="fixture")
     plate = cq.Workplane("XY").box(plate_l, plate_w, t).translate((plate_l / 2, plate_w / 2, t / 2))
@@ -658,10 +867,11 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
             ex, ey = float(e.get("x") or 0) + ox, float(e.get("y") or 0) + oy
             r = 30.0
             if k == "cradle_post":
-                r = (float(e.get("dia_mm") or 16) + 30) / 2 + 12
-            keep_pts.append((ex, ey, r))
+                r = max(16.0, float(e.get("dia_mm") or 16) + 4.5) / 2 + 6
+            if not (k == "comb_bar" and e.get("end_plates")):     # a bar on end plates stands clear of the plate
+                keep_pts.append((ex, ey, r))
             if k == "comb_bar":
-                half = float(e.get("length_mm") or 0) / 2 + 15
+                half = float(e.get("length_mm") or 0) / 2 + (-6 if e.get("end_plates") else 15)
                 if (e.get("axis") or "x").lower() == "x":
                     keep_pts += [(ex - half, ey, 35.0), (ex + half, ey, 35.0)]
                 else:
@@ -669,7 +879,7 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     pl = spec.get("plate") or {}
     tag_xy = (margin + 60, min(margin, 25.0) / 2 + 15)
     if pl.get("tag_plate"):
-        keep_pts.append((tag_xy[0], tag_xy[1], 65.0))
+        keep_pts += [(tag_xy[0] + dx, tag_xy[1], 22.0) for dx in (-45.0, 0.0, 45.0)]
     if pl.get("lightening_cutouts"):
         plate = _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts)
     asm.add(plate, name="sub_plate", color=cq.Color(*PLATE_COLOR))
@@ -724,12 +934,19 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
                     solids_made.setdefault(f"cradle_post_D{d:.0f}_h{zc:.0f}", _cradle_post(d, zc, 0, 0, 0))
                 elif k == "comb_bar":
                     zu = pad_h + float(e.get("z") if e.get("z") is not None else bz)
-                    bar, pillars = _comb_bar(float(e.get("length_mm") or 100), d, zu, 0, 0, 0, "x",
-                                             e.get("slots") or [])
                     L = float(e.get("length_mm") or 100)
+                    ex, ey = float(e.get("x") or 0), float(e.get("y") or 0)
+                    sp_rel = [dict(sp, x=float(sp["x"]) - ex, y=float(sp["y"]) - ey, z=float(sp["z"]) + pad_h)
+                              for sp in (e.get("slot_pts") or [])]
+                    bar, pillars = _comb_bar(L, d, zu, 0, 0, 0, "x", e.get("slots") or [], e.get("width_mm"),
+                                             e.get("thick_mm"), bool(e.get("end_plates")), sp_rel)
                     solids_made.setdefault(f"comb_bar_{L:.0f}_{len(e.get('slots') or [])}slots",
                                            bar.translate((0, 0, -zu)))
-                    solids_made.setdefault(f"pillar_30x30_h{zu:.0f}", pillars[0].translate((L / 2 + 15, 0, 0)))
+                    if e.get("end_plates"):
+                        solids_made.setdefault(f"end_plate_12x{float(e.get('width_mm') or 30):.0f}_h{zu:.0f}",
+                                               pillars[0].translate((L / 2 - 6, 0, 0)))
+                    else:
+                        solids_made.setdefault(f"pillar_30x30_h{zu:.0f}", pillars[0].translate((L / 2 + 15, 0, 0)))
             except Exception:
                 continue
         if solids_made:
