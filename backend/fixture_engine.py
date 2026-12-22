@@ -63,8 +63,9 @@ PRICE_PER_MTOK = {
 OPERATIONS = ["milling", "drilling", "turning", "grinding", "welding", "brazing", "assembly",
               "inspection", "leak_test"]
 MACHINING_OPS = {"milling", "drilling", "turning", "grinding"}
+HEAT_OPS = {"brazing", "welding"}
 CLAMPING_TYPES = ["manual", "hydraulic", "pneumatic"]
-LOCATOR_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block"]
+LOCATOR_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block", "cradle_post", "comb_bar"]
 SUPPORT_TYPES = ["work_support", "adjustable_screw", "spring_support"]
 CLAMP_TYPES = ["swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp", "cam_clamp", "wedge_clamp",
                "push_cylinder"]
@@ -111,17 +112,21 @@ PACK_WELDING = """OPERATION PACK: WELDING FIXTURE
 - Quick-acting toggle clamps are normal; the clamp holds parts for tacking, it does not resist a
   cutting force."""
 
-PACK_BRAZING = """OPERATION PACK: BRAZING FIXTURE (Denplex house style, learned from real Denplex fixtures)
-- CONSTRUCTION: a flat base plate (MS or aluminium, about 12-20 mm) cut by laser or waterjet with
-  rectangular lightening cutouts. Onto it dowel and bolt VMC-machined vertical cradle posts (V-blocks,
-  zinc-plated steel) whose tops cradle the tube at each node or bend. Add a stamped part-number tag.
-- Support the tube only at straights and nodes with V-cradles; keep every BRAZE JOINT in free air so
-  the torch reaches all sides of the joint.
-- Present each joint tilted so molten flux and excess filler run off and never pool at the joint.
-- Minimise contact and heat-sinking near a joint; where contact is unavoidable use stainless steel or
-  a coated contact so the fixture does not braze to the part. Never clamp on a joint.
-- Allow thermal expansion: locate from one datum end and let the rest float.
-- Keep it light and low-cost: few machined parts, standard fasteners."""
+PACK_BRAZING = """OPERATION PACK: BRAZING FIXTURE (Denplex house style, from real Denplex fixtures such as the
+D-header assembly fixture A16387NVUK)
+- CONSTRUCTION, the usual Denplex layout: a flat MS base plate (about 12-20 mm) with rectangular
+  lightening cutouts and a part-number tag plate; cradle_post elements (VMC-machined blocks with a
+  U or V slot on top) under the tubes at straights and nodes; for parts with several parallel tubes
+  or passes, two pillars at the ends carrying a comb_bar across the top whose slots hold each tube
+  in its place. Most Denplex brazing fixtures are this same concept: only the tube sizes, positions
+  and the shape change, so reuse it and change only what the part needs.
+- No clamps are normally needed: the part sits in the cradles by its own weight and the comb bar
+  keeps the tubes apart. Add a clamp only if the part would lift or roll.
+- Keep every BRAZE JOINT in free air so the torch reaches all sides; never put a post, slot or
+  clamp on or within 15 mm of a joint.
+- Allow thermal expansion: the slots are open (U shaped), so the tubes can slide along their axis.
+  Mark cradle_post and comb_bar elements floating=true except the one that fixes the datum end.
+- Keep it light and low-cost: few machined parts, standard fasteners, dowelled posts."""
 
 PACK_ASSEMBLY = """OPERATION PACK: ASSEMBLY FIXTURE
 - Locate every component from the same datums the drawing uses for the assembled dimension.
@@ -165,7 +170,8 @@ SCHEME_SCHEMA = _obj({
     "fixture_type": {"type": "string"},
     "summary": {"type": "string"},
     "stations": {"type": "integer"},
-    "plate": _obj({"material": {"type": "string"}, "thickness_mm": {"type": "number"}}),
+    "plate": _obj({"material": {"type": "string"}, "thickness_mm": {"type": "number"},
+                   "lightening_cutouts": {"type": "boolean"}, "tag_plate": {"type": "boolean"}}),
     "pad_height_mm": {"type": "number"},
     "locators": {"type": "array", "items": _obj({
         "id": {"type": "string"},
@@ -176,6 +182,9 @@ SCHEME_SCHEMA = _obj({
         "hole_id": STR,
         "face": _enum(FACES, nullable=True),
         "length_mm": NUM,
+        "z": NUM,
+        "axis": _enum(["x", "y"], nullable=True),
+        "slots": {"type": "array", "items": {"type": "number"}},
         "floating": {"type": "boolean"},
         "reason": {"type": "string"},
     })},
@@ -238,6 +247,14 @@ SYSTEM = (
     "for C); x, y = the contact point on that face, taken from the faces list; use when no hole pair exists.\n"
     "- v_block: cradles round or tubular parts; x, y = its centre under the part.\n"
     "- work_support: under the part, set after clamping, against deflection or chatter.\n"
+    "- cradle_post: a block with a U slot on top that a tube or round part rests in (brazing, welding). "
+    "x, y = a point on the tube's axis; z = the height of that axis above the part's underside; dia_mm = "
+    "the tube's outside diameter (from the bosses list); axis = the direction the tube runs (x or y).\n"
+    "- comb_bar: a bar held by a pillar at each end, running across above the part, with slots that keep "
+    "several parallel tubes in place. x, y = the bar's middle; axis = the direction the bar runs; "
+    "length_mm = its length; z = the height of its underside above the part's underside (the top of the "
+    "tubes); dia_mm = the tube diameter; slots = each slot's position along the bar from its middle, "
+    "in mm (one per tube it holds). Every other element gives slots as [].\n"
     "- Clamps: x, y = the contact point on the part; z = the height of the face clamped on (from the "
     "faces list, for example a flange top); pushes_onto = the id of the locator it pushes the part onto. "
     "push_cylinder: face = the side face it pushes on; it pushes the part onto the opposite side stop.\n"
@@ -259,6 +276,11 @@ SYSTEM = (
     "With MANUAL clamping use only strap, screw, cam, wedge and toggle clamps. Follow the engineer's "
     "make-or-buy choice in THE JOB.\n"
     "For any value that does not apply, give \"\" for text and 0 for numbers.\n"
+    "SIMPLE FIRST: an experienced toolroom foreman's simple, practical answer is often the best one. "
+    "Prefer plain made parts (blocks, posts, slotted bars, a strap and stud) and gravity over elaborate "
+    "mechanisms; use bought or hydraulic elements only where the force, the batch or accuracy needs them. "
+    "When the engineer gives reference photos of Denplex fixtures, follow that concept and change only "
+    "what this part needs.\n"
     "Keep the design as simple as the job allows: fewest elements that locate and hold correctly. "
     "Give a reason for each element in a few words. In open_questions list anything the engineer "
     "should confirm; never hide an assumption.\n\n"
@@ -302,20 +324,19 @@ def readiness(inp: Dict[str, Any], features: Optional[Dict[str, Any]]) -> Dict[s
     if (inp.get("clamping") or "") not in CLAMPING_TYPES:
         missing.append("Choose manual, hydraulic or pneumatic clamping.")
     if op in MACHINING_OPS and not inp.get("machine_id"):
-        missing.append("Pick the machine from the Machines list, so the fixture fits its table.")
+        warnings.append("No machine chosen, so the plate is kept to a typical VMC table and the machine fit "
+                        "is not checked.")
     if has_step:
         d = inp.get("datums") or {}
-        if not d.get("a"):
-            missing.append("Confirm datum A, the face the part sits on.")
-        if not d.get("b"):
-            missing.append("Confirm datum B, the second face it is pushed against.")
-        if not d.get("c"):
-            warnings.append("Datum C is not set; the AI will choose it from the remaining faces or holes.")
+        sd = (features or {}).get("suggested_datums") or {}
+        if not d.get("a") and not sd.get("a"):
+            missing.append("Choose the face the part sits on (datum A).")
         if op in MACHINING_OPS:
             mf = inp.get("machined_faces") or []
             mh = inp.get("machined_holes") or []
             if not mf and not mh and not (inp.get("machined_text") or "").strip():
-                missing.append("Tick what gets machined in this setup, so nothing is put in the tool's way.")
+                missing.append("Say in a few words what gets machined in this setup, so nothing is put in the "
+                               "tool's way.")
     elif op in MACHINING_OPS and not (inp.get("machined_text") or "").strip():
         missing.append("Say what gets machined in this setup.")
     if not _f(inp.get("batch_qty")):
@@ -357,7 +378,8 @@ def features_text(feat: Dict[str, Any], inp: Dict[str, Any]) -> str:
 
 def job_text(inp: Dict[str, Any], machine: Optional[Dict[str, Any]]) -> str:
     m = machine or {}
-    mline = "not given"
+    mline = ("not chosen: the fixture may be used on Denplex's machines or by an outside shop, so keep it "
+             "suitable for a typical VMC table (about 1000 x 500 mm) or the workbench")
     if m:
         mline = (f"{m.get('name')} ({m.get('machine_type') or ''}), travel X {m.get('travel_x_mm') or '?'} "
                  f"Y {m.get('travel_y_mm') or '?'} Z {m.get('travel_z_mm') or '?'} mm, axes {m.get('axes') or '?'}"
@@ -375,6 +397,7 @@ def job_text(inp: Dict[str, Any], machine: Optional[Dict[str, Any]]) -> str:
            .get(inp.get("make_or_buy") or "either", "") if (inp.get("clamping") or "manual") == "manual" else ""),
         f"Batch: {inp.get('batch_qty')} ; parts per load wanted: {inp.get('stations') or 'decide (1 if unsure)'}.",
         f"Thin or flexible part: {'yes' if inp.get('part_flexible') else 'no'}.",
+        f"Reference photos of similar Denplex fixtures attached: {inp.get('reference_count') or 0}.",
         f"Tightest part tolerance: {inp.get('part_tol_mm') or 'not given'} mm.",
         f"Cutting data from the engineer: tool dia {inp.get('tool_dia_mm') or 'choose'} mm, depth of cut "
         f"{inp.get('ap_mm') or 'choose'} mm.",
@@ -456,11 +479,13 @@ def size_clamps(inp: Dict[str, Any], scheme: Dict[str, Any], cut: Dict[str, Any]
     sf = 2.5
     fc = float(cut.get("force_n") or 0)
     fvib = round(max(200.0, 0.1 * fc), 0) if fc else 0.0
+    clamps = scheme.get("clamps") or []
     if fc:
         need = sf * (fc / mu) + fvib
+    elif not clamps:
+        need = 0.0                       # no cut and no clamps: held by gravity in its cradles
     else:
         need = max(300.0, part_mass_kg * 9.81 * 4)
-    clamps = scheme.get("clamps") or []
     n = max(1, len(clamps))          # the scheme describes ONE station; each station has its own set
     each = need / n
     ctype = inp.get("clamping") or "manual"
@@ -491,7 +516,8 @@ def size_clamps(inp: Dict[str, Any], scheme: Dict[str, Any], cut: Dict[str, Any]
             "per_clamp_required_n": round(each, 0), "f_clamp_n": round(total, 0), "coolant": coolant,
             "pressure_bar": p if ctype != "manual" else None, "clamping": ctype,
             "formula": (f"{sf} x ({fc:,.0f} / {mu}) + {fvib:,.0f} = {need:,.0f} N" if fc else
-                        f"no cutting load: 4 x part weight, at least 300 N = {need:,.0f} N"),
+                        ("no cutting load and no clamps: the part is held by its own weight" if not clamps else
+                         f"no cutting load: 4 x part weight, at least 300 N = {need:,.0f} N")),
             "margin_pct": round((total / need - 1) * 100, 0) if need else None}
 
 
@@ -697,7 +723,7 @@ def to_check_scheme(scheme: Dict[str, Any], inp: Dict[str, Any], part_size: Tupl
         d = {"id": l.get("id"), "datum": l.get("datum"), "type": t,
              "pos": (float(l.get("x") or 0) - cx, float(l.get("y") or 0) - cy),
              "hardness_hrc": 58, "replaceable": True, "floating": bool(l.get("floating")),
-             "points": 2 if t == "round_pin" else 1}
+             "points": 2 if t in ("round_pin", "cradle_post") else 1}
         if t == "diamond_pin" and l.get("relief_deg") is not None:
             d["relief_axis"] = l["relief_deg"]
         if t == "v_block":
@@ -745,7 +771,24 @@ def run_checks(scheme, feat, inp, machine, build, part_size, clamp_calc) -> Dict
                              f"the largest standard clamps give {clamp_calc['f_clamp_n']:,.0f} N in total, below the "
                              f"{clamp_calc['required_n']:,.0f} N needed. Add clamps, change the clamp type, or reduce the cut.",
                              value=clamp_calc["f_clamp_n"], limit=clamp_calc["required_n"]))
-    findings = [f.as_dict() for f in extra if f.severity != OK] + r["findings"]
+    rf = r["findings"]
+    op = (inp.get("operation") or "").lower()
+    if op in HEAT_OPS or op in ("assembly", "inspection", "leak_test"):
+        # 3-2-1 and the pad spread are machining-accuracy rules; on a brazing or welding fixture the
+        # heat rule governs (locate one end, let the rest float), so they are advice here, not errors.
+        loose = [f for f in rf if f["rule"].startswith(("LOCATING/3-2-1", "LOCATING/spread"))
+                 and f["severity"] in (ERROR, WARN, NOT_CHECKED)]
+        if loose:
+            rf = [f for f in rf if f not in loose]
+            extra.append(Finding(OK, "LOCATING/3-2-1", f"{op.replace('_', ' ')}: the part only has to sit in place, "
+                                                       "not resist a cutter, so it is not fully locked down"
+                                                       + (" (one end located, the rest free to move with heat)"
+                                                          if op in HEAT_OPS else "")))
+        if not scheme.get("clamps"):
+            rf = [f for f in rf if f["rule"] != "CLAMPING/placement"]
+            extra.append(Finding(OK, "CLAMPING/placement", "no clamps: the part is held by its own weight in "
+                                                          "the cradles and slots"))
+    findings = [f.as_dict() for f in extra if f.severity != OK] + rf
     passes = [f.as_dict() for f in extra if f.severity == OK]
     errors = [f for f in findings if f["severity"] == ERROR]
     warns = [f for f in findings if f["severity"] == WARN]
@@ -776,7 +819,8 @@ def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) ->
     for l in scheme.get("locators") or []:
         els.append({"id": l.get("id"), "type": l.get("type"), "x": l.get("x"), "y": l.get("y"),
                     "dia_mm": l.get("dia_mm"), "face": l.get("face"), "length_mm": l.get("length_mm"),
-                    "relief_deg": l.get("relief_deg")})
+                    "relief_deg": l.get("relief_deg"), "z": l.get("z"), "axis": l.get("axis"),
+                    "slots": l.get("slots") or []})
     for s in scheme.get("supports") or []:
         els.append({"id": s.get("id"), "type": "work_support", "x": s.get("x"), "y": s.get("y"),
                     "dia_mm": s.get("dia_mm")})
@@ -789,7 +833,8 @@ def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) ->
     return {"part_bbox": list(part_size), "pad_height_mm": scheme.get("pad_height_mm") or 15,
             "stations": scheme.get("stations") or 1,
             "plate": {"thickness_mm": plate.get("thickness_mm") or 25, "material": plate.get("material") or "MS",
-                      "margin_mm": 20}, "elements": els}
+                      "margin_mm": 20, "lightening_cutouts": bool(plate.get("lightening_cutouts")),
+                      "tag_plate": bool(plate.get("tag_plate"))}, "elements": els}
 
 
 # ----------------------------------------------------------------------------- parts list and cost
@@ -821,6 +866,70 @@ DEFAULT_PARTS = [
 ]
 
 
+# Raw materials Denplex uses, with density (g/cc). Rates are Denplex's to fill in once.
+DEFAULT_MATERIALS = [
+    ("MS", 7.85), ("SS", 7.9), ("Brass", 8.5), ("Gunmetal", 8.8), ("Teflon (PTFE)", 2.2), ("Delrin (POM)", 1.41),
+    ("Nylon", 1.14), ("Aluminium", 2.7), ("EN31", 7.81), ("EN9", 7.85), ("EN8", 7.85), ("EN19", 7.85),
+    ("WPS", 7.85),
+]
+
+
+def default_materials() -> List[Dict[str, Any]]:
+    return [{"name": n, "density": d, "rate_per_kg_inr": 0.0} for n, d in DEFAULT_MATERIALS]
+
+
+def material_rate(settings: Dict[str, Any], name: str) -> Tuple[float, float]:
+    """(rate per kg, density) for a material name like 'MS', 'EN8 (080M40), normalised' or 'Al 6061'."""
+    name = (name or "").lower()
+    aliases = {"al": "aluminium", "alu": "aluminium", "mild": "ms", "is2062": "ms", "is 2062": "ms",
+               "ptfe": "teflon", "pom": "delrin", "acetal": "delrin", "stainless": "ss"}
+    for k, v in aliases.items():
+        if name.startswith(k):
+            name = v
+            break
+    best = None
+    for m in settings.get("materials") or []:
+        mn = str(m.get("name") or "").lower()
+        key = mn.split(" ")[0]
+        if key and (name.startswith(key) or key.startswith(name.split(" ")[0] if name else "~")):
+            best = m
+            break
+    rate = float((best or {}).get("rate_per_kg_inr") or 0)
+    dens = float((best or {}).get("density") or 7.85)
+    if not rate and name.startswith("ms"):
+        rate = float(settings.get("plate_rate_per_kg_inr") or 0)      # the older single plate rate
+    return rate, dens
+
+
+def locator_made_parts(scheme: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Brazing / welding elements Denplex makes itself: cradle posts, the comb bar and its pillars, the tag."""
+    out: List[Dict[str, Any]] = []
+    pad = float(scheme.get("pad_height_mm") or 15)
+    for l in scheme.get("locators") or []:
+        t = l.get("type")
+        dia = float(l.get("dia_mm") or 20)
+        z = float(l.get("z") or dia / 2)
+        if t == "cradle_post":
+            w, d, h = max(20.0, dia + 12), 16.0, pad + z + dia * 0.25
+            out.append({"name": f"Cradle post for Ø{dia:g} tube", "size": f"{w:.0f} x {d:.0f} x {h:.0f} mm, U slot R{dia / 2:g}",
+                        "qty": 1, "mass_kg": round(w * d * h * 7.85e-6, 2), "hours": 1.0, "material": "MS",
+                        "for": [str(l.get("id"))]})
+        elif t == "comb_bar":
+            L = float(l.get("length_mm") or 200)
+            n = len(l.get("slots") or [])
+            hp = pad + z
+            out.append({"name": "Comb bar", "size": f"{L:.0f} x 30 x 20 mm, {n} slots for Ø{dia:g}", "qty": 1,
+                        "mass_kg": round(L * 30 * 20 * 7.85e-6, 2), "hours": round(1.5 + 0.2 * n, 1), "material": "MS",
+                        "for": [str(l.get("id"))]})
+            out.append({"name": "Pillar for comb bar", "size": f"25 x 25 x {hp:.0f} mm", "qty": 2,
+                        "mass_kg": round(25 * 25 * hp * 7.85e-6, 2), "hours": 0.5, "material": "MS",
+                        "for": [str(l.get("id"))]})
+    if (scheme.get("plate") or {}).get("tag_plate"):
+        out.append({"name": "Part-number tag plate", "size": "120 x 30 x 3 mm, engraved", "qty": 1,
+                    "mass_kg": 0.08, "hours": 0.25, "material": "SS", "for": ["plate"]})
+    return out
+
+
 def default_parts() -> List[Dict[str, Any]]:
     return [{"key": k, "name": n, "unit_price_inr": 0.0, "lead_days": 0} for k, n in DEFAULT_PARTS]
 
@@ -840,8 +949,12 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
                       "lead_days": int(p.get("lead_days") or 0) or None})
 
     groups: Dict[Tuple[str, str], int] = {}
+    n_brazing = 0
     for l in scheme.get("locators") or []:
         t = l.get("type")
+        if t in ("cradle_post", "comb_bar"):
+            n_brazing += 1 if t == "cradle_post" else 3
+            continue                      # made in-house: priced below by weight and hours
         size = f"Ø{l.get('dia_mm'):g}" if l.get("dia_mm") else ""
         groups[(t, size)] = groups.get((t, size), 0) + 1
     for s in scheme.get("supports") or []:
@@ -879,28 +992,54 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
     pm = str((scheme.get("plate") or {}).get("material") or "MS")
     dens = 2.7 if pm.lower().startswith("al") else 7.85
     plate_kg = round(L * W * T / 1e6 * dens, 1) if L else 0.0
-    rate_kg = float(settings.get("plate_rate_per_kg_inr") or 0)
-    # Non-standard parts made in-house: steel by weight plus toolroom hours.
-    steel_rate = float(settings.get("steel_rate_per_kg_inr") or settings.get("plate_rate_per_kg_inr") or 0)
+    rate_kg, dens_p = material_rate(settings, pm)
+    if dens_p and L:
+        plate_kg = round(L * W * T / 1e6 * dens_p, 1)
+    lathe_rate = float(settings.get("lathe_rate_inr") or 0) or machine_rate
+    drill_rate = float(settings.get("drilling_rate_inr") or 0) or machine_rate
+    # Non-standard parts made in-house: material by weight plus machine hours.
     made = fm.made_parts_list(scheme, st)
+    for m in locator_made_parts(scheme):
+        made.append({**m, "qty": m["qty"] * st})
     made_hours = 0.0
     for m in made:
+        mat = str(m.get("material") or "EN8")
+        r_kg, _d = material_rate(settings, mat)
+        if not r_kg and settings.get("steel_rate_per_kg_inr"):
+            r_kg = float(settings["steel_rate_per_kg_inr"])
+        hr = lathe_rate if "cam" in m["name"].lower() else machine_rate
         kg = round(float(m.get("mass_kg") or 0) * m["qty"], 2)
         h = round(float(m.get("hours") or 0) * m["qty"], 2)
         made_hours += h
-        amt = (kg * steel_rate if steel_rate else 0) + (h * machine_rate if machine_rate else 0)
+        ok = bool(r_kg and hr)
+        amt = kg * r_kg + h * hr
         lines.append({"key": "made_part", "item": f"Made in-house: {m['name']}, {m['size']}", "qty": m["qty"],
-                      "unit_price_inr": round(amt / m["qty"], 0) if (steel_rate and machine_rate) else None,
-                      "amount_inr": round(amt, 0) if (steel_rate and machine_rate) else None, "lead_days": None,
+                      "unit_price_inr": round(amt / m["qty"], 0) if ok else None,
+                      "amount_inr": round(amt, 0) if ok else None, "lead_days": None,
                       "made": True, "mass_kg": kg, "hours": h, "material": m.get("material")})
-    n_mount = sum(groups.values()) * st
-    hours = round(2.0 + 0.25 * n_mount + (1.0 if ctype == "hydraulic" else 0.0) + (1.0 if L > 600 else 0.0), 1)
+    n_mount = (sum(groups.values()) + n_brazing) * st
+    cutouts = bool((scheme.get("plate") or {}).get("lightening_cutouts"))
+    hours = round(1.5 + 0.15 * n_mount + (1.0 if ctype == "hydraulic" else 0.0) + (1.0 if L > 600 else 0.0)
+                  + (0.5 if cutouts else 0.0), 1)
+    drill_h = round(0.1 * n_mount + 0.5, 1)
     lines.insert(0, {"key": "plate_material", "item": f"Sub-plate {pm} {L:.0f} x {W:.0f} x {T:.0f} mm ({plate_kg} kg)",
                      "qty": 1, "unit_price_inr": None, "amount_inr": round(plate_kg * rate_kg, 0) if rate_kg else None,
                      "lead_days": None})
-    lines.insert(1, {"key": "machining", "item": f"Plate machining, drilling, tapping, grinding ({hours} h)",
+    lines.insert(1, {"key": "machining", "item": f"Plate machining, facing and pockets ({hours} h)",
                      "qty": hours, "unit_price_inr": machine_rate or None,
                      "amount_inr": round(hours * machine_rate, 0) if machine_rate else None, "lead_days": None})
+    lines.insert(2, {"key": "drilling", "item": f"Plate drilling, tapping and dowel holes ({drill_h} h)",
+                     "qty": drill_h, "unit_price_inr": drill_rate or None,
+                     "amount_inr": round(drill_h * drill_rate, 0) if drill_rate else None, "lead_days": None})
+    hours = round(hours + drill_h, 1)
+    # Percentages on top of the priced lines: design, development and assembly, transport.
+    base = sum(l["amount_inr"] for l in lines if l["amount_inr"] is not None)
+    for key, label in (("design_pct", "Design"), ("development_assembly_pct", "Development and assembly"),
+                       ("transport_pct", "Transport")):
+        pct = float(settings.get(key) or 0)
+        if pct:
+            lines.append({"key": key, "item": f"{label} ({pct:g}% of parts and machining)", "qty": 1,
+                          "unit_price_inr": None, "amount_inr": round(base * pct / 100.0, 0), "lead_days": None})
     priced = [l for l in lines if l["amount_inr"] is not None]
     missing = [l["item"] for l in lines if l["amount_inr"] is None]
     total = round(sum(l["amount_inr"] for l in priced), 0)
@@ -922,7 +1061,7 @@ class FixtureAIError(Exception):
 
 
 _BLANK_TO_NONE = {
-    "locators": ("dia_mm", "hole_id", "face", "length_mm"),
+    "locators": ("dia_mm", "hole_id", "face", "length_mm", "z", "axis"),
     "supports": ("dia_mm",),
     "clamps": ("toggle_style", "face", "side"),
 }
@@ -1021,17 +1160,38 @@ async def ask_scheme(api_key: str, base_url: str, content: List[Dict[str, Any]],
     return clean_blanks(data), info
 
 
+MAX_REFERENCES = 4
+
+
+def _attach(content: List[Dict[str, Any]], data: str, mime: str):
+    b64 = (data or "").split(",")[-1]
+    if not b64:
+        return
+    mt = mime or "image/png"
+    if mt == "application/pdf":
+        content.append({"type": "document", "source": {"type": "base64", "media_type": mt, "data": b64}})
+    else:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": mt, "data": b64}})
+
+
 def design_content(inp: Dict[str, Any], feat: Dict[str, Any], machine: Optional[Dict[str, Any]],
-                   part_views: List[str], drawing: Optional[Dict[str, str]]) -> List[Dict[str, Any]]:
+                   part_views: List[str], drawing: Optional[Dict[str, str]],
+                   references: Optional[List[Dict[str, str]]] = None) -> List[Dict[str, Any]]:
     op = (inp.get("operation") or "").lower()
     content: List[Dict[str, Any]] = []
+    refs = [r for r in (references or []) if r.get("data")][:MAX_REFERENCES]
+    for r in refs:
+        _attach(content, r["data"], r.get("mime") or "image/png")
+    if refs:
+        notes = [f"- reference {i + 1}: {r['note'][:200]}" for i, r in enumerate(refs) if (r.get("note") or "").strip()]
+        content.append({"type": "text", "text": (
+            f"The {len(refs)} attachment(s) above are Denplex's own fixtures or concept sketches for similar parts. "
+            "Use the SAME concept: the same kind of base, supports, locating and holding, the same build style and "
+            "the same made parts. Change only what this part needs (sizes, positions, number of tubes or slots, "
+            "heights). Do not invent a new concept unless the reference cannot hold this part; if so, say why in "
+            "the notes." + ("\n" + "\n".join(notes) if notes else ""))})
     if drawing and drawing.get("data"):
-        mt = drawing.get("mime") or "image/png"
-        b64 = drawing["data"].split(",")[-1]
-        if mt == "application/pdf":
-            content.append({"type": "document", "source": {"type": "base64", "media_type": mt, "data": b64}})
-        else:
-            content.append({"type": "image", "source": {"type": "base64", "media_type": mt, "data": b64}})
+        _attach(content, drawing["data"], drawing.get("mime") or "image/png")
     for v in (part_views or [])[:3]:
         content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": v}})
     content.append({"type": "text", "text": "\n\n".join([
@@ -1039,7 +1199,8 @@ def design_content(inp: Dict[str, Any], feat: Dict[str, Any], machine: Optional[
         "THE JOB\n" + job_text(inp, machine),
         "THE PART (oriented on its datums)\n" + features_text(feat, inp),
         ("The pictures are renders of the oriented part (iso, top, right)." if part_views else "")
-        + (" The first attachment is the customer's drawing: use it for tolerances and finished holes." if drawing else ""),
+        + (" The attachment just before these renders is the customer's drawing: use it for tolerances and "
+           "finished holes." if drawing else ""),
         "Design the fixture now. Return the scheme as JSON.",
     ])})
     return content
@@ -1114,14 +1275,14 @@ def ai_cost_inr(usd: float, rate: float) -> float:
     return round((usd or 0) * (rate or 88.0), 1)
 
 
-def estimate_first_run_inr(rate: float, has_drawing: bool, n_views: int) -> Dict[str, float]:
+def estimate_first_run_inr(rate: float, has_drawing: bool, n_views: int, n_refs: int = 0) -> Dict[str, float]:
     """A rough figure shown before the first run, so nobody is surprised.
 
     Typical sizes: about 9k tokens of rules and part data, about 1.6k per picture, a drawing page
     about 3k; the answer with its reasoning runs 8-14k tokens. A fix round sends no pictures.
     """
     p_in, p_out = PRICE_PER_MTOK.get(FIXTURE_MODEL, (4.0, 20.0))
-    tin = 9000 + 1600 * n_views + (3000 if has_drawing else 0)
+    tin = 9000 + 1600 * (n_views + n_refs) + (3000 if has_drawing else 0)
     first = (tin * p_in + 11000 * p_out) / 1e6
     fix = ((9000) * p_in + 8000 * p_out) / 1e6
     return {"first_inr": round(first * rate, 0), "fix_or_revision_inr": round(fix * rate, 0),

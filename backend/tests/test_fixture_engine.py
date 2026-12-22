@@ -141,10 +141,20 @@ def test_push_cylinder_needs_an_opposite_stop():
 
 def test_readiness_blocks_until_the_design_inputs_are_given():
     r = fe.readiness({}, FEAT)
-    assert not r["ready"] and len(r["missing"]) >= 5
+    assert not r["ready"] and len(r["missing"]) >= 4
     assert fe.readiness(INP, FEAT)["ready"]
     no_machined = dict(INP, machined_faces=[], machined_holes=[])
     assert not fe.readiness(no_machined, FEAT)["ready"]
+    # a few words instead of ticks are enough
+    assert fe.readiness(dict(no_machined, machined_text="face mill the top"), FEAT)["ready"]
+
+
+def test_machine_and_datums_are_optional():
+    loose = dict(INP, machine_id="", datums={})
+    feat = dict(FEAT, suggested_datums={"a": "F1", "b": "F5", "c": None})
+    r = fe.readiness(loose, feat)
+    assert r["ready"], r
+    assert any("No machine chosen" in w for w in r["warnings"])
 
 
 def test_cutting_force_is_plausible_for_face_milling_cast_iron():
@@ -309,3 +319,57 @@ def test_blank_placeholders_become_none():
     assert l["x"] == 0 and l["dia_mm"] is None and l["hole_id"] is None and l["face"] is None
     assert s["clamps"][0]["face"] is None and s["clamps"][0]["x"] == 0
     assert s["cutting"]["teeth"] is None and s["cutting"]["main_force_direction"] is None
+
+
+def test_rates_materials_and_percentages_price_the_fixture():
+    settings = {"materials": [{"name": "MS", "density": 7.85, "rate_per_kg_inr": 80},
+                              {"name": "EN8", "density": 7.85, "rate_per_kg_inr": 95},
+                              {"name": "SS", "density": 7.9, "rate_per_kg_inr": 250}],
+                "drilling_rate_inr": 400, "lathe_rate_inr": 500,
+                "design_pct": 10, "development_assembly_pct": 5, "transport_pct": 2}
+    s, _ = run(_with_types("strap_clamp"), inp=MANUAL)
+    bom = fe.bom_and_cost(s, MANUAL, BUILD, fe.default_parts(), settings, 900.0)
+    by = {l["key"]: l for l in bom["lines"]}
+    assert by["plate_material"]["amount_inr"] > 0 and by["drilling"]["amount_inr"] > 0
+    made = [l for l in bom["lines"] if l.get("made")]
+    assert made and all(l["amount_inr"] for l in made)
+    assert by["design_pct"]["amount_inr"] > by["transport_pct"]["amount_inr"] > 0
+
+
+def test_material_rate_matches_names_and_aliases():
+    st = {"materials": fe.default_materials(), "plate_rate_per_kg_inr": 75}
+    for m in st["materials"]:
+        m["rate_per_kg_inr"] = 1 + len(m["name"])
+    assert fe.material_rate(st, "Al 6061")[1] == 2.7
+    assert fe.material_rate(st, "EN8 (080M40), normalised")[0] == 1 + len("EN8")
+    assert fe.material_rate(st, "Delrin")[1] == 1.41
+    st["materials"][0]["rate_per_kg_inr"] = 0
+    assert fe.material_rate(st, "MS")[0] == 75          # falls back to the older plate rate
+
+
+BRAZE_INP = {"part_name": "D-header", "material": "Copper", "operation": "brazing", "clamping": "manual",
+             "batch_qty": 8, "datums": {"a": "F1", "b": "F5"}}
+
+
+def test_brazing_scheme_with_cradles_and_comb_bar_passes_without_clamps():
+    s = copy.deepcopy(GOOD)
+    s["clamps"] = []
+    s["plate"] = {"material": "MS", "thickness_mm": 16, "lightening_cutouts": True, "tag_plate": True}
+    s["locators"] = [
+        {"id": "P1", "datum": "A", "type": "cradle_post", "x": 40, "y": 84, "dia_mm": 16, "hole_id": None,
+         "face": None, "length_mm": None, "z": 30, "axis": "x", "slots": [], "floating": False, "reason": ""},
+        {"id": "P2", "datum": "A", "type": "cradle_post", "x": 170, "y": 84, "dia_mm": 16, "hole_id": None,
+         "face": None, "length_mm": None, "z": 30, "axis": "x", "slots": [], "floating": True, "reason": ""},
+        {"id": "K1", "datum": "B", "type": "comb_bar", "x": 107, "y": 84, "dia_mm": 16, "hole_id": None,
+         "face": None, "length_mm": 200, "z": 60, "axis": "y", "slots": [-60, -20, 20, 60], "floating": True,
+         "reason": ""},
+    ]
+    s2, out = run(s, inp=BRAZE_INP, machine=None)
+    assert not errors(out), errors(out)
+    assert out["clamping"]["required_n"] == 0
+    bom = fe.bom_and_cost(s2, BRAZE_INP, BUILD, fe.default_parts(), {}, 900.0)
+    names = " ".join(m["name"] for m in bom["made_parts"])
+    assert "Cradle post" in names and "Comb bar" in names and "Pillar" in names and "tag" in names
+    spec = fe.build_spec(s2, (214, 168, 92))
+    k = next(e for e in spec["elements"] if e["type"] == "comb_bar")
+    assert k["slots"] == [-60, -20, 20, 60] and spec["plate"]["lightening_cutouts"]

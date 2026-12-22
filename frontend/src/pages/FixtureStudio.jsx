@@ -15,7 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PageHeader, Card, Th, Td, Empty, fmtDate } from "@/components/erp/Primitives";
-import { AlertTriangle, CheckCircle2, CircleDashed, Download, Loader2, Plus, Rotate3d, Settings2, Sparkles, Upload, Wrench, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Download, ImagePlus, Loader2, Plus, Rotate3d, Settings2, Sparkles, Trash2, Upload, Wrench, XCircle } from "lucide-react";
 import { toast } from "sonner";
 
 const O3DV_SRC = "https://cdn.jsdelivr.net/npm/online-3d-viewer@0.18.0/build/engine/o3dv.min.js";
@@ -23,7 +23,8 @@ const OPS = [["milling", "VMC milling"], ["drilling", "Drilling"], ["turning", "
   ["welding", "Welding"], ["brazing", "Brazing"], ["assembly", "Assembly"], ["inspection", "Inspection"], ["leak_test", "Leak test"]];
 const MACHINING = new Set(["milling", "drilling", "turning", "grinding"]);
 const CLAMPING = [["manual", "Manual"], ["hydraulic", "Hydraulic"], ["pneumatic", "Pneumatic"]];
-const LOC_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block"];
+const LOC_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block", "cradle_post", "comb_bar"];
+const MAX_REFS = 4;
 const SUP_TYPES = ["work_support", "adjustable_screw", "spring_support"];
 const CLAMP_TYPES = ["swing_clamp", "strap_clamp", "screw_clamp", "cam_clamp", "wedge_clamp", "toggle_clamp", "push_cylinder"];
 const MAKE_OR_BUY = [["made", "Make in-house"], ["bought", "Bought toggle clamps"], ["either", "Either, AI picks"]];
@@ -115,6 +116,28 @@ function ConceptList({ onNew, onOpen, onSettings }) {
 
 // ------------------------------------------------------------------ new concept
 
+function faceSummary(feat, d) {
+  const fm = Object.fromEntries((feat?.faces || []).map((x) => [x.id, x]));
+  const word = { "faces down": "bottom", "faces up": "top", "faces +X": "right", "faces -X": "left", "faces +Y": "back", "faces -Y": "front", angled: "angled" };
+  const desc = (id) => { const x = fm[id]; return x ? `${word[x.label] || x.label} face, ${x.id} (${x.extent.filter((v) => v > 0).join(" × ")} mm)` : ""; };
+  if (!d?.a) return "The AI will choose the faces when it designs. You can correct them afterwards.";
+  let t = `Sits on the ${desc(d.a)}`;
+  if (d.b) t += `, pushed against the ${desc(d.b)}`;
+  return t + ". This is the ERP's first pick; the AI checks it against the part.";
+}
+
+function RefThumb({ id, mime }) {
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    if (mime === "application/pdf") return;
+    let live = true;
+    api.get(`/fixture/v2/references/${id}/file`, { silent: true }).then((r) => { if (live) setSrc(`data:${r.data.mime};base64,${r.data.data}`); }).catch(() => {});
+    return () => { live = false; };
+  }, [id, mime]);
+  if (mime === "application/pdf") return <div className="h-10 w-10 shrink-0 grid place-items-center rounded border border-slate-200 text-[10px] text-slate-500">PDF</div>;
+  return src ? <img src={src} alt="" className="h-10 w-10 shrink-0 object-cover rounded border border-slate-200" /> : <div className="h-10 w-10 shrink-0 rounded bg-slate-100" />;
+}
+
 function NewConcept({ onBack, onStarted, onSettings }) {
   const [machines, setMachines] = useState([]);
   const [settings, setSettings] = useState(null);
@@ -126,6 +149,10 @@ function NewConcept({ onBack, onStarted, onSettings }) {
   const [reading, setReading] = useState(false);
   const [ready, setReady] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [facesOpen, setFacesOpen] = useState(false);
+  const [refs, setRefs] = useState([]);            // this part's own concept or reference photos
+  const [library, setLibrary] = useState([]);      // saved Denplex references for the chosen operation
+  const [refIds, setRefIds] = useState([]);
   const [f, setF] = useState({
     part_name: "", customer: "", material: "", operation: "milling", machine_id: "", clamping: "hydraulic",
     pressure_bar: "", batch_qty: "", stations: "", part_tol_mm: "", tool_dia_mm: "", ap_mm: "",
@@ -139,6 +166,10 @@ function NewConcept({ onBack, onStarted, onSettings }) {
     api.get("/machines").then((r) => setMachines((Array.isArray(r.data) ? r.data : []).filter((m) => m.is_active !== false))).catch(() => {});
     api.get("/fixture/v2/settings").then((r) => setSettings(r.data)).catch(() => {});
   }, []);
+  useEffect(() => {
+    setRefIds([]);
+    api.get(`/fixture/v2/references?operation=${f.operation}`).then((r) => setLibrary(Array.isArray(r.data) ? r.data : [])).catch(() => setLibrary([]));
+  }, [f.operation]);
   useEffect(() => {
     if (!settings) return;
     setF((p) => (p.pressure_bar ? p : { ...p, pressure_bar: p.clamping === "pneumatic" ? settings.pneumatic_bar : settings.hydraulic_bar }));
@@ -170,10 +201,33 @@ function NewConcept({ onBack, onStarted, onSettings }) {
     setDrawing({ b64: await fileToB64(file), mime: file.type || "application/pdf", name: file.name });
   };
 
+  const onRefs = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    const room = MAX_REFS - refs.length - refIds.length;
+    if (files.length > room) toast.error(`Up to ${MAX_REFS} photos per concept; ${room > 0 ? `${room} more fit` : "remove one first"}.`);
+    const add = [];
+    for (const file of files.slice(0, Math.max(room, 0))) {
+      if (file.size > 4 * 1024 * 1024) { toast.error(`${file.name} is over 4 MB. Send a smaller photo.`); continue; }
+      add.push({ data: await fileToB64(file), mime: file.type || "image/jpeg", name: file.name, note: "" });
+    }
+    setRefs((p) => [...p, ...add]);
+  };
+  const saveRefToLibrary = async (i) => {
+    const r = refs[i];
+    try {
+      const res = await api.post("/fixture/v2/references", { operation: f.operation, title: f.part_name || r.name, note: r.note, data: r.data, mime: r.mime, name: r.name });
+      setLibrary((p) => [res.data, ...p]);
+      toast.success("Saved. It will be offered for the next " + nice(f.operation) + " fixture.");
+    } catch (err) { toast.error(err?.response?.data?.detail || "Could not save (managers and admins only)."); }
+  };
+  const toggleLib = (id) => setRefIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : (p.length + refs.length < MAX_REFS ? [...p, id] : (toast.error(`Up to ${MAX_REFS} photos per concept.`), p))));
+
   const inputs = useMemo(() => ({ ...f, has_drawing: !!drawing.b64, part_file_name: stepName,
+    reference_ids: refIds, reference_count: refs.length + refIds.length,
     batch_qty: f.batch_qty === "" ? null : Number(f.batch_qty), pressure_bar: f.clamping === "manual" ? null : Number(f.pressure_bar) || null,
     stations: f.stations === "" ? null : Number(f.stations), part_tol_mm: f.part_tol_mm === "" ? null : Number(f.part_tol_mm),
-    tool_dia_mm: f.tool_dia_mm === "" ? null : Number(f.tool_dia_mm), ap_mm: f.ap_mm === "" ? null : Number(f.ap_mm) }), [f, drawing.b64, stepName]);
+    tool_dia_mm: f.tool_dia_mm === "" ? null : Number(f.tool_dia_mm), ap_mm: f.ap_mm === "" ? null : Number(f.ap_mm) }), [f, drawing.b64, stepName, refIds, refs.length]);
 
   // Readiness is checked on the server's rules as the form changes, so the button only lights up
   // when the AI has everything it needs.
@@ -196,7 +250,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
     setBusy(true);
     try {
       const r = await api.post("/fixture/v2/generate", { inputs: { ...inputs, features: feat }, step_base64: stepB64,
-        drawing_base64: drawing.b64, drawing_mime: drawing.mime });
+        drawing_base64: drawing.b64, drawing_mime: drawing.mime, references: refs });
       toast.success("Designing. This takes one to three minutes.");
       onStarted(r.data.id);
     } catch (err) {
@@ -205,7 +259,6 @@ function NewConcept({ onBack, onStarted, onSettings }) {
     setBusy(false);
   };
 
-  const machining = MACHINING.has(f.operation);
   return (
     <>
       <PageHeader overline={<button className="hover:underline" onClick={onBack}>AI fixture concepts</button>} title="New fixture concept"
@@ -248,8 +301,15 @@ function NewConcept({ onBack, onStarted, onSettings }) {
             )}
             {feat && (
               <>
-                <h3 className="text-sm font-semibold mt-4 mb-1">Faces</h3>
-                <p className="text-xs text-slate-500 mb-2">A is the face it sits on, B the face it is pushed against, C the third. Tick what gets machined in this setup. The ERP's first guess is filled in.</p>
+                <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm">
+                  <div className="font-medium text-slate-800">How the AI will hold it</div>
+                  <div className="text-slate-700 mt-0.5">{faceSummary(feat, f.datums)}</div>
+                  <button type="button" onClick={() => setFacesOpen((v) => !v)} className="mt-1.5 inline-flex items-center gap-1 text-[13px] text-red-700 hover:underline" data-testid="fx-faces-toggle">
+                    {facesOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />} Change the faces (optional)
+                  </button>
+                </div>
+                {facesOpen && (<>
+                <p className="text-xs text-slate-500 mt-3 mb-2">A is the face it sits on, B the face it is pushed against, C the third. Tick a face only if it gets machined in this setup. You can leave all of this as it is.</p>
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm min-w-[560px]">
                     <thead><tr><Th>Face</Th><Th>Faces</Th><Th>Size (mm)</Th><Th className="text-center">A</Th><Th className="text-center">B</Th><Th className="text-center">C</Th><Th className="text-center">Machined</Th></tr></thead>
@@ -290,8 +350,48 @@ function NewConcept({ onBack, onStarted, onSettings }) {
                     <p className="text-xs text-slate-500 mt-2">Unticked holes are treated as finished before this setup, so pins may go in them.</p>
                   </>
                 )}
+                </>)}
               </>
             )}
+          </Card>
+
+          <Card className="p-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="text-[17px] font-semibold">Concept and reference photos</h2>
+              <span className="text-xs text-slate-500">Optional · up to {MAX_REFS}</span>
+            </div>
+            <p className="text-sm text-slate-600 mt-1">Add a photo or sketch of a fixture you already make for parts like this. The AI keeps the same concept and changes only what this part needs.</p>
+            {library.length > 0 && (
+              <div className="mt-3">
+                <div className="text-[13px] font-medium text-slate-600 mb-1.5">Saved {nice(f.operation)} references</div>
+                <div className="flex flex-wrap gap-2">
+                  {library.map((r) => (
+                    <button key={r.id} type="button" onClick={() => toggleLib(r.id)} aria-pressed={refIds.includes(r.id)}
+                      className={`flex items-center gap-2 h-auto min-h-11 px-2.5 py-1.5 rounded-md border text-left text-sm ${refIds.includes(r.id) ? "border-red-600 bg-red-50 text-red-900" : "border-slate-300 bg-white hover:bg-slate-50"}`}>
+                      <RefThumb id={r.id} mime={r.mime} />
+                      <span className="max-w-[180px]"><span className="font-medium block truncate">{r.title}</span>{r.note && <span className="text-xs text-slate-500 block truncate">{r.note}</span>}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {refs.length > 0 && (
+              <div className="mt-3 flex flex-col gap-2">
+                {refs.map((r, i) => (
+                  <div key={i} className="flex items-center gap-3">
+                    {r.mime === "application/pdf" ? <div className="h-14 w-14 grid place-items-center rounded border border-slate-200 text-xs text-slate-500">PDF</div>
+                      : <img src={r.data} alt={r.name} className="h-14 w-14 object-cover rounded border border-slate-200" />}
+                    <Input value={r.note} onChange={(e) => setRefs((p) => p.map((x, j) => (j === i ? { ...x, note: e.target.value } : x)))} placeholder="What to copy, e.g. same posts and comb bar" className="flex-1" />
+                    <Button type="button" variant="outline" className="h-11" onClick={() => saveRefToLibrary(i)} title="Keep it for the next fixture of this kind">Save for next time</Button>
+                    <Button type="button" variant="ghost" className="h-11 w-11 p-0" aria-label={`Remove ${r.name}`} onClick={() => setRefs((p) => p.filter((_, j) => j !== i))}><Trash2 className="h-4 w-4" /></Button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <label className="mt-3 flex items-center gap-2 h-11 px-3 border border-dashed border-slate-300 rounded-md cursor-pointer hover:bg-slate-50 text-sm w-fit">
+              <ImagePlus className="h-4 w-4" /><span>Add photos or sketches</span>
+              <input type="file" accept="image/*,.pdf" multiple className="sr-only" onChange={onRefs} data-testid="fx-refs" />
+            </label>
           </Card>
         </div>
 
@@ -303,9 +403,9 @@ function NewConcept({ onBack, onStarted, onSettings }) {
           </div>
           <Field label="Material"><Input value={f.material} onChange={(e) => set("material", e.target.value)} placeholder="EN8, SS304, FG260, Al 6061…" /></Field>
           <Field label="Operation"><Pills options={OPS} value={f.operation} onChange={(v) => set("operation", v)} testid="fx-op" /></Field>
-          <Field label="Machine (from the Machines list)">
+          <Field label="Machine (optional)" hint={f.machine_id ? "" : "Left blank, the AI keeps the fixture to a typical VMC table, so it also suits outside work."}>
             <select value={f.machine_id} onChange={(e) => set("machine_id", e.target.value)} className="w-full h-11 text-[15px] border border-slate-300 rounded-md px-2 bg-white">
-              <option value="">{machining ? "Choose a machine" : "Not needed"}</option>
+              <option value="">AI decides</option>
               {machines.map((m) => <option key={m.id || m._id} value={m.id || m._id}>{m.name}{m.travel_x_mm ? ` · ${m.travel_x_mm} × ${m.travel_y_mm}` : ""}{m.rotary_table_model ? ` · ${m.rotary_table_model}` : ""}</option>)}
             </select>
           </Field>
@@ -324,7 +424,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
           </div>
           {f.clamping !== "manual" && <Field label="Parts per load"><Input type="number" value={f.stations} onChange={(e) => set("stations", e.target.value)} placeholder="AI decides" /></Field>}
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={f.part_flexible} onChange={(e) => set("part_flexible", e.target.checked)} className="h-4 w-4 accent-red-600" /> Thin-walled or flexible part</label>
-          <Field label="What is machined or done in this setup"><Textarea rows={2} value={f.machined_text} onChange={(e) => set("machined_text", e.target.value)} placeholder="Face mill the top, bore Ø62 H7" /></Field>
+          <Field label="What is machined or done in this setup"><Textarea rows={2} value={f.machined_text} onChange={(e) => set("machined_text", e.target.value)} placeholder={MACHINING.has(f.operation) ? "Face mill the top, bore Ø62 H7" : "Braze the four tube joints at the header"} /></Field>
           <Field label="Notes for the designer"><Textarea rows={2} value={f.notes} onChange={(e) => set("notes", e.target.value)} /></Field>
 
           <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm">
@@ -338,7 +438,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
           <Button onClick={generate} disabled={!ready?.ready || busy} className="h-12 bg-red-600 hover:bg-red-700 text-[15px]" data-testid="fx-generate">
             {busy ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Sparkles className="h-4 w-4 mr-1" />} Generate concept
           </Button>
-          <button type="button" onClick={onSettings} className="text-xs text-slate-500 underline text-left">Parts list, prices and pressures</button>
+          <button type="button" onClick={onSettings} className="text-xs text-slate-500 underline text-left">Rates, materials and parts prices</button>
         </Card>
       </div>
     </>
@@ -457,6 +557,14 @@ function ModelTab({ c }) {
         <p className="text-xs text-slate-500 mt-1">Drag to rotate, scroll to zoom. Red: clamps. Dark: locators. Blue: your part, from its STEP file.</p>
       </div>
       <div className="flex-[1_1_300px] min-w-0 flex flex-col gap-3">
+        {(c.inputs?.datums_suggested || !c.inputs?.machine_id || c.inputs?.reference_count > 0) && (
+          <Card className="p-4 text-sm flex flex-col gap-1">
+            <div className="font-semibold">What the AI chose for you</div>
+            {c.inputs?.datums_suggested && <div>Faces: {faceSummary(c.features, c.inputs?.datums).replace(" This is the ERP's first pick; the AI checks it against the part.", "")} If that is wrong, say so under Review and revise.</div>}
+            {!c.inputs?.machine_id && <div>Machine: none chosen, so the plate is kept to a typical VMC table.</div>}
+            {c.inputs?.reference_count > 0 && <div>Followed {c.inputs.reference_count} reference photo{c.inputs.reference_count > 1 ? "s" : ""}.</div>}
+          </Card>
+        )}
         {c.build?.plate && (
           <Card className="p-4 text-sm">
             <div className="font-semibold mb-1">Size</div>
@@ -613,7 +721,7 @@ function BomTab({ c }) {
           <p className="text-xs text-slate-500 px-4 pb-3">Each part's STEP is in Made parts (STEP) at the top, for its drawing. Sizes come from the clamping force and a bending check; see Checks.</p>
         </Card>)}
       {!!b.unpriced?.length && <p className="text-sm text-amber-800">{b.unpriced.length} lines have no price yet. Fill them once in Parts and prices on the concepts list; every concept after that is priced.</p>}
-      <p className="text-xs text-slate-500">Machining hours are a rule of thumb (2 h plus 15 min per mounted element), at the chosen machine's hourly rate. Lead time is the longest bought-out item plus machining and 3 days for assembly.</p>
+      <p className="text-xs text-slate-500">Plate machining is a rule of thumb (1.5 h plus about 10 min per mounted element) at the machine's rate, drilling at the drilling rate, made parts by weight and hours. Design, development and transport are added as the percentages in Rates. Lead time is the longest bought-out item plus machining and 3 days for assembly.</p>
     </div>
   );
 }
@@ -681,43 +789,142 @@ function ReviewTab({ c, onChanged, reload }) {
 function PartsDialog({ open, onOpenChange }) {
   const [s, setS] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState("rates");
   useEffect(() => { if (open) api.get("/fixture/v2/settings").then((r) => setS(r.data)).catch(() => {}); }, [open]);
   const upd = (i, k, v) => setS((p) => { const parts = [...p.parts]; parts[i] = { ...parts[i], [k]: v }; return { ...p, parts }; });
+  const updM = (i, k, v) => setS((p) => { const materials = [...p.materials]; materials[i] = { ...materials[i], [k]: v }; return { ...p, materials }; });
   const save = async () => {
     setBusy(true);
     try { const r = await api.put("/fixture/v2/settings", s); setS(r.data); toast.success("Saved."); onOpenChange(false); }
     catch (err) { toast.error(err?.response?.data?.detail || "Could not save (managers and admins only)."); }
     setBusy(false);
   };
+  const num = (k, label, hint) => <Field label={label} hint={hint}><Input type="number" value={s[k] ?? ""} onChange={(e) => setS({ ...s, [k]: e.target.value })} /></Field>;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
-        <DialogHeader><DialogTitle>Fixture parts and prices</DialogTitle></DialogHeader>
+        <DialogHeader><DialogTitle>Rates, materials and parts</DialogTitle></DialogHeader>
+        <p className="text-sm text-slate-600 -mt-1">Used only to price the fixture. The AI designs without them, so fill them in when you have time.</p>
         {!s ? <Loader2 className="h-4 w-4 animate-spin" /> : (
-          <>
-            <div className="grid sm:grid-cols-3 gap-3">
-              <Field label="Hydraulic pressure (bar)"><Input type="number" value={s.hydraulic_bar} onChange={(e) => setS({ ...s, hydraulic_bar: e.target.value })} /></Field>
-              <Field label="Pneumatic pressure (bar)"><Input type="number" value={s.pneumatic_bar} onChange={(e) => setS({ ...s, pneumatic_bar: e.target.value })} /></Field>
-              <Field label="Plate steel (₹ per kg)"><Input type="number" value={s.plate_rate_per_kg_inr} onChange={(e) => setS({ ...s, plate_rate_per_kg_inr: e.target.value })} /></Field>
-              <Field label="EN8 for made parts (₹ per kg)"><Input type="number" value={s.steel_rate_per_kg_inr} onChange={(e) => setS({ ...s, steel_rate_per_kg_inr: e.target.value })} placeholder="same as plate" /></Field>
-              <Field label="Machining rate if the machine has none (₹/h)"><Input type="number" value={s.machine_rate_inr} onChange={(e) => setS({ ...s, machine_rate_inr: e.target.value })} /></Field>
-              <Field label="US dollar in rupees (AI cost)"><Input type="number" value={s.usd_inr} onChange={(e) => setS({ ...s, usd_inr: e.target.value })} /></Field>
-            </div>
-            <div className="overflow-x-auto mt-3">
-              <table className="w-full text-sm min-w-[520px]">
-                <thead><tr><Th>Item</Th><Th className="text-right">Price each (₹)</Th><Th className="text-right">Lead days</Th></tr></thead>
-                <tbody>{s.parts.map((p, i) => (
-                  <tr key={p.key}><Td>{p.name}</Td>
-                    <Td className="text-right"><input className="h-9 w-28 border border-slate-300 rounded px-2 text-right" type="number" value={p.unit_price_inr || ""} onChange={(e) => upd(i, "unit_price_inr", e.target.value)} /></Td>
-                    <Td className="text-right"><input className="h-9 w-20 border border-slate-300 rounded px-2 text-right" type="number" value={p.lead_days || ""} onChange={(e) => upd(i, "lead_days", e.target.value)} /></Td></tr>))}
-                </tbody>
-              </table>
-            </div>
-            <p className="text-xs text-slate-500">One price per kind for now (for example your usual Ø40 swing clamp). Sizes show on each concept's parts list.</p>
-            <div className="flex justify-end gap-2 mt-2"><Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button onClick={save} disabled={busy} className="bg-red-600 hover:bg-red-700">Save</Button></div>
-          </>
+          <Tabs value={tab} onValueChange={setTab}>
+            <TabsList className="flex-wrap h-auto">
+              <TabsTrigger value="rates">Rates</TabsTrigger>
+              <TabsTrigger value="materials">Raw material</TabsTrigger>
+              <TabsTrigger value="parts">Bought parts</TabsTrigger>
+              <TabsTrigger value="refs">Reference photos</TabsTrigger>
+            </TabsList>
+            <TabsContent value="rates" className="mt-3">
+              <h3 className="text-sm font-semibold mb-2">Per hour (₹)</h3>
+              <div className="grid sm:grid-cols-3 gap-3">
+                {num("machine_rate_inr", "Machining (VMC)", "Used when the machine has no rate of its own.")}
+                {num("lathe_rate_inr", "Lathe")}
+                {num("drilling_rate_inr", "Drilling")}
+              </div>
+              <h3 className="text-sm font-semibold mt-4 mb-2">Added on top (% of parts and machining)</h3>
+              <div className="grid sm:grid-cols-3 gap-3">
+                {num("design_pct", "Design %")}
+                {num("development_assembly_pct", "Development and assembly %")}
+                {num("transport_pct", "Transport %")}
+              </div>
+              <h3 className="text-sm font-semibold mt-4 mb-2">Other</h3>
+              <div className="grid sm:grid-cols-3 gap-3">
+                {num("hydraulic_bar", "Hydraulic pressure (bar)")}
+                {num("pneumatic_bar", "Pneumatic pressure (bar)")}
+                {num("usd_inr", "US dollar in rupees", "For the AI's cost.")}
+              </div>
+            </TabsContent>
+            <TabsContent value="materials" className="mt-3">
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm min-w-[480px]">
+                  <thead><tr><Th>Material</Th><Th className="text-right">Density (g/cc)</Th><Th className="text-right">Rate (₹ per kg)</Th><Th /></tr></thead>
+                  <tbody>{s.materials.map((m, i) => (
+                    <tr key={i}>
+                      <Td><input className="h-9 w-full min-w-[140px] border border-slate-300 rounded px-2" value={m.name} onChange={(e) => updM(i, "name", e.target.value)} aria-label="Material name" /></Td>
+                      <Td className="text-right"><input className="h-9 w-24 border border-slate-300 rounded px-2 text-right" type="number" step="0.01" value={m.density} onChange={(e) => updM(i, "density", e.target.value)} aria-label={`${m.name} density`} /></Td>
+                      <Td className="text-right"><input className="h-9 w-28 border border-slate-300 rounded px-2 text-right" type="number" value={m.rate_per_kg_inr || ""} onChange={(e) => updM(i, "rate_per_kg_inr", e.target.value)} aria-label={`${m.name} rate per kg`} /></Td>
+                      <Td className="text-right"><button type="button" className="h-9 w-9 grid place-items-center text-slate-500 hover:text-red-700" aria-label={`Remove ${m.name}`} onClick={() => setS({ ...s, materials: s.materials.filter((_, j) => j !== i) })}><Trash2 className="h-4 w-4" /></button></Td>
+                    </tr>))}
+                  </tbody>
+                </table>
+              </div>
+              <Button type="button" variant="outline" className="mt-2" onClick={() => setS({ ...s, materials: [...s.materials, { name: "", density: 7.85, rate_per_kg_inr: 0 }] })}><Plus className="h-4 w-4 mr-1" /> Add a material</Button>
+              <p className="text-xs text-slate-500 mt-2">The plate and each made part are priced by weight at these rates. A removed standard material comes back with no rate.</p>
+            </TabsContent>
+            <TabsContent value="parts" className="mt-3">
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm min-w-[520px]">
+                  <thead><tr><Th>Item</Th><Th className="text-right">Price each (₹)</Th><Th className="text-right">Lead days</Th></tr></thead>
+                  <tbody>{s.parts.map((p, i) => (
+                    <tr key={p.key}><Td>{p.name}</Td>
+                      <Td className="text-right"><input className="h-9 w-28 border border-slate-300 rounded px-2 text-right" type="number" value={p.unit_price_inr || ""} onChange={(e) => upd(i, "unit_price_inr", e.target.value)} /></Td>
+                      <Td className="text-right"><input className="h-9 w-20 border border-slate-300 rounded px-2 text-right" type="number" value={p.lead_days || ""} onChange={(e) => upd(i, "lead_days", e.target.value)} /></Td></tr>))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-xs text-slate-500 mt-2">One price per kind for now (for example your usual Ø40 swing clamp). Sizes show on each concept's parts list.</p>
+            </TabsContent>
+            <TabsContent value="refs" className="mt-3"><ReferenceLibrary /></TabsContent>
+            {tab !== "refs" && <div className="flex justify-end gap-2 mt-4"><Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button onClick={save} disabled={busy} className="bg-red-600 hover:bg-red-700">Save</Button></div>}
+          </Tabs>
         )}
       </DialogContent>
     </Dialog>
+  );
+}
+
+function ReferenceLibrary() {
+  const [op, setOp] = useState("brazing");
+  const [rows, setRows] = useState([]);
+  const [draft, setDraft] = useState({ title: "", note: "", data: "", mime: "", name: "" });
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => api.get(`/fixture/v2/references?operation=${op}`).then((r) => setRows(Array.isArray(r.data) ? r.data : [])).catch(() => {}), [op]);
+  useEffect(() => { load(); }, [load]);
+  const pick = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) { toast.error("That file is over 4 MB. Send a smaller photo."); return; }
+    setDraft((d) => ({ ...d, data: "", mime: file.type || "image/jpeg", name: file.name, title: d.title || file.name.replace(/\.[a-z0-9]+$/i, "") }));
+    const data = await fileToB64(file);
+    setDraft((d) => ({ ...d, data }));
+  };
+  const add = async () => {
+    setBusy(true);
+    try { await api.post("/fixture/v2/references", { operation: op, ...draft }); setDraft({ title: "", note: "", data: "", mime: "", name: "" }); load(); toast.success("Saved."); }
+    catch (err) { toast.error(err?.response?.data?.detail || "Could not save (managers and admins only)."); }
+    setBusy(false);
+  };
+  const del = async (r) => {
+    if (!window.confirm(`Delete the reference "${r.title}"? Concepts already made keep their copy.`)) return;
+    try { await api.delete(`/fixture/v2/references/${r.id}`); load(); }
+    catch (err) { toast.error(err?.response?.data?.detail || "Could not delete."); }
+  };
+  return (
+    <div>
+      <p className="text-sm text-slate-600">Photos or sketches of fixtures Denplex already makes. Pick one on a new concept and the AI keeps that concept, changing only what the part needs.</p>
+      <div className="mt-3"><Pills options={OPS} value={op} onChange={setOp} /></div>
+      <div className="mt-3 flex flex-col gap-2">
+        {rows.length === 0 && <div className="text-sm text-slate-500">None saved for {nice(op)} yet.</div>}
+        {rows.map((r) => (
+          <div key={r.id} className="flex items-center gap-3 border border-slate-200 rounded-md p-2">
+            <RefThumb id={r.id} mime={r.mime} />
+            <div className="flex-1 min-w-0"><div className="font-medium truncate">{r.title}</div>{r.note && <div className="text-xs text-slate-500 truncate">{r.note}</div>}</div>
+            <button type="button" className="h-10 w-10 grid place-items-center text-slate-500 hover:text-red-700" aria-label={`Delete ${r.title}`} onClick={() => del(r)}><Trash2 className="h-4 w-4" /></button>
+          </div>
+        ))}
+      </div>
+      <div className="mt-4 rounded-md border border-slate-200 p-3 flex flex-col gap-2">
+        <div className="text-sm font-semibold">Add a {nice(op)} reference</div>
+        <label className="flex items-center gap-2 h-11 px-3 border border-dashed border-slate-300 rounded-md cursor-pointer hover:bg-slate-50 text-sm">
+          <ImagePlus className="h-4 w-4" /><span className="truncate">{draft.name || "Choose a photo, sketch or PDF"}</span>
+          <input type="file" accept="image/*,.pdf" className="sr-only" onChange={pick} />
+        </label>
+        <div className="grid sm:grid-cols-2 gap-2">
+          <Input value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} placeholder="Name, e.g. D-head brazing, 4 pass" />
+          <Input value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} placeholder="What to keep, e.g. cradle posts and comb bar, no clamps" />
+        </div>
+        <Button onClick={add} disabled={busy || !draft.data || !draft.title.trim()} className="self-end bg-red-600 hover:bg-red-700">{busy ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Plus className="h-4 w-4 mr-1" />} Save reference</Button>
+      </div>
+    </div>
   );
 }

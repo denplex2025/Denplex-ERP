@@ -376,6 +376,49 @@ def _vblock(w, d, h, cx, cy, z0, axis="x"):
     return blk.translate((cx, cy, z0))
 
 
+def _cradle_post(dia, axis_z, cx, cy, z0, axis="x"):
+    """A machined post with a U slot on top that a tube rests in. axis_z = tube centre height (absolute)."""
+    import cadquery as cq
+    dia = max(float(dia), 4.0)
+    thick = 20.0                              # along the tube
+    width = dia + 30.0                        # across the tube
+    top = axis_z + dia * 0.15                 # the U walls rise just above the tube centre
+    h = max(top - z0, dia * 0.6 + 8)
+    post = cq.Workplane("XY").box(thick, width, h).translate((0, 0, h / 2))
+    zc = axis_z - z0                          # tube centre in the post's frame
+    slot = (cq.Workplane("YZ").circle(dia / 2 + 0.5).extrude(thick * 2).translate((-thick, 0, zc))
+            .union(cq.Workplane("XY").box(thick * 2, dia + 1.0, h).translate((0, 0, zc + h / 2))))
+    post = post.cut(slot)
+    if axis == "y":
+        post = post.rotate((0, 0, 0), (0, 0, 1), 90)
+    return post.translate((cx, cy, z0))
+
+
+def _comb_bar(length, dia, underside_z, cx, cy, z0, axis="x", slots=None):
+    """A bar across the top on a pillar at each end; open slots from below keep the tubes in line.
+    Returns (bar, [pillar, pillar])."""
+    import cadquery as cq
+    dia = max(float(dia), 4.0)
+    L = max(float(length), dia * 3)
+    bw, bh = max(25.0, dia + 12.0), 20.0
+    bar = cq.Workplane("XY").box(L, bw, bh).translate((0, 0, bh / 2))
+    for off in (slots or []):
+        try:
+            o = float(off)
+        except (TypeError, ValueError):
+            continue
+        if abs(o) > L / 2 - dia / 2:
+            continue
+        bar = bar.cut(cq.Workplane("XY").box(dia + 1.0, bw * 2, dia * 0.7).translate((o, 0, dia * 0.35 - 0.01)))
+    ph = max(underside_z - z0, 10.0)
+    pillars = [cq.Workplane("XY").box(30, 30, ph).translate((sx * (L / 2 + 15), 0, ph / 2)) for sx in (-1, 1)]
+    bar = bar.translate((0, 0, ph))
+    if axis == "y":
+        bar = bar.rotate((0, 0, 0), (0, 0, 1), 90)
+        pillars = [p.rotate((0, 0, 0), (0, 0, 1), 90) for p in pillars]
+    return bar.translate((cx, cy, z0)), [p.translate((cx, cy, z0)) for p in pillars]
+
+
 def _clamp_body_xy(px, py, part_bx, part_by, body_dia, side=None):
     """Where a clamp body stands: just outside the part, on the nearest side (or the side asked)."""
     clear = body_dia / 2 + 12.0
@@ -447,6 +490,18 @@ def build_station(spec: Dict[str, Any], part_shape, ox: float, oy: float):
                 d = float(e.get("width_mm") or 40)
                 h = float(e.get("height_mm") or pad_h + bz / 2)
                 out.append((eid, _vblock(w, d, h, x, y, t, (e.get("axis") or "x").lower()), LOCATOR_COLOR))
+            elif k == "cradle_post":
+                d = float(e.get("dia_mm") or 16)
+                zc = z_part + float(e.get("z") if e.get("z") is not None else d / 2)
+                out.append((eid, _cradle_post(d, zc, x, y, t, (e.get("axis") or "x").lower()), LOCATOR_COLOR))
+            elif k == "comb_bar":
+                d = float(e.get("dia_mm") or 16)
+                zu = z_part + float(e.get("z") if e.get("z") is not None else bz)
+                bar, pillars = _comb_bar(float(e.get("length_mm") or bx), d, zu, x, y, t,
+                                         (e.get("axis") or "x").lower(), e.get("slots") or [])
+                out.append((eid, bar, LOCATOR_COLOR))
+                for i, pl in enumerate(pillars):
+                    out.append((f"{eid}_pillar{i + 1}", pl, PLATE_COLOR))
             elif k in MANUAL_CLAMPS:
                 for sub, wp, col in build_manual_clamp(e, ox, oy, t, z_part, (bx, by, bz)):
                     out.append((f"{eid}_{sub}", wp, col))
@@ -521,6 +576,18 @@ def element_footprint(spec: Dict[str, Any]) -> Tuple[float, float, float, float]
             elif face == "-x": xs.append(-L)
             elif face == "+y": ys.append(by + L)
             else: ys.append(-L)
+        elif k == "cradle_post":
+            half = (float(e.get("dia_mm") or 16) + 30) / 2
+            if (e.get("axis") or "x").lower() == "x":
+                ys += [y - half, y + half]; xs += [x - 10, x + 10]
+            else:
+                xs += [x - half, x + half]; ys += [y - 10, y + 10]
+        elif k == "comb_bar":
+            half = float(e.get("length_mm") or bx) / 2 + 30
+            if (e.get("axis") or "x").lower() == "x":
+                xs += [x - half, x + half]; ys += [y - 15, y + 15]
+            else:
+                ys += [y - half, y + half]; xs += [x - 15, x + 15]
         elif k == "side_stop":
             face = (e.get("face") or "-y").lower()
             if face == "-y": ys.append(-16)
@@ -528,6 +595,32 @@ def element_footprint(spec: Dict[str, Any]) -> Tuple[float, float, float, float]
             elif face == "-x": xs.append(-16)
             else: xs.append(bx + 16)
     return min(xs), min(ys), max(xs), max(ys)
+
+
+def _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts, cell=70.0, web=20.0, edge=30.0):
+    """Through-pockets in the base plate where nothing stands on it: lighter, and heat escapes in brazing."""
+    import cadquery as cq
+    nx = max(1, int((plate_l - 2 * edge) // cell))
+    ny = max(1, int((plate_w - 2 * edge) // cell))
+    cw = (plate_l - 2 * edge) / nx
+    ch = (plate_w - 2 * edge) / ny
+    for i in range(nx):
+        for j in range(ny):
+            x0 = edge + i * cw + web / 2
+            y0 = edge + j * ch + web / 2
+            w, h = cw - web, ch - web
+            if w < 30 or h < 30:
+                continue
+            clash = any(x0 - r <= px <= x0 + w + r and y0 - r <= py <= y0 + h + r for px, py, r in keep_pts)
+            if clash:
+                continue
+            try:
+                cut = (cq.Workplane("XY").rect(w, h).extrude(t + 2).edges("|Z").fillet(min(8.0, w / 4, h / 4))
+                       .translate((x0 + w / 2, y0 + h / 2, -1)))
+                plate = plate.cut(cut)
+            except Exception:
+                continue
+    return plate
 
 
 def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
@@ -546,14 +639,41 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
 
     asm = cq.Assembly(name="fixture")
     plate = cq.Workplane("XY").box(plate_l, plate_w, t).translate((plate_l / 2, plate_w / 2, t / 2))
-    asm.add(plate, name="sub_plate", color=cq.Color(*PLATE_COLOR))
-    solids = [plate]
     offsets = []
+    station_parts = []
+    keep_pts: List[Tuple[float, float, float]] = []      # (x, y, radius) the plate must stay solid around
     for s in range(stations):
         ox = margin - x0 + s * (w_one + gap)
         oy = margin - y0
         offsets.append([_r(ox), _r(oy), _r(t + float(spec.get("pad_height_mm") or 15.0))])
-        for name, wp, col in build_station(spec, part_shape, ox, oy):
+        station_parts.append(build_station(spec, part_shape, ox, oy))
+        for e in spec.get("elements") or []:
+            k = (e.get("type") or "").lower()
+            ex, ey = float(e.get("x") or 0) + ox, float(e.get("y") or 0) + oy
+            r = 30.0
+            if k == "cradle_post":
+                r = (float(e.get("dia_mm") or 16) + 30) / 2 + 12
+            keep_pts.append((ex, ey, r))
+            if k == "comb_bar":
+                half = float(e.get("length_mm") or 0) / 2 + 15
+                if (e.get("axis") or "x").lower() == "x":
+                    keep_pts += [(ex - half, ey, 35.0), (ex + half, ey, 35.0)]
+                else:
+                    keep_pts += [(ex, ey - half, 35.0), (ex, ey + half, 35.0)]
+    pl = spec.get("plate") or {}
+    tag_xy = (margin + 40, min(margin, 25.0) / 2 + 20)
+    if pl.get("tag_plate"):
+        keep_pts.append((tag_xy[0], tag_xy[1], 50.0))
+    if pl.get("lightening_cutouts"):
+        plate = _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts)
+    asm.add(plate, name="sub_plate", color=cq.Color(*PLATE_COLOR))
+    solids = [plate]
+    if pl.get("tag_plate"):
+        tag = cq.Workplane("XY").box(80, 40, 3).translate((tag_xy[0], tag_xy[1], t + 1.5))
+        asm.add(tag, name="tag_plate", color=cq.Color(0.85, 0.85, 0.82))
+        solids.append(tag)
+    for s, parts in enumerate(station_parts):
+        for name, wp, col in parts:
             nm = f"s{s + 1}_{name}"
             asm.add(wp, name=nm, color=cq.Color(*col))
             solids.append(wp)
@@ -587,6 +707,25 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     made_names: List[str] = []
     try:
         solids_made = made_part_solids(spec.get("elements") or [])
+        pad_h = float(spec.get("pad_height_mm") or 15.0)
+        bz = float((spec.get("part_bbox") or [0, 0, 50])[2])
+        for e in spec.get("elements") or []:
+            k = (e.get("type") or "").lower()
+            d = float(e.get("dia_mm") or 16)
+            try:
+                if k == "cradle_post":
+                    zc = pad_h + float(e.get("z") if e.get("z") is not None else d / 2)
+                    solids_made.setdefault(f"cradle_post_D{d:.0f}_h{zc:.0f}", _cradle_post(d, zc, 0, 0, 0))
+                elif k == "comb_bar":
+                    zu = pad_h + float(e.get("z") if e.get("z") is not None else bz)
+                    bar, pillars = _comb_bar(float(e.get("length_mm") or 100), d, zu, 0, 0, 0, "x",
+                                             e.get("slots") or [])
+                    L = float(e.get("length_mm") or 100)
+                    solids_made.setdefault(f"comb_bar_{L:.0f}_{len(e.get('slots') or [])}slots",
+                                           bar.translate((0, 0, -zu)))
+                    solids_made.setdefault(f"pillar_30x30_h{zu:.0f}", pillars[0].translate((L / 2 + 15, 0, 0)))
+            except Exception:
+                continue
         if solids_made:
             import io
             import zipfile
@@ -606,7 +745,8 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     try:
         # Plate dominates the mass; steel 7.85 g/cc unless the plate is aluminium.
         dens = 2.7 if "al" in str(spec.get("plate", {}).get("material") or "").lower()[:3] else 7.85
-        mass_kg = round(plate_l * plate_w * t / 1000.0 * dens / 1000.0 * 1.15, 1)
+        vol = plate.val().Volume() if pl.get("lightening_cutouts") else plate_l * plate_w * t
+        mass_kg = round(vol / 1000.0 * dens / 1000.0 * 1.15, 1)
     except Exception:
         pass
     return {
