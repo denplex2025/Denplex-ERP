@@ -65,7 +65,9 @@ OPERATIONS = ["milling", "drilling", "turning", "grinding", "welding", "brazing"
 MACHINING_OPS = {"milling", "drilling", "turning", "grinding"}
 HEAT_OPS = {"brazing", "welding"}
 CLAMPING_TYPES = ["manual", "hydraulic", "pneumatic"]
-LOCATOR_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block", "cradle_post", "comb_bar"]
+LOCATOR_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block", "cradle_post", "comb_bar",
+                 "finger_plate", "finger_l"]
+LASER_TYPES = ("finger_plate", "finger_l")
 SUPPORT_TYPES = ["work_support", "adjustable_screw", "spring_support"]
 CLAMP_TYPES = ["swing_clamp", "strap_clamp", "toggle_clamp", "screw_clamp", "cam_clamp", "wedge_clamp",
                "push_cylinder"]
@@ -126,7 +128,10 @@ D-header assembly fixture A16387NVUK)
   clamp on or within 15 mm of a joint.
 - Allow thermal expansion: the slots are open (U shaped), so the tubes can slide along their axis.
   Mark cradle_post and comb_bar elements floating=true except the one that fixes the datum end.
-- Keep it light and low-cost: few machined parts, standard fasteners, dowelled posts."""
+- Keep it light and low-cost: few machined parts, standard fasteners, dowelled posts.
+- Denplex's usual way now is laser-cut: a 10 mm MS base with most of it cut away and a separate
+  slotted finger plate (finger_plate) for each place a tube is held, tabbed into the base. For a main
+  pipe with child tubes the ERP lays this out itself; keep finger_plate and finger_l elements as given."""
 
 PACK_ASSEMBLY = """OPERATION PACK: ASSEMBLY FIXTURE
 - Locate every component from the same datums the drawing uses for the assembled dimension.
@@ -354,7 +359,8 @@ def readiness(inp: Dict[str, Any], features: Optional[Dict[str, Any]]) -> Dict[s
     plan = "tube_template" if (t and not (inp.get("datums") or {}).get("a") and not inp.get("use_ai")) else "ai"
     return {"ready": not missing, "missing": missing, "warnings": warnings, "plan": plan,
             "tubes": ({"main_od": t.get("main_od"), "children": len(t.get("children") or []),
-                       "legs": len(t.get("legs") or [])} if t else None)}
+                       "legs": len(t.get("legs") or []),
+                       "angle": tube_angle_choice(t, inp, (features or {}).get("bbox_mm"))} if t else None)}
 
 
 def features_text(feat: Dict[str, Any], inp: Dict[str, Any]) -> str:
@@ -824,8 +830,8 @@ def _passed_rules(r, errors) -> List[Dict[str, Any]]:
 
 # ----------------------------------------------------------------------------- Denplex tube brazing fixture
 
-def tube_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Denplex's standard brazing fixture for one main pipe with child tubes, built without the AI.
+def _top_bar_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Denplex's top-bar brazing fixture for one main pipe with child tubes, built without the AI.
 
     The concept from the D-head fixture (A16387NVUK PR000): the main pipe lies along X with its legs
     side by side at one height, resting in U-slot posts (two on the long leg, one on the short leg's
@@ -902,7 +908,7 @@ def tube_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[st
     y_hi = y_lo + math.ceil((y_hi - y_lo) / 5.0) * 5.0
     n = len(kids)
     return {
-        "fixture_type": "Brazing fixture, Denplex tube style", "stations": 1,
+        "fixture_type": "Brazing fixture, Denplex top-bar style", "stations": 1,
         "summary": (f"Main pipe Ø{od:g} along the plate on {len(locs) - 1} U-slot posts, {n} child tube"
                     f"{'s' if n > 1 else ''} held at their pitch by a slotted top bar on two end plates. No clamps: "
                     "the part sits by its own weight and every joint is open to the torch."),
@@ -923,6 +929,377 @@ def tube_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[st
     }
 
 
+SMALL_ASSEMBLY_MM = 400.0      # longest side; up to this the child tubes lean back 30 deg, bigger ones stand at 90
+PART_ANGLES = ("auto", "30", "90")
+
+
+def tube_angle_choice(tubes: Optional[Dict[str, Any]], inp: Dict[str, Any],
+                      bbox: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """How Denplex sets a brazed tube assembly in its fixture (Neel, Dec 22 2026):
+    - small assemblies (like the L-header): the child tubes lean back 30 deg, so the flux spreads,
+      gravity keeps each child tube seated, and the brazer sees the joints better;
+    - bigger assemblies: the child tubes stand at 90 deg to the base, so every joint is brazed from the top.
+    Returns the target lean from vertical and why."""
+    choice = str(inp.get("part_angle") or "auto").lower()
+    size = max([float((bbox or {}).get(k) or 0) for k in ("x", "y", "z")] or [0.0])
+    if choice == "30":
+        target, why = 30.0, "you chose 30 degrees"
+    elif choice == "90":
+        target, why = 0.0, "you chose 90 degrees (upright)"
+    elif size and size <= SMALL_ASSEMBLY_MM:
+        target, why = 30.0, f"small assembly ({size:.0f} mm, up to {SMALL_ASSEMBLY_MM:.0f} mm)"
+    else:
+        target, why = 0.0, (f"bigger assembly ({size:.0f} mm, over {SMALL_ASSEMBLY_MM:.0f} mm)" if size
+                            else "size not known")
+    return {"lean_deg": target, "choice": choice, "why": why, "size_mm": round(size)}
+
+
+def _rot(v, k, ang):
+    """v turned about unit axis k by ang radians (Rodrigues)."""
+    c, sn = math.cos(ang), math.sin(ang)
+    kx = (k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0])
+    kd = sum(k[i] * v[i] for i in range(3))
+    return tuple(v[i] * c + kx[i] * sn + k[i] * kd * (1 - c) for i in range(3))
+
+
+def _lean_of(d, m, n):
+    """Signed lean of direction d from up n, about the main axis m, positive leaning back (+Y in the
+    fixture, away from the operator). The fixture's front (-Y) is m x n."""
+    front = (m[1] * n[2] - m[2] * n[1], m[2] * n[0] - m[0] * n[2], m[0] * n[1] - m[1] * n[0])
+    dz = sum(d[i] * n[i] for i in range(3))
+    dy = -sum(d[i] * front[i] for i in range(3))
+    return math.degrees(math.atan2(dy, dz))
+
+
+def tube_orient(tubes: Optional[Dict[str, Any]], inp: Dict[str, Any],
+                bbox: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """The turn that lays the part in the fixture: main pipe along X, then turned about it so the child
+    tubes lean back 30 deg (small assemblies) or stand at 90 deg (bigger ones). A part whose tubes are
+    already within 10 deg of that is left as modelled, as the D-head is (its tubes lean about 35 deg)."""
+    choice = tube_angle_choice(tubes, inp, bbox)
+    if not tubes or not tubes.get("orient"):
+        return None, choice
+    m = _u3(tubes.get("axis") or (1, 0, 0))
+    n = _u3(tubes.get("up") or (0, 0, 1))
+    kids = tubes.get("children") or []
+    if not kids:
+        return tubes["orient"], choice
+    dm = _u3([sum(float(c["dir"][i]) for c in kids) for i in range(3)])
+    lean0 = _lean_of(dm, m, n)
+    target = choice["lean_deg"]
+    choice["lean_as_modelled_deg"] = round(lean0, 1)
+    if abs(abs(lean0) - target) <= 10.0:
+        choice["turned_deg"] = 0.0
+        choice["lean_deg"] = round(abs(lean0), 1)
+        return tubes["orient"], choice
+    goal = target                       # a lean is always back, away from the operator at the front
+    best = None
+    for sgn in (1.0, -1.0):
+        delta = math.radians(sgn * (goal - lean0))
+        n2 = _u3(_rot(n, m, delta))
+        err = abs(_lean_of(dm, m, n2) - goal)
+        if best is None or err < best[0]:
+            best = (err, n2, sgn * (goal - lean0))
+    _e, n2, turned = best
+    b2 = (m[1] * n2[2] - m[2] * n2[1], m[2] * n2[0] - m[0] * n2[2], m[0] * n2[1] - m[1] * n2[0])
+    choice["turned_deg"] = round(turned, 1)
+    return {"a": [round(-v, 6) for v in n2], "b": [round(v, 6) for v in b2]}, choice
+
+
+BRAZING_STYLES = ("finger", "top_bar")
+
+
+def _u3(v):
+    n = math.sqrt(sum(float(c) ** 2 for c in v)) or 1.0
+    return tuple(float(c) / n for c in v)
+
+
+def _rect_of(x, y, n, W, a0, a1):
+    """Axis-aligned box (x0, y0, x1, y1) around a finger standing at (x, y) with horizontal normal n,
+    W wide, from a0 to a1 along n."""
+    u = (-n[1], n[0])
+    xs, ys = [], []
+    for a in (a0, a1):
+        for sv in (-W / 2, W / 2):
+            xs.append(x + n[0] * a + u[0] * sv)
+            ys.append(y + n[1] * a + u[1] * sv)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _overlap(r1, r2, gap=4.0):
+    return not (r1[2] + gap <= r2[0] or r2[2] + gap <= r1[0] or r1[3] + gap <= r2[1] or r2[3] + gap <= r1[1])
+
+
+def check_hole_row(kids: List[Dict[str, Any]], y_front: float) -> Tuple[List[Dict[str, Any]], float]:
+    """A row of holes along the front edge to check the part after brazing: stand the part upside
+    down with its tube ends in the holes; if every end drops in, the pitch is right. The part turned
+    over about X puts an end at (x, -y), so the row keeps the ends' X and mirrors their spread in Y.
+    Returns the holes (part frame) and the new front edge of the plate."""
+    if not kids:
+        return [], y_front
+    ys = [float(c["end"][1]) for c in kids]
+    mid = sum(ys) / len(ys)
+    dmax = max(float(c["od"]) for c in kids) + 0.4
+    row_y = y_front - 12 - dmax / 2 - (mid - min(ys))
+    holes = [{"x": round(float(c["end"][0]), 2), "y": round(row_y - (float(c["end"][1]) - mid), 2),
+              "dia": round(float(c["od"]) + 0.4, 2)} for c in kids]
+    new_front = row_y - (max(ys) - mid) - dmax / 2 - 15
+    return holes, new_front
+
+
+def _finger_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Denplex's laser-cut brazing fixture (the Hitachi A12411060A fixtures and the L-header
+    A16387NNC0): a 10 mm MS base plate with most of it cut away, and a separate finger plate, cut on
+    the laser and standing on edge, for each place a tube is held. The main pipe lies in U slots in
+    fingers across it; each child tube's end sits in a slot in its own finger, cut to the tube's angle.
+    A tube end that points almost straight up gets an L finger: an upright with a flat slotted tab on
+    top, open toward the main pipe. Every finger drops into slots in the base on tabs, then is tack
+    welded, so nothing needs machining. No clamps: the part sits by its own weight."""
+    t = (feat or {}).get("tubes") or {}
+    if not t.get("oriented") or not t.get("legs") or not t.get("children"):
+        return None
+    bb = feat.get("bbox_mm") or {}
+    bx, by = float(bb.get("x") or 0), float(bb.get("y") or 0)
+    od = float(t.get("main_od") or 10)
+    legs, kids = t["legs"], t["children"]
+    T, base_t = 10.0, 10.0
+    axis_h = float(inp.get("tube_axis_height_mm") or min(90.0, max(45.0, round(6 * od))))
+    main = legs[0]
+    z_axis = float(main["z"])
+    pad = round(axis_h - z_axis, 1)
+    x0, x1 = float(main["x0"]), float(main["x1"])
+
+    # Child tube fingers first: they are where the ends are, so the main pipe's fingers move around them.
+    child_f: List[Dict[str, Any]] = []
+    for c in kids:
+        d = _u3(c.get("dir") or (0, 0, 1))
+        r = (float(c["od"]) + 0.4) / 2
+        end = [float(v) for v in c["end"]]
+        hz = math.hypot(d[0], d[1])
+        if hz >= 0.34:
+            # The tube leans: a plain finger across it, crossing 10 mm in from the end.
+            n = (d[0] / hz, d[1] / hz, 0.0)
+            inset = T / 2 + 5
+            C = [end[i] - d[i] * inset for i in range(3)]
+            ds, dh = (-n[1] * d[0] + n[0] * d[1]), d[2]
+            a, b = r / max(hz, 0.2), r
+            ang = math.atan2(dh, ds)
+            half_s = math.sqrt((a * math.cos(ang)) ** 2 + (b * math.sin(ang)) ** 2)
+            half_h = math.sqrt((a * math.sin(ang)) ** 2 + (b * math.cos(ang)) ** 2)
+            W = max(30.0, round(2 * half_s + 20))
+            child_f.append({"type": "finger_plate", "n": n, "x": C[0], "y": C[1], "W": W, "a0": -T / 2, "a1": T / 2,
+                            "top_z": C[2] + 0.6 * half_h,
+                            "slots": [{"x": round(C[0], 2), "y": round(C[1], 2), "z": round(C[2], 2),
+                                       "dir": [round(v, 4) for v in d], "dia": round(2 * r, 2)}]})
+        else:
+            # Points up: an L finger, upright on the far side, slotted tab on top open toward the main pipe.
+            to_main = float(main["y"]) - end[1]
+            n = (0.0, 1.0 if to_main >= 0 else -1.0, 0.0) if abs(to_main) > 1 else (0.0, -1.0, 0.0)
+            reach = r + 12 + T / 2
+            ux, uy = end[0] - n[0] * reach, end[1] - n[1] * reach
+            tab_z = end[2] - 0.8 * T
+            dz = d[2] if abs(d[2]) > 1e-6 else 1.0
+            k = (end[2] - (tab_z + T / 2)) / dz
+            P = [end[i] - d[i] * k for i in range(3)]
+            L = 2 * r + 24 + T
+            child_f.append({"type": "finger_l", "n": n, "x": ux, "y": uy, "W": 30.0, "a0": -T / 2, "a1": L - T / 2,
+                            "tab_z": tab_z, "tab_len": L,
+                            "slots": [{"x": round(P[0], 2), "y": round(P[1], 2), "z": round(P[2], 2),
+                                       "dir": [round(v, 4) for v in d], "dia": round(2 * r, 2)}]})
+    # Fingers that would touch become one wider finger with a slot for each tube.
+    child_f.sort(key=lambda f: (f["type"], round(f["n"][0], 2), round(f["n"][1], 2), f["x"], f["y"]))
+    merged: List[Dict[str, Any]] = []
+    for f in child_f:
+        last = merged[-1] if merged else None
+        if last and last["type"] == f["type"] and abs(last["n"][0] - f["n"][0]) < 0.02 and abs(last["n"][1] - f["n"][1]) < 0.02:
+            u = (-f["n"][1], f["n"][0])
+            along = (f["x"] - last["x"]) * u[0] + (f["y"] - last["y"]) * u[1]
+            across = (f["x"] - last["x"]) * f["n"][0] + (f["y"] - last["y"]) * f["n"][1]
+            if abs(along) < (last["W"] + f["W"]) / 2 + 4 and abs(across) < T + 4:
+                lo = min(-last["W"] / 2, along - f["W"] / 2)
+                hi = max(last["W"] / 2, along + f["W"] / 2)
+                mid = (lo + hi) / 2
+                last["x"] += u[0] * mid
+                last["y"] += u[1] * mid
+                last["W"] = hi - lo
+                last["slots"] += f["slots"]
+                if f["type"] == "finger_plate":
+                    last["top_z"] = max(last["top_z"], f["top_z"])
+                else:
+                    last["tab_z"] = min(last["tab_z"], f["tab_z"])
+                continue
+        merged.append(dict(f))
+    child_f = merged
+    child_rects = [_rect_of(f["x"], f["y"], f["n"], f["W"], f["a0"], f["a1"]) for f in child_f]
+
+    def free_x(x: float, y: float, W: float) -> float:
+        # Away from the child joints (torch room) and clear of every child finger.
+        kx = [float(c["end"][0]) for c in kids]
+        for _ in range(6):
+            moved = False
+            for k in kx:
+                if abs(x - k) < 15:
+                    x = k + 15 if x >= k else k - 15
+                    moved = True
+            rect = _rect_of(x, y, (1.0, 0.0, 0.0), W, -T / 2, T / 2)
+            for cr in child_rects:
+                if _overlap(rect, cr):
+                    x = cr[2] + T / 2 + 5 if x >= (cr[0] + cr[2]) / 2 else cr[0] - T / 2 - 5
+                    moved = True
+            x = min(max(x, x0 + 8), x1 - 8)
+            if not moved:
+                break
+        return x
+
+    locs: List[Dict[str, Any]] = []
+    dia_m = round(od + 0.5, 2)
+    Wm = max(30.0, round(dia_m + 20))
+    for i, frac in enumerate((0.25, 0.85)):
+        xp = round(free_x(x0 + frac * (x1 - x0), float(main["y"]), Wm), 1)
+        locs.append({"id": f"P{i + 1}", "datum": "A", "type": "finger_plate", "x": xp, "y": round(float(main["y"]), 2),
+                     "normal": [1, 0, 0], "width_mm": Wm, "thick_mm": T, "top_z": round(z_axis + 0.3 * dia_m, 2),
+                     "slot_pts": [{"x": xp, "y": round(float(main["y"]), 2), "z": round(z_axis, 2), "dir": [1, 0, 0], "dia": dia_m}],
+                     "dia_mm": dia_m, "hole_id": None, "face": None, "length_mm": None, "z": round(z_axis, 2),
+                     "axis": "x", "slots": [], "floating": i == 1,
+                     "reason": "main pipe rests in the U slot" + ("; the datum end" if i == 0 else "; free to grow with heat")})
+    if len(legs) > 1:
+        L2 = legs[1]
+        seat = float(L2.get("max_od") or L2["od"])
+        xs = float(L2["seat_x"]) if L2.get("seat_x") is not None and seat > L2["od"] + 0.5 else \
+            (float(L2["x0"]) + float(L2["x1"])) / 2
+        d2 = round(seat + 0.4, 2)
+        W2 = max(30.0, round(d2 + 20))
+        locs.append({"id": "P3", "datum": "B", "type": "finger_plate", "x": round(xs, 1), "y": round(float(L2["y"]), 2),
+                     "normal": [1, 0, 0], "width_mm": W2, "thick_mm": T, "top_z": round(float(L2["z"]) + 0.3 * d2, 2),
+                     "slot_pts": [{"x": round(xs, 1), "y": round(float(L2["y"]), 2), "z": round(float(L2["z"]), 2),
+                                   "dir": [1, 0, 0], "dia": d2}],
+                     "dia_mm": d2, "hole_id": None, "face": None, "length_mm": None, "z": round(float(L2["z"]), 2),
+                     "axis": "x", "slots": [], "floating": True,
+                     "reason": "second leg rests in the U slot, on its collar where it has one"})
+    for i, f in enumerate(child_f):
+        loc = {"id": f"F{i + 1}", "datum": "C", "type": f["type"], "x": round(f["x"], 2), "y": round(f["y"], 2),
+               "normal": [round(f["n"][0], 4), round(f["n"][1], 4), 0], "width_mm": round(f["W"], 1), "thick_mm": T,
+               "slot_pts": f["slots"], "dia_mm": f["slots"][0]["dia"], "hole_id": None, "face": None, "length_mm": None,
+               "z": f["slots"][0]["z"], "axis": "x", "slots": [], "floating": True,
+               "reason": ("holds the child tube" + ("s" if len(f["slots"]) > 1 else "") + " at the end, at its own angle")}
+        if f["type"] == "finger_plate":
+            loc["top_z"] = round(f["top_z"], 2)
+        else:
+            loc["tab_z"] = round(f["tab_z"], 2)
+            loc["tab_len"] = round(f["tab_len"], 1)
+        locs.append(loc)
+
+    # The plate: just bigger than the part and every finger.
+    rects = child_rects + [_rect_of(l["x"], l["y"], (1.0, 0.0, 0.0), l["width_mm"], -T / 2, T / 2)
+                           for l in locs if l["id"].startswith("P")]
+    ex0 = min([0.0] + [r[0] for r in rects]) - 15
+    ey0 = min([0.0] + [r[1] for r in rects]) - 15
+    ex1 = max([bx] + [r[2] for r in rects]) + 15
+    ey1 = max([by] + [r[3] for r in rects]) + 15
+    holes: List[Dict[str, Any]] = []
+    if inp.get("check_holes"):
+        holes, ey0 = check_hole_row(kids, ey0)
+    ex0 = math.floor(ex0 / 5.0) * 5.0
+    ey0 = math.floor(ey0 / 5.0) * 5.0
+    ex1 = ex0 + math.ceil((ex1 - ex0) / 5.0) * 5.0
+    ey1 = ey0 + math.ceil((ey1 - ey0) / 5.0) * 5.0
+    n = len(kids)
+    n_f = len(locs)
+    steps = ["Lay the main pipe in the U slots of its finger plates" + (", short leg on its own finger." if len(legs) > 1 else "."),
+             "Fit each child tube into its hole in the main pipe, its end in its own finger's slot.",
+             "Braze, let it cool, and lift the part straight up out of the open slots."]
+    if holes:
+        steps.append("Check it: stand the brazed part upside down with its tube ends in the row of holes "
+                     "along the front; every end must drop in.")
+    return {
+        "fixture_type": "Brazing fixture, Denplex laser-cut finger plates", "stations": 1,
+        "summary": (f"Main pipe Ø{od:g} in U slots on {sum(1 for l in locs if l['id'].startswith('P'))} finger plates, "
+                    f"{n} child tube{'s' if n > 1 else ''} each held at the end in a slotted finger, cut to the tube's "
+                    f"angle. All {n_f} fingers and the base are laser-cut from 10 mm MS and tab into the base. No clamps: "
+                    "the part sits by its own weight and every joint is open to the torch."
+                    + (" A row of holes along the front checks the part after brazing." if holes else "")),
+        "plate": {"material": "MS", "thickness_mm": base_t, "lightening_cutouts": True, "tag_plate": False, "laser": True,
+                  "extent": [ex0, ey0, ex1, ey1], "check_holes": holes},
+        "pad_height_mm": pad, "locators": locs, "supports": [], "clamps": [],
+        "poka_yoke": ("the short leg only fits its own finger, so the part cannot go in reversed" if len(legs) > 1
+                      else "each tube end only fits its own finger's slot"),
+        "cutting": {"kind": "none", "tool_dia_mm": 0, "ap_mm": 0, "ae_mm": 0, "fz_mm": 0, "teeth": 0,
+                    "main_force_direction": ""},
+        "access_notes": [f"Main pipe axis {axis_h:g} mm above the plate, so the torch reaches under every joint."],
+        "risks": [], "inspection_points": ([f"Check-hole row: {len(holes)} holes for the tube ends"] if holes else []),
+        "operator_steps": steps,
+        "assumptions": _angle_note(inp) + ["Built from Denplex's laser-cut brazing fixtures; the AI was not needed.",
+                        "Base and fingers 10 mm MS cut on the fiber laser; fingers tab into the base and are tack welded.",
+                        "Part number laser-engraved on the base plate in place of a separate tag plate."],
+        "open_questions": [], "notes": [], "source": "denplex_tube_template", "style": "finger",
+        "_bbox": [bx, by, float(bb.get("z") or 0)],
+    }
+
+
+def _angle_note(inp: Dict[str, Any]) -> List[str]:
+    a = inp.get("tube_angle") or {}
+    if not a:
+        return []
+    if not a.get("lean_deg"):
+        what = "child tubes stand at 90 degrees to the base, so every joint is brazed from the top"
+    else:
+        what = (f"child tubes lean {a['lean_deg']:g} degrees from upright, so the flux spreads, gravity keeps each "
+                "child tube seated and the brazer sees the joints")
+    how = (f"the part was turned {abs(a['turned_deg']):g} degrees about the main pipe" if a.get("turned_deg")
+           else "the part sits as modelled")
+    return [f"Part angle: {what}; {how} ({a.get('why')})."]
+
+
+def tube_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Denplex's standard brazing fixture for one main pipe with child tubes, built without the AI.
+    Separate laser-cut finger plates are the usual way (brazing_style "finger", the default); the
+    top bar on two end plates (the D-head fixture A16387NVUK) is used sometimes ("top_bar")."""
+    style = str(inp.get("brazing_style") or "finger").lower()
+    if style == "top_bar":
+        s = _top_bar_template(feat, inp)
+        if s:
+            s["style"] = "top_bar"
+            s["assumptions"] = _angle_note(inp) + list(s.get("assumptions") or [])
+            if inp.get("check_holes"):
+                ext = s["plate"]["extent"]
+                holes, y0 = check_hole_row((feat.get("tubes") or {}).get("children") or [], ext[1])
+                s["plate"]["check_holes"] = holes
+                s["plate"]["extent"] = [ext[0], math.floor(y0 / 5.0) * 5.0, ext[2], ext[3]]
+                s["operator_steps"].append("Check it: stand the brazed part upside down with its tube ends in the "
+                                           "row of holes along the front; every end must drop in.")
+        return s
+    return _finger_template(feat, inp)
+
+
+
+TEMPLATE_FIELDS = ("slot_pts", "normal", "top_z", "tab_z", "tab_len", "end_plates", "width_mm", "thick_mm")
+PLATE_FIELDS = ("laser", "check_holes", "extent", "tag_plate", "lightening_cutouts")
+
+
+def keep_template_fields(old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
+    """An AI revision returns only the fields its schema knows. Carry the built-in layout's own fields
+    (finger slots, the top bar's drilled slots, the laser plate) over to the same element when the AI
+    kept it, so a small asked change does not lose them."""
+    if not old or not new:
+        return new
+    prev = {(l.get("id"), l.get("type")): l for l in old.get("locators") or []}
+    for l in new.get("locators") or []:
+        o = prev.get((l.get("id"), l.get("type")))
+        if not o:
+            continue
+        for k in TEMPLATE_FIELDS:
+            if l.get(k) in (None, [], "") and o.get(k) not in (None, [], ""):
+                l[k] = o[k]
+    op, np_ = old.get("plate") or {}, new.setdefault("plate", {})
+    for k in PLATE_FIELDS:
+        if np_.get(k) in (None, [], "") and op.get(k) not in (None, [], ""):
+            np_[k] = op[k]
+    for k in ("source", "style"):
+        if old.get(k) and not new.get(k):
+            new[k] = old[k]
+    return new
+
+
 def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) -> Dict[str, Any]:
     els: List[Dict[str, Any]] = []
     for l in scheme.get("locators") or []:
@@ -930,7 +1307,8 @@ def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) ->
                     "dia_mm": l.get("dia_mm"), "face": l.get("face"), "length_mm": l.get("length_mm"),
                     "relief_deg": l.get("relief_deg"), "z": l.get("z"), "axis": l.get("axis"),
                     "slots": l.get("slots") or [], "slot_pts": l.get("slot_pts"), "end_plates": l.get("end_plates"),
-                    "width_mm": l.get("width_mm"), "thick_mm": l.get("thick_mm")})
+                    "width_mm": l.get("width_mm"), "thick_mm": l.get("thick_mm"), "normal": l.get("normal"),
+                    "top_z": l.get("top_z"), "tab_z": l.get("tab_z"), "tab_len": l.get("tab_len")})
     for s in scheme.get("supports") or []:
         els.append({"id": s.get("id"), "type": "work_support", "x": s.get("x"), "y": s.get("y"),
                     "dia_mm": s.get("dia_mm")})
@@ -944,7 +1322,8 @@ def build_spec(scheme: Dict[str, Any], part_size: Tuple[float, float, float]) ->
             "stations": scheme.get("stations") or 1,
             "plate": {"thickness_mm": plate.get("thickness_mm") or 25, "material": plate.get("material") or "MS",
                       "margin_mm": 20, "lightening_cutouts": bool(plate.get("lightening_cutouts")),
-                      "tag_plate": bool(plate.get("tag_plate")), "extent": plate.get("extent")}, "elements": els}
+                      "tag_plate": bool(plate.get("tag_plate")), "extent": plate.get("extent"),
+                      "laser": bool(plate.get("laser")), "check_holes": plate.get("check_holes") or []}, "elements": els}
 
 
 # ----------------------------------------------------------------------------- parts list and cost
@@ -1078,9 +1457,9 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
     n_brazing = 0
     for l in scheme.get("locators") or []:
         t = l.get("type")
-        if t in ("cradle_post", "comb_bar"):
-            n_brazing += 1 if t == "cradle_post" else 3
-            continue                      # made in-house: priced below by weight and hours
+        if t in ("cradle_post", "comb_bar") or t in LASER_TYPES:
+            n_brazing += 1 if t == "cradle_post" else (0 if t in LASER_TYPES else 3)
+            continue                      # made in-house: priced below by weight and hours, or laser cut
         size = f"Ø{l.get('dia_mm'):g}" if l.get("dia_mm") else ""
         groups[(t, size)] = groups.get((t, size), 0) + 1
     for s in scheme.get("supports") or []:
@@ -1110,7 +1489,9 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
     mass = float((build or {}).get("fixture_mass_kg") or 0)
     if mass > 25:
         add("eye_bolt", names["eye_bolt"], 2)
-    add("fasteners", names["fasteners"], 1)
+    laser = list((build or {}).get("laser_parts") or [])
+    if not laser:
+        add("fasteners", names["fasteners"], 1)
 
     # Sub-plate: material by weight, machining by hours at the machine's rate.
     plate = (build or {}).get("plate") or {}
@@ -1143,6 +1524,44 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
                       "unit_price_inr": round(amt / m["qty"], 0) if ok else None,
                       "amount_inr": round(amt, 0) if ok else None, "lead_days": None,
                       "made": True, "mass_kg": kg, "hours": h, "material": m.get("material")})
+    if laser:
+        # Laser-cut fixture: every part is steel by weight plus laser cutting by the metre; no machining.
+        r_ms, _d = material_rate(settings, "MS")
+        if not r_ms and settings.get("steel_rate_per_kg_inr"):
+            r_ms = float(settings["steel_rate_per_kg_inr"])
+        r_laser = float(settings.get("laser_rate_per_m_inr") or 0)
+        labels = {"base": "base plate", "finger": "finger plate", "upright": "upright for an L finger",
+                  "tab": "slotted tab for an L finger"}
+        total_kg = 0.0
+        for p in laser:
+            q = int(p.get("qty") or 1)
+            kg = round(float(p.get("mass_kg") or 0) * q, 2)
+            cut = round(float(p.get("cut_m") or 0) * q, 2)
+            total_kg += kg
+            ok = bool(r_ms and r_laser)
+            amt = kg * r_ms + cut * r_laser
+            label = labels.get(str(p.get("name") or "").split("_")[0], "plate")
+            thk = float(p.get("thickness_mm") or 10)
+            lines.append({"key": "laser_part", "item": f"Laser-cut {label}, MS {thk:g} mm, {p.get('size')} mm "
+                                                       f"({kg:g} kg, {cut:g} m of cut)",
+                          "qty": q, "unit_price_inr": round(amt / q, 0) if ok else None,
+                          "amount_inr": round(amt, 0) if ok else None, "lead_days": None,
+                          "laser": True, "mass_kg": kg, "cut_m": cut, "file": p.get("file")})
+        base = sum(l["amount_inr"] for l in lines if l["amount_inr"] is not None)
+        for key, label in (("design_pct", "Design"), ("development_assembly_pct", "Development and assembly"),
+                           ("transport_pct", "Transport")):
+            pct = float(settings.get(key) or 0)
+            if pct:
+                lines.append({"key": key, "item": f"{label} ({pct:g}% of parts and cutting)", "qty": 1,
+                              "unit_price_inr": None, "amount_inr": round(base * pct / 100.0, 0), "lead_days": None})
+        priced = [l for l in lines if l["amount_inr"] is not None]
+        missing = [l["item"] for l in lines if l["amount_inr"] is None]
+        leads = [l["lead_days"] for l in lines if l.get("lead_days")]
+        return {"lines": lines, "total_known_inr": round(sum(l["amount_inr"] for l in priced), 0), "unpriced": missing,
+                "lead_time_days": (max(leads) + 3) if leads else None, "machining_hours": 0.0,
+                "plate_kg": round(total_kg, 1), "made_parts": made, "made_hours": round(made_hours, 1),
+                "laser": True, "laser_cut_m": round(sum(l["cut_m"] for l in lines if l.get("laser")), 2),
+                "missing_rates": [n for n, v in (("MS rate per kg", r_ms), ("Laser cutting per metre", r_laser)) if not v]}
     n_mount = (sum(groups.values()) + n_brazing) * st
     cutouts = bool((scheme.get("plate") or {}).get("lightening_cutouts"))
     hours = round(1.5 + 0.15 * n_mount + (1.0 if ctype == "hydraulic" else 0.0) + (1.0 if L > 600 else 0.0)

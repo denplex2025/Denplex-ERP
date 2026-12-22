@@ -588,4 +588,5 @@ def fixture_v2_build(inp: FixtureV2BuildIn):
     return {"ok": True, **res, "views": views,
             "step_base64": base64.b64encode(files["step"]).decode() if files.get("step") else "",
             "glb_base64": base64.b64encode(files["glb"]).decode() if files.get("glb") else "",
-            "made_zip_base64": base64.b64encode(files["made_zip"]).decode() if files.get("made_zip") else ""}
+            "made_zip_base64": base64.b64encode(files["made_zip"]).decode() if files.get("made_zip") else "",
+            "dxf_zip_base64": base64.b64encode(files["dxf_zip"]).decode() if files.get("dxf_zip") else ""}

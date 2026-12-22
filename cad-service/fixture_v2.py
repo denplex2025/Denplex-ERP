@@ -29,6 +29,9 @@ import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from fixture_clamps import build_manual_clamp, footprint_points, made_part_solids
+import fixture_laser as fl
+
+LASER_TYPES = ("finger_plate", "finger_l")
 
 
 # ---------------------------------------------------------------- small vector helpers
@@ -422,7 +425,9 @@ def tube_layout(shape) -> Optional[Dict[str, Any]]:
         n = _unit(mean)
     b = _cross(m, n)
     orient = {"a": [_r(-v, 6) for v in n], "b": [_r(v, 6) for v in b]}
-    oriented = abs(n[2]) > 0.999 and abs(m[0]) > 0.999
+    # Laid out: main pipe along X. The part may be turned about it (child tubes leaning back), so
+    # "up" only has to be square to the pipe.
+    oriented = abs(m[0]) > 0.999 and abs(n[0]) < 0.02
 
     out_legs = []
     for L in legs:
@@ -679,6 +684,10 @@ def build_station(spec: Dict[str, Any], part_shape, ox: float, oy: float):
                 out.append((eid, bar, LOCATOR_COLOR))
                 for i, pl in enumerate(pillars):
                     out.append((f"{eid}_pillar{i + 1}", pl, PLATE_COLOR))
+            elif k in LASER_TYPES:
+                g = fl.finger_geometry(e, ox, oy, t, z_part)
+                for sub, wp in fl.finger_solids(g, t):
+                    out.append((f"{eid}{sub}", wp, LOCATOR_COLOR))
             elif k in MANUAL_CLAMPS:
                 for sub, wp, col in build_manual_clamp(e, ox, oy, t, z_part, (bx, by, bz)):
                     out.append((f"{eid}_{sub}", wp, col))
@@ -766,6 +775,13 @@ def element_footprint(spec: Dict[str, Any]) -> Tuple[float, float, float, float]
                 xs += [x - half, x + half]; ys += [y - hw, y + hw]
             else:
                 ys += [y - half, y + half]; xs += [x - 15, x + 15]
+        elif k in LASER_TYPES:
+            try:
+                g = fl.finger_geometry(e, 0.0, 0.0, 0.0, 0.0)
+                for px_, py_ in fl.footprint(g):
+                    xs.append(px_); ys.append(py_)
+            except Exception:
+                pass
         elif k == "side_stop":
             face = (e.get("face") or "-y").lower()
             if face == "-y": ys.append(-16)
@@ -818,17 +834,64 @@ def _free_rects(L, W, keep_pts, edge, web, step=5.0, min_w=30.0, min_h=24.0, max
     return out
 
 
-def _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts, web=16.0, edge=15.0):
+def _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts, web=16.0, edge=15.0, max_n=6,
+                        min_w=30.0, min_h=24.0, fillet=10.0):
     """Through-pockets in the base plate where nothing stands on it: lighter, and heat escapes in brazing."""
     import cadquery as cq
-    edge = max(edge, min(30.0, 0.15 * min(plate_l, plate_w)))
-    for x0, y0, w, h in _free_rects(plate_l, plate_w, keep_pts, edge, web):
+    edge = max(edge, min(30.0 if fillet >= 10 else edge, 0.15 * min(plate_l, plate_w)))
+    for x0, y0, w, h in _free_rects(plate_l, plate_w, keep_pts, edge, web, max_n=max_n, min_w=min_w, min_h=min_h):
         try:
-            cut = (cq.Workplane("XY").rect(w, h).extrude(t + 2).edges("|Z").fillet(min(10.0, w / 4, h / 4))
+            cut = (cq.Workplane("XY").rect(w, h).extrude(t + 2).edges("|Z").fillet(min(fillet, w / 4, h / 4))
                    .translate((x0 + w / 2, y0 + h / 2, -1)))
             plate = plate.cut(cut)
         except Exception:
             continue
+    return plate
+
+
+def _web_lines(vals: List[float], tol: float = 22.0) -> List[float]:
+    vals = sorted(vals)
+    out: List[List[float]] = []
+    for v in vals:
+        if out and v - out[-1][-1] <= tol:
+            out[-1].append(v)
+        else:
+            out.append([v])
+    return [sum(g) / len(g) for g in out]
+
+
+def _web_cutouts(plate, plate_l, plate_w, t, keep_pts, web=12.0, edge=12.0, ring=3.0, min_cell=14.0):
+    """A laser-cut web frame: a rib runs the full length and width of the plate through everything that
+    stands on it, so every finger and hole is tied to the frame, and each window between ribs is cut
+    out except a ring round each foot. Laser cutting makes any window shape cost the same."""
+    import cadquery as cq
+    xs = _web_lines([p[0] for p in keep_pts])
+    ys = _web_lines([p[1] for p in keep_pts])
+    bx = [edge] + [x for x in xs if edge + min_cell < x < plate_l - edge - min_cell] + [plate_l - edge]
+    by = [edge] + [y for y in ys if edge + min_cell < y < plate_w - edge - min_cell] + [plate_w - edge]
+    for i in range(len(bx) - 1):
+        for j in range(len(by) - 1):
+            x0 = bx[i] + (web / 2 if i > 0 else 0)
+            x1 = bx[i + 1] - (web / 2 if i + 1 < len(bx) - 1 else 0)
+            y0 = by[j] + (web / 2 if j > 0 else 0)
+            y1 = by[j + 1] - (web / 2 if j + 1 < len(by) - 1 else 0)
+            if x1 - x0 < min_cell or y1 - y0 < min_cell:
+                continue
+            try:
+                win = cq.Workplane("XY").rect(x1 - x0, y1 - y0).extrude(t + 2).translate(((x0 + x1) / 2, (y0 + y1) / 2, -1))
+                try:
+                    win = win.edges("|Z").fillet(min(4.0, (x1 - x0) / 4, (y1 - y0) / 4))
+                except Exception:
+                    pass
+                for px, py, r in keep_pts:
+                    rr = r + ring
+                    if x0 - rr < px < x1 + rr and y0 - rr < py < y1 + rr:
+                        win = win.cut(cq.Workplane("XY").circle(rr).extrude(t + 4).translate((px, py, -2)))
+                if not win.vals() or win.val().Volume() < min_cell * min_cell * t * 0.5:
+                    continue
+                plate = plate.cut(win)
+            except Exception:
+                continue
     return plate
 
 
@@ -857,6 +920,8 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     offsets = []
     station_parts = []
     keep_pts: List[Tuple[float, float, float]] = []      # (x, y, radius) the plate must stay solid around
+    laser_geoms: List[Dict[str, Any]] = []
+    pad_h0 = float(spec.get("pad_height_mm") or 15.0)
     for s in range(stations):
         ox = margin - x0 + s * (w_one + gap)
         oy = margin - y0
@@ -865,6 +930,14 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
         for e in spec.get("elements") or []:
             k = (e.get("type") or "").lower()
             ex, ey = float(e.get("x") or 0) + ox, float(e.get("y") or 0) + oy
+            if k in LASER_TYPES:
+                try:
+                    g = fl.finger_geometry(e, ox, oy, t, t + pad_h0)
+                    keep_pts += fl.keep_points(g)
+                    laser_geoms.append(g)
+                except Exception:
+                    pass
+                continue
             r = 30.0
             if k == "cradle_post":
                 r = max(16.0, float(e.get("dia_mm") or 16) + 4.5) / 2 + 6
@@ -880,8 +953,31 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     tag_xy = (margin + 60, min(margin, 25.0) / 2 + 15)
     if pl.get("tag_plate"):
         keep_pts += [(tag_xy[0] + dx, tag_xy[1], 22.0) for dx in (-45.0, 0.0, 45.0)]
+    checks = []
+    for h in pl.get("check_holes") or []:
+        for s_ in range(stations):
+            hx = float(h["x"]) + offsets[s_][0]
+            hy = float(h["y"]) + offsets[s_][1]
+            checks.append((hx, hy, float(h.get("dia") or 6)))
+            keep_pts.append((hx, hy, float(h.get("dia") or 6) / 2 + 9))
     if pl.get("lightening_cutouts"):
-        plate = _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts)
+        if pl.get("laser"):
+            # Laser-cut: a web frame, like Denplex's Hitachi base plates, most of the plate cut away.
+            plate = _web_cutouts(plate, plate_l, plate_w, t, keep_pts)
+        else:
+            plate = _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts)
+    for g in laser_geoms:
+        for (sx, sy), sl, sw, ang in fl.base_slots(g):
+            try:
+                plate = plate.cut(cq.Workplane("XY").rect(sl, sw).extrude(t + 2)
+                                  .rotate((0, 0, 0), (0, 0, 1), ang).translate((sx, sy, -1)))
+            except Exception:
+                continue
+    for hx, hy, hd in checks:
+        try:
+            plate = plate.cut(cq.Workplane("XY").circle(hd / 2).extrude(t + 2).translate((hx, hy, -1)))
+        except Exception:
+            continue
     asm.add(plate, name="sub_plate", color=cq.Color(*PLATE_COLOR))
     solids = [plate]
     if pl.get("tag_plate"):
@@ -963,6 +1059,13 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
     except Exception:
         pass
 
+    laser_parts: List[Dict[str, Any]] = []
+    if pl.get("laser"):
+        try:
+            laser_parts = _laser_dxfs(plate, plate_l, plate_w, t, laser_geoms, stations, tmp, files)
+        except Exception:
+            laser_parts = []
+
     bb = compound.BoundingBox()
     mass_kg = None
     try:
@@ -970,6 +1073,8 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
         dens = 2.7 if "al" in str(spec.get("plate", {}).get("material") or "").lower()[:3] else 7.85
         vol = plate.val().Volume() if pl.get("lightening_cutouts") else plate_l * plate_w * t
         mass_kg = round(vol / 1000.0 * dens / 1000.0 * 1.15, 1)
+        if laser_parts:
+            mass_kg = round(sum(p["mass_kg"] * p["qty"] for p in laser_parts) + (0.08 if pl.get("tag_plate") else 0), 1)
     except Exception:
         pass
     return {
@@ -978,6 +1083,55 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
         "overall_mm": {"x": _r(bb.xlen), "y": _r(bb.ylen), "z": _r(bb.zlen)},
         "fixture_mass_kg": mass_kg,
         "made_parts": made_names,
+        "laser_parts": laser_parts,
         "files": files,
         "compound": cq.Workplane("XY").add(compound),
     }
+
+
+def _laser_dxfs(plate, plate_l, plate_w, t, geoms, stations, tmp, files) -> List[Dict[str, Any]]:
+    """One DXF per different laser-cut part (base plate and each finger), zipped, with the cut length
+    and weight of each so the ERP can cost it by laser time and steel."""
+    import io
+    import zipfile
+    parts: Dict[str, Dict[str, Any]] = {}
+
+    def add(name, flat, size, qty):
+        if name in parts:
+            parts[name]["qty"] += qty
+            return
+        try:
+            vol = sum(v.Volume() for v in flat.vals())
+        except Exception:
+            vol = 0.0
+        parts[name] = {"name": name, "file": name + ".dxf", "qty": qty, "thickness_mm": t if name == "base_plate" else None,
+                       "size": size, "mass_kg": round(vol * fl.MS_DENSITY, 2), "cut_m": fl.cut_length_m(flat),
+                       "_flat": flat}
+
+    add("base_plate", plate.translate((0, 0, -t / 2)), f"{plate_l:.0f} x {plate_w:.0f}", 1)
+    seen: Dict[Tuple, str] = {}
+    for g in geoms:
+        for kind, flat in fl.finger_flat(g, t):
+            if kind == "tab":
+                key = ("tab", round(g["L"]), round(g["W"]), tuple((round(a), round(b), round(r, 1)) for a, b, r, _d in g["tab_slots"]))
+                size = f"{g['L']:.0f} x {g['W']:.0f}"
+            else:
+                sl = g.get("slots") if kind == "finger" else []
+                key = (kind, round(g["W"]), round(g["H"]), tuple((round(a), round(b), round(r, 1)) for a, b, r, _d in sl))
+                size = f"{g['W']:.0f} x {g['H'] + t:.0f}"
+            if key not in seen:
+                seen[key] = f"{kind}_{len(seen) + 1:02d}_{size.replace(' ', '')}"
+            add(seen[key], flat, size, 1)
+            parts[seen[key]]["thickness_mm"] = g["T"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in parts.values():
+            pth = os.path.join(tmp, p["file"])
+            if fl.export_dxf(p["_flat"], pth):
+                z.write(pth, p["file"])
+    files["dxf_zip"] = buf.getvalue()
+    out = []
+    for p in parts.values():
+        p.pop("_flat", None)
+        out.append(p)
+    return out

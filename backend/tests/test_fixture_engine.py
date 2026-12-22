@@ -1,3 +1,4 @@
+import math
 """Tests for fixture_engine: the arithmetic and checks that wrap the AI's scheme.
 
 The part is a real STEP read by the CAD service (a pump-housing-like casting: 214 x 168 flange
@@ -390,7 +391,7 @@ DHEAD_INP = {"part_name": "D-head", "material": "Copper", "operation": "brazing"
 
 
 def test_tube_template_matches_the_real_dhead_fixture():
-    s = fe.tube_template(DHEAD_FEAT, DHEAD_INP)
+    s = fe.tube_template(DHEAD_FEAT, dict(DHEAD_INP, brazing_style="top_bar"))
     posts = [l for l in s["locators"] if l["type"] == "cradle_post"]
     bar = next(l for l in s["locators"] if l["type"] == "comb_bar")
     assert len(posts) == 3 and not s["clamps"]
@@ -412,3 +413,85 @@ def test_tube_template_needs_child_tubes():
     feat["tubes"]["children"] = []
     assert fe.tube_template(feat, DHEAD_INP) is None
     assert fe.readiness(dict(DHEAD_INP, operation="milling", machined_text="x"), DHEAD_FEAT)["plan"] == "ai"
+
+
+def test_finger_plates_are_the_default_brazing_style():
+    s = fe.tube_template(DHEAD_FEAT, DHEAD_INP)
+    assert s["style"] == "finger" and s["plate"]["laser"] and s["plate"]["thickness_mm"] == 10
+    mains = [l for l in s["locators"] if l["id"].startswith("P")]
+    kids = [l for l in s["locators"] if l["id"].startswith("F")]
+    assert len(mains) == 3 and all(l["type"] == "finger_plate" for l in mains)
+    assert len(kids) == 4 and sum(len(l["slot_pts"]) for l in kids) == 4
+    # The D-head's child tubes lean about 35 degrees, so each gets a plain finger across it.
+    assert all(l["type"] == "finger_plate" and abs(l["normal"][1] + 1) < 1e-3 for l in kids)
+    # No main-pipe finger stands where a child finger is.
+    for m in mains:
+        for k in kids:
+            assert not fe._overlap(fe._rect_of(m["x"], m["y"], (1, 0, 0), m["width_mm"], -5, 5),
+                                   fe._rect_of(k["x"], k["y"], k["normal"], k["width_mm"], -5, 5), 0)
+    assert not s["clamps"] and not s["plate"]["check_holes"]
+    _s, out = run(s, inp=DHEAD_INP, machine=None)
+    assert not errors(out), errors(out)
+    spec = fe.build_spec(s, tuple(s["_bbox"]))
+    assert spec["plate"]["laser"] and spec["elements"][3]["normal"] and spec["elements"][3]["top_z"]
+
+
+def test_upright_child_tubes_get_l_fingers_and_close_ones_share_one():
+    feat = copy.deepcopy(DHEAD_FEAT)
+    feat["tubes"]["children"] = [{"od": 6.35, "end": [x, 4.8, 120.0], "dir": [0, 0, 1]} for x in (10.0, 30.0, 90.0)]
+    s = fe.tube_template(feat, DHEAD_INP)
+    kids = [l for l in s["locators"] if l["id"].startswith("F")]
+    assert [l["type"] for l in kids] == ["finger_l", "finger_l"]
+    assert sorted(len(l["slot_pts"]) for l in kids) == [1, 2]
+    for l in kids:
+        assert l["tab_z"] < 120 and l["tab_len"] > 30
+
+
+def test_check_hole_row_along_the_front():
+    s = fe.tube_template(DHEAD_FEAT, dict(DHEAD_INP, check_holes=True))
+    holes = s["plate"]["check_holes"]
+    assert len(holes) == 4 and all(abs(h["dia"] - 4.95) < 0.01 for h in holes)
+    assert [h["x"] for h in holes] == [30.76, 94.76, 174.76, 238.76]
+    assert s["plate"]["extent"][1] < min(h["y"] for h in holes) - 10
+    assert any("upside down" in st for st in s["operator_steps"])
+    t = fe.tube_template(DHEAD_FEAT, dict(DHEAD_INP, brazing_style="top_bar", check_holes=True))
+    assert len(t["plate"]["check_holes"]) == 4 and t["plate"]["extent"][1] < -20
+
+
+def test_an_ai_revision_keeps_the_finger_slots():
+    old = fe.tube_template(DHEAD_FEAT, DHEAD_INP)
+    new = copy.deepcopy(old)
+    for l in new["locators"]:
+        for k in fe.TEMPLATE_FIELDS:
+            l.pop(k, None)
+    new["plate"] = {"material": "MS", "thickness_mm": 10}
+    new["locators"][0]["x"] = 70.0
+    out = fe.keep_template_fields(old, new)
+    assert out["locators"][0]["x"] == 70.0 and out["locators"][0]["slot_pts"] == old["locators"][0]["slot_pts"]
+    assert out["plate"]["laser"] and out["locators"][3]["normal"] == old["locators"][3]["normal"]
+
+
+LH_TUBES = {"main_od": 9.53, "axis": [1, 0, 0], "up": [0, 0, 1], "orient": {"a": [0, 0, -1], "b": [0, -1, 0]},
+            "legs": [], "children": [{"od": 4.55, "end": [x, 4.8, 120.0], "dir": [0, 0, 1]} for x in (10, 90, 170)]}
+
+
+def test_small_assemblies_lean_back_30_and_big_ones_stand_upright():
+    o, a = fe.tube_orient(LH_TUBES, {}, {"x": 229, "y": 20, "z": 120})
+    assert a["lean_deg"] == 30 and abs(abs(a["turned_deg"]) - 30) < 0.5
+    # Turned about the main pipe (X): up is now 30 degrees back from Z, and the pipe still runs along X.
+    up = [-v for v in o["a"]]
+    assert abs(up[0]) < 1e-6 and abs(up[2] - math.cos(math.radians(30))) < 1e-3
+    assert abs(fe._lean_of((0, 0, 1), (1, 0, 0), tuple(up)) - (-30)) < 0.5 or abs(fe._lean_of((0, 0, 1), (1, 0, 0), tuple(up)) - 30) < 0.5
+    o2, a2 = fe.tube_orient(LH_TUBES, {}, {"x": 650, "y": 200, "z": 400})
+    assert a2["lean_deg"] == 0 and a2["turned_deg"] == 0 and o2 == LH_TUBES["orient"]
+    o3, a3 = fe.tube_orient(LH_TUBES, {"part_angle": "90"}, {"x": 229})
+    assert a3["lean_deg"] == 0 and o3 == LH_TUBES["orient"]
+    o4, a4 = fe.tube_orient(LH_TUBES, {"part_angle": "30"}, {"x": 900})
+    assert a4["lean_deg"] == 30
+
+
+def test_a_part_already_near_the_angle_stays_as_modelled():
+    _o, a = fe.tube_orient(DHEAD_FEAT["tubes"] | {"orient": {"a": [0, 0, -1], "b": [0, -1, 0]}}, {}, {"x": 241})
+    assert a["turned_deg"] == 0 and a["lean_deg"] == 35
+    note = fe._angle_note({"tube_angle": a})[0]
+    assert "35 degrees from upright" in note and "as modelled" in note
