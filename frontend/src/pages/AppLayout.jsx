@@ -6,7 +6,7 @@ import {
   LayoutDashboard, Boxes, Layers, ClipboardList, FileText,
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
-  ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, Wallet, Sparkles, BookOpen,
+  ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, FileSearch, Wallet, Sparkles, BookOpen,
   Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, Send,
   UserCog, Factory, Gauge, Box, PiggyBank, FileSpreadsheet, ClipboardPen, FilePlus2, Files, FileCheck2, RotateCcw, Smartphone, Award, Microscope, Ruler, Network
 } from "lucide-react";
@@ -147,6 +147,7 @@ const NAV_GROUPS = [
       { to: "/app/docs/sale-orders", label: "Sale Orders", icon: Files, testid: "nav-sale-orders" },
       { to: "/app/sale-orders/new", label: "New Sale Order", icon: FilePlus2, testid: "nav-so-new", end: true },
       { to: "/app/email-docs", label: "POs & Payments from Email", icon: MailCheck, testid: "nav-email-docs" },
+      { to: "/app/tenders", label: "Tenders", icon: FileSearch, testid: "nav-tenders" },
       { to: "/app/docs/delivery-challans", label: "Delivery Challans", icon: Truck, testid: "nav-delivery-challans" },
       { to: "/app/invoices", label: "Sale Invoices", icon: ReceiptIcon, testid: "nav-invoices" },
       { to: "/app/invoices/new", label: "New Sale Invoice", icon: ReceiptIcon, testid: "nav-invoice-new", end: true },
