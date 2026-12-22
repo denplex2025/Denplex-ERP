@@ -141,10 +141,20 @@ def test_push_cylinder_needs_an_opposite_stop():
 
 def test_readiness_blocks_until_the_design_inputs_are_given():
     r = fe.readiness({}, FEAT)
-    assert not r["ready"] and len(r["missing"]) >= 5
+    assert not r["ready"] and len(r["missing"]) >= 4
     assert fe.readiness(INP, FEAT)["ready"]
     no_machined = dict(INP, machined_faces=[], machined_holes=[])
     assert not fe.readiness(no_machined, FEAT)["ready"]
+    # a few words instead of ticks are enough
+    assert fe.readiness(dict(no_machined, machined_text="face mill the top"), FEAT)["ready"]
+
+
+def test_machine_and_datums_are_optional():
+    loose = dict(INP, machine_id="", datums={})
+    feat = dict(FEAT, suggested_datums={"a": "F1", "b": "F5", "c": None})
+    r = fe.readiness(loose, feat)
+    assert r["ready"], r
+    assert any("No machine chosen" in w for w in r["warnings"])
 
 
 def test_cutting_force_is_plausible_for_face_milling_cast_iron():
@@ -282,3 +292,123 @@ def test_type_change_note_is_kept_once_across_reruns_and_dropped_after_an_edit()
     s["clamps"][0]["type"] = "cam_clamp"          # the engineer changes one clamp by hand
     out = fe.finalise(s, FEAT, MANUAL, MACHINE, BUILD)
     assert len([f for f in out["checks"]["findings"] if f["rule"] == "CLAMPING/type"]) == 2
+
+
+def test_schema_has_no_union_types():
+    # Union types ("type": [x, "null"]) make the API's compiled grammar too big; keep none.
+    found = []
+
+    def walk(n, path):
+        if isinstance(n, dict):
+            if isinstance(n.get("type"), list) or "anyOf" in n:
+                found.append(path)
+            for k, v in (n.get("properties") or {}).items():
+                walk(v, f"{path}.{k}")
+            if n.get("items"):
+                walk(n["items"], path + "[]")
+    walk(fe.SCHEME_SCHEMA, "")
+    assert not found, found
+
+
+def test_blank_placeholders_become_none():
+    s = {"locators": [{"id": "A1", "x": 0, "y": 0, "dia_mm": 0, "hole_id": "", "face": "", "length_mm": 0}],
+         "supports": [{"dia_mm": 0}], "clamps": [{"face": "", "side": "", "toggle_style": "", "x": 0}],
+         "cutting": {"tool_dia_mm": 0, "teeth": 0, "main_force_direction": ""}}
+    fe.clean_blanks(s)
+    l = s["locators"][0]
+    assert l["x"] == 0 and l["dia_mm"] is None and l["hole_id"] is None and l["face"] is None
+    assert s["clamps"][0]["face"] is None and s["clamps"][0]["x"] == 0
+    assert s["cutting"]["teeth"] is None and s["cutting"]["main_force_direction"] is None
+
+
+def test_rates_materials_and_percentages_price_the_fixture():
+    settings = {"materials": [{"name": "MS", "density": 7.85, "rate_per_kg_inr": 80},
+                              {"name": "EN8", "density": 7.85, "rate_per_kg_inr": 95},
+                              {"name": "SS", "density": 7.9, "rate_per_kg_inr": 250}],
+                "drilling_rate_inr": 400, "lathe_rate_inr": 500,
+                "design_pct": 10, "development_assembly_pct": 5, "transport_pct": 2}
+    s, _ = run(_with_types("strap_clamp"), inp=MANUAL)
+    bom = fe.bom_and_cost(s, MANUAL, BUILD, fe.default_parts(), settings, 900.0)
+    by = {l["key"]: l for l in bom["lines"]}
+    assert by["plate_material"]["amount_inr"] > 0 and by["drilling"]["amount_inr"] > 0
+    made = [l for l in bom["lines"] if l.get("made")]
+    assert made and all(l["amount_inr"] for l in made)
+    assert by["design_pct"]["amount_inr"] > by["transport_pct"]["amount_inr"] > 0
+
+
+def test_material_rate_matches_names_and_aliases():
+    st = {"materials": fe.default_materials(), "plate_rate_per_kg_inr": 75}
+    for m in st["materials"]:
+        m["rate_per_kg_inr"] = 1 + len(m["name"])
+    assert fe.material_rate(st, "Al 6061")[1] == 2.7
+    assert fe.material_rate(st, "EN8 (080M40), normalised")[0] == 1 + len("EN8")
+    assert fe.material_rate(st, "Delrin")[1] == 1.41
+    st["materials"][0]["rate_per_kg_inr"] = 0
+    assert fe.material_rate(st, "MS")[0] == 75          # falls back to the older plate rate
+
+
+BRAZE_INP = {"part_name": "D-header", "material": "Copper", "operation": "brazing", "clamping": "manual",
+             "batch_qty": 8, "datums": {"a": "F1", "b": "F5"}}
+
+
+def test_brazing_scheme_with_cradles_and_comb_bar_passes_without_clamps():
+    s = copy.deepcopy(GOOD)
+    s["clamps"] = []
+    s["plate"] = {"material": "MS", "thickness_mm": 16, "lightening_cutouts": True, "tag_plate": True}
+    s["locators"] = [
+        {"id": "P1", "datum": "A", "type": "cradle_post", "x": 40, "y": 84, "dia_mm": 16, "hole_id": None,
+         "face": None, "length_mm": None, "z": 30, "axis": "x", "slots": [], "floating": False, "reason": ""},
+        {"id": "P2", "datum": "A", "type": "cradle_post", "x": 170, "y": 84, "dia_mm": 16, "hole_id": None,
+         "face": None, "length_mm": None, "z": 30, "axis": "x", "slots": [], "floating": True, "reason": ""},
+        {"id": "K1", "datum": "B", "type": "comb_bar", "x": 107, "y": 84, "dia_mm": 16, "hole_id": None,
+         "face": None, "length_mm": 200, "z": 60, "axis": "y", "slots": [-60, -20, 20, 60], "floating": True,
+         "reason": ""},
+    ]
+    s2, out = run(s, inp=BRAZE_INP, machine=None)
+    assert not errors(out), errors(out)
+    assert out["clamping"]["required_n"] == 0
+    bom = fe.bom_and_cost(s2, BRAZE_INP, BUILD, fe.default_parts(), {}, 900.0)
+    names = " ".join(m["name"] for m in bom["made_parts"])
+    assert "Cradle post" in names and "Comb bar" in names and "Pillar" in names and "tag" in names
+    spec = fe.build_spec(s2, (214, 168, 92))
+    k = next(e for e in spec["elements"] if e["type"] == "comb_bar")
+    assert k["slots"] == [-60, -20, 20, 60] and spec["plate"]["lightening_cutouts"]
+
+
+# The D-head (A16387NVUK) as the CAD service reads it after laying it the Denplex way.
+DHEAD_FEAT = {"bbox_mm": {"x": 241.26, "y": 50.41, "z": 59.69}, "holes": [],
+              "faces": [{"id": "F1", "normal": [1, 0, 0], "center": [0, 5, 5], "area_mm2": 60, "extent": [0, 11, 11],
+                         "label": "faces +X"}],
+              "tubes": {"main_od": 9.52, "oriented": True, "axis": [1, 0, 0], "up": [0, 0, 1],
+                        "legs": [{"od": 9.52, "max_od": 9.52, "y": 45.65, "z": 5.65, "x0": 24.76, "x1": 187.06,
+                                  "length": 162.3, "seat_x": 105.9},
+                                 {"od": 9.52, "max_od": 11.3, "y": 5.65, "z": 5.65, "x0": 24.76, "x1": 57.76,
+                                  "length": 33.0, "seat_x": 52.76}],
+                        "children": [{"od": 4.55, "end": [x, 23.85, 58.38], "dir": [0, -0.574, 0.819]}
+                                     for x in (30.76, 94.76, 174.76, 238.76)]}}
+DHEAD_INP = {"part_name": "D-head", "material": "Copper", "operation": "brazing", "clamping": "manual", "batch_qty": 8}
+
+
+def test_tube_template_matches_the_real_dhead_fixture():
+    s = fe.tube_template(DHEAD_FEAT, DHEAD_INP)
+    posts = [l for l in s["locators"] if l["type"] == "cradle_post"]
+    bar = next(l for l in s["locators"] if l["type"] == "comb_bar")
+    assert len(posts) == 3 and not s["clamps"]
+    ext = s["plate"]["extent"]
+    assert ext[2] - ext[0] == 300 and s["plate"]["thickness_mm"] == 12       # Denplex's plate: 300 long, 12 thick
+    assert abs(posts[0]["x"] - 65) < 6 and abs(posts[1]["x"] - 162) < 6       # where PR004 x2 stand
+    assert posts[2]["dia_mm"] > posts[0]["dia_mm"]                            # the short leg sits on its collar
+    assert bar["length_mm"] == 300 and bar["end_plates"] and len(bar["slot_pts"]) == 4
+    axis_above_plate = s["pad_height_mm"] + 5.65
+    assert 50 <= axis_above_plate <= 65                                        # PR004: 59 mm
+    _s, out = run(s, inp=DHEAD_INP, machine=None)
+    assert not errors(out), errors(out)
+    r = fe.readiness(dict(DHEAD_INP, datums={}), DHEAD_FEAT)
+    assert r["ready"] and r["plan"] == "tube_template" and r["tubes"]["children"] == 4
+
+
+def test_tube_template_needs_child_tubes():
+    feat = copy.deepcopy(DHEAD_FEAT)
+    feat["tubes"]["children"] = []
+    assert fe.tube_template(feat, DHEAD_INP) is None
+    assert fe.readiness(dict(DHEAD_INP, operation="milling", machined_text="x"), DHEAD_FEAT)["plan"] == "ai"

@@ -16776,7 +16776,33 @@ async def _fx_settings() -> Dict[str, Any]:
             "usd_inr": float(val.get("usd_inr") or 88.0),
             "hydraulic_bar": float(val.get("hydraulic_bar") or 70.0),
             "pneumatic_bar": float(val.get("pneumatic_bar") or 6.0),
-            "machine_rate_inr": float(val.get("machine_rate_inr") or 0)}
+            "machine_rate_inr": float(val.get("machine_rate_inr") or 0),
+            "lathe_rate_inr": float(val.get("lathe_rate_inr") or 0),
+            "drilling_rate_inr": float(val.get("drilling_rate_inr") or 0),
+            "design_pct": float(val.get("design_pct") or 0),
+            "development_assembly_pct": float(val.get("development_assembly_pct") or 0),
+            "transport_pct": float(val.get("transport_pct") or 0),
+            "materials": _fx_materials(val.get("materials"))}
+
+
+def _fx_materials(saved) -> List[Dict[str, Any]]:
+    """The raw material list, with the usual ones always present so a rate can be filled in."""
+    out, seen = [], set()
+    for m in (saved or []) + _fx.default_materials():
+        name = str(m.get("name") or "").strip()[:60]
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        try:
+            dens = float(m.get("density") or 7.85)
+        except (TypeError, ValueError):
+            dens = 7.85
+        try:
+            rate = max(0.0, float(m.get("rate_per_kg_inr") or 0))
+        except (TypeError, ValueError):
+            rate = 0.0
+        out.append({"name": name, "density": min(25.0, max(0.5, dens)), "rate_per_kg_inr": rate})
+    return out
 
 
 @api.get("/fixture/v2/settings")
@@ -16795,11 +16821,17 @@ async def fixture_v2_settings_put(body: Dict[str, Any], user=Depends(require_rol
         parts.append({"key": key, "name": str(p.get("name") or key)[:120],
                       "unit_price_inr": max(0.0, float(p.get("unit_price_inr") or 0)),
                       "lead_days": max(0, int(p.get("lead_days") or 0))})
-    val = {"parts": parts}
+    val = {"parts": parts, "materials": _fx_materials(body.get("materials") or cur["materials"])}
     for k in ("plate_rate_per_kg_inr", "steel_rate_per_kg_inr", "usd_inr", "hydraulic_bar", "pneumatic_bar",
-              "machine_rate_inr"):
+              "machine_rate_inr", "lathe_rate_inr", "drilling_rate_inr", "design_pct",
+              "development_assembly_pct", "transport_pct"):
         v = body.get(k, cur.get(k))
-        val[k] = max(0.0, float(v or 0))
+        try:
+            val[k] = max(0.0, float(v or 0))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"{k} must be a number.")
+        if k.endswith("_pct") and val[k] > 100:
+            raise HTTPException(400, "A percentage can't be more than 100.")
     await db.settings.update_one({"_id": _FX_SETTINGS_ID}, {"$set": {"value": val}}, upsert=True)
     return await _fx_settings()
 
@@ -16874,8 +16906,14 @@ class FixtureReadinessIn(BaseModel):
 async def fixture_v2_readiness(body: FixtureReadinessIn, user=Depends(require_roles(*_FX_ROLES))):
     r = _fx.readiness(body.inputs or {}, body.features)
     st = await _fx_settings()
+    if r.get("plan") == "tube_template":
+        r["estimate"] = {"first_inr": 0, "fix_or_revision_inr": _fx.estimate_first_run_inr(st["usd_inr"], False, 0)["fix_or_revision_inr"],
+                         "worst_case_three_runs_inr": 0}
+        r["model"] = _fx.FIXTURE_MODEL
+        return r
     r["estimate"] = _fx.estimate_first_run_inr(st["usd_inr"], bool((body.inputs or {}).get("has_drawing")),
-                                               3 if body.features else 0)
+                                               3 if body.features else 0,
+                                               int((body.inputs or {}).get("reference_count") or 0))
     r["model"] = _fx.FIXTURE_MODEL
     return r
 
@@ -16885,6 +16923,7 @@ class FixtureGenerateIn(BaseModel):
     step_base64: str = ""
     drawing_base64: str = ""
     drawing_mime: str = ""
+    references: List[Dict[str, Any]] = []      # concept or reference photos for this part: {data, mime, name, note}
 
 
 async def _fx_load_file(cid: str, kind: str) -> str:
@@ -16892,13 +16931,48 @@ async def _fx_load_file(cid: str, kind: str) -> str:
     return (f or {}).get("data") or ""
 
 
-async def _fx_save_file(cid: str, kind: str, data: str, name: str = ""):
+async def _fx_save_file(cid: str, kind: str, data: str, name: str = "", **extra):
     if not data or len(data) > _FX_FILE_LIMIT:
         return False
     await db.fixture_concept_files.update_one({"concept_id": cid, "kind": kind},
-                                              {"$set": {"data": data, "name": name, "updated_at": now_iso()}},
+                                              {"$set": {"data": data, "name": name, "updated_at": now_iso(), **extra}},
                                               upsert=True)
     return True
+
+
+_FX_REF_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"}
+_FX_REF_LIMIT = 6 * 1024 * 1024          # base64 bytes per reference photo
+
+
+def _fx_ref_clean(r: Dict[str, Any]) -> Dict[str, str]:
+    data = str(r.get("data") or "")
+    mime = str(r.get("mime") or "").lower()
+    if data.startswith("data:") and "," in data:
+        head, data = data.split(",", 1)
+        mime = mime or head[5:].split(";")[0]
+    if mime not in _FX_REF_MIMES:
+        raise HTTPException(400, "A reference must be a photo (PNG, JPG, WEBP) or a PDF.")
+    if not data or len(data) > _FX_REF_LIMIT:
+        raise HTTPException(413, "A reference photo is too large (4 MB limit). Send a smaller photo.")
+    return {"data": data, "mime": mime, "name": str(r.get("name") or "reference")[:120],
+            "note": str(r.get("note") or "")[:300]}
+
+
+async def _fx_references(cid: str, inp: Dict[str, Any]) -> List[Dict[str, str]]:
+    """This concept's own photos first, then the saved Denplex references picked for it, at most four."""
+    out: List[Dict[str, str]] = []
+    kinds = [f"ref_{i}" for i in range(_fx.MAX_REFERENCES)]
+    for f in await db.fixture_concept_files.find({"concept_id": cid, "kind": {"$in": kinds}},
+                                                 {"_id": 0}).sort("kind", 1).to_list(_fx.MAX_REFERENCES):
+        out.append({"data": f.get("data") or "", "mime": f.get("mime") or "image/png", "note": f.get("note") or ""})
+    for rid in inp.get("reference_ids") or []:
+        if len(out) >= _fx.MAX_REFERENCES:
+            break
+        r = await db.fixture_reference_library.find_one({"id": rid}, {"_id": 0})
+        if r:
+            out.append({"data": r.get("data") or "", "mime": r.get("mime") or "image/png",
+                        "note": (r.get("title") or "") + (": " + r["note"] if r.get("note") else "")})
+    return out[:_fx.MAX_REFERENCES]
 
 
 async def _fx_machine(mid: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -16974,23 +17048,56 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
             await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
             raw = (await _fx_cad("/fixture-v2/part", {"step_base64": step_b64, "views": 0})).get("features") or {}
             fm = {f["id"]: f for f in raw.get("faces") or []}
-            d = inp.get("datums") or {}
+            # A retry starts again from the part as modelled, so use the engineer's own ids.
+            if inp.get("datums_as_modelled") is not None:
+                inp["datums"] = dict(inp["datums_as_modelled"])
+                for k in ("machined_faces", "machined_holes"):
+                    if f"{k}_as_modelled" in inp:
+                        inp[k] = list(inp[f"{k}_as_modelled"] or [])
+            d = dict(inp.get("datums") or {})
+            tubes = raw.get("tubes") if (inp.get("operation") or "").lower() in _fx.HEAT_OPS else None
+            # No datums chosen: start from the AI's own pick of faces; the engineer corrects it on revision.
+            sd = {} if tubes else (raw.get("suggested_datums") or {})
+            for k in ("a", "b", "c"):
+                if not d.get(k) and sd.get(k):
+                    d[k] = sd[k]
+            if d != (inp.get("datums") or {}):
+                inp["datums_suggested"] = True
             a = fm.get(d.get("a") or "")
             b = fm.get(d.get("b") or "")
             orient = {"a": a["normal"], "b": b["normal"] if b else None} if a else None
+            if tubes and not (inp.get("datums_as_modelled") or {}).get("a") and not (inp.get("datums") or {}).get("a"):
+                # A pipe with child tubes: lay it the Denplex way (main pipe along X, child tubes up).
+                orient = tubes.get("orient")
             ori = await _fx_cad("/fixture-v2/part", {"step_base64": step_b64, "orient": orient, "views": 3})
             feat = ori.get("features") or {}
             views = ori.get("views") or []
             idmap = _fx_map_ids(raw, feat)
             inp["datums_as_modelled"] = dict(d)
+            inp["machined_faces_as_modelled"] = list(inp.get("machined_faces") or [])
+            inp["machined_holes_as_modelled"] = list(inp.get("machined_holes") or [])
             inp["datums"] = {k: idmap.get(v) for k, v in d.items() if v}
             inp["machined_faces"] = [idmap[x] for x in inp.get("machined_faces") or [] if x in idmap]
             inp["machined_holes"] = [idmap[x] for x in inp.get("machined_holes") or [] if x in idmap]
             doc.update({"features": feat, "orient": orient, "part_views": views, "inputs": inp})
         machine = await _fx_machine(inp.get("machine_id"))
+        template = None
+        if (inp.get("operation") or "").lower() in _fx.HEAT_OPS and not inp.get("use_ai"):
+            template = _fx.tube_template(feat or {}, inp)
+        if template:
+            # Denplex's standard tube brazing fixture: laid out from the part itself, no AI call.
+            doc["stage"] = "Building the 3D model"
+            await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
+            result = await _fx_build_and_finish(doc, template, st)
+            doc["status"] = "draft"
+            doc["stage"] = ""
+            await _fx_save(doc, result, "template", by)
+            return
         doc["stage"] = "Designing the fixture"
         await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
-        content = _fx.design_content(inp, feat or {}, machine, views, drawing if drawing.get("data") else None)
+        refs = await _fx_references(cid, inp)
+        inp["reference_count"] = len(refs)
+        content = _fx.design_content(inp, feat or {}, machine, views, drawing if drawing.get("data") else None, refs)
         scheme, info = await _fx.ask_scheme(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, content)
         doc.setdefault("ai_runs", []).append(_fx_run_record("design", info, st))
         pre = _fx.finalise(scheme, feat, inp, machine, None)
@@ -17010,6 +17117,8 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
         doc["stage"] = ""
         await _fx_save(doc, result, "generate", by)
     except _fx.FixtureAIError as e:
+        if e.info:           # the call ran and was billed even though its answer can't be used
+            doc.setdefault("ai_runs", []).append(_fx_run_record("failed", e.info, st, e.message[:200]))
         doc.update({"status": "failed", "stage": "", "error": e.message})
         await _fx_save(doc, None, "generate", by)
     except HTTPException as e:
@@ -17042,12 +17151,95 @@ async def fixture_v2_generate(body: FixtureGenerateIn, user=Depends(require_role
     if body.step_base64:
         if not await _fx_save_file(cid, "part_step", body.step_base64, inp.get("part_file_name") or "part.step"):
             raise HTTPException(413, "The STEP file is too large to keep (12 MB limit). Simplify or compress it.")
+    if body.drawing_base64:
+        doc["inputs"]["drawing_mime"] = body.drawing_mime
+        await _fx_save_file(cid, "drawing", body.drawing_base64, "drawing")
+    if len(body.references) > _fx.MAX_REFERENCES:
+        raise HTTPException(400, f"Up to {_fx.MAX_REFERENCES} reference photos per concept.")
+    refs = [_fx_ref_clean(r) for r in body.references]
+    for i, r in enumerate(refs):
+        await _fx_save_file(cid, f"ref_{i}", r["data"], r["name"], mime=r["mime"], note=r["note"])
+    doc["inputs"]["reference_ids"] = [str(x) for x in (inp.get("reference_ids") or [])][:_fx.MAX_REFERENCES]
+    doc["inputs"]["reference_files"] = [{"name": r["name"], "note": r["note"]} for r in refs]
     await db.fixture_concepts.insert_one(dict(doc))
     task = asyncio.create_task(_fx_design_job(cid, body.step_base64,
                                               {"data": body.drawing_base64, "mime": body.drawing_mime}, by))
     _FX_TASKS.add(task)
     task.add_done_callback(_FX_TASKS.discard)
     return {"id": cid, "code": code, "status": "designing"}
+
+
+@api.post("/fixture/v2/concepts/{cid}/retry")
+async def fixture_v2_retry(cid: str, user=Depends(require_roles(*_FX_ROLES))):
+    """Run the design again for a concept whose first design did not finish, with the same part,
+    drawing and job; nothing has to be entered again."""
+    if not ANTHROPIC_API_KEY:
+        raise HTTPException(503, "AI is not configured. Set ANTHROPIC_API_KEY in the backend environment.")
+    doc = await db.fixture_concepts.find_one({"id": cid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Concept not found")
+    if doc.get("status") != "failed" or doc.get("scheme"):
+        raise HTTPException(409, "Only a design that did not finish can be run again; use Revise for changes.")
+    step = await _fx_load_file(cid, "part_step")
+    drawing = await _fx_load_file(cid, "drawing")
+    await db.fixture_concepts.update_one({"id": cid}, {"$set": {"status": "designing", "stage": "Starting",
+                                                                "error": "", "updated_at": now_iso()}})
+    by = user.get("name") or user.get("email") or ""
+    task = asyncio.create_task(_fx_design_job(cid, step or "", {"data": drawing or "",
+                                                                "mime": (doc.get("inputs") or {}).get("drawing_mime")}, by))
+    _FX_TASKS.add(task)
+    task.add_done_callback(_FX_TASKS.discard)
+    return {"id": cid, "status": "designing"}
+
+
+class FixtureReferenceIn(BaseModel):
+    operation: str
+    title: str
+    note: str = ""
+    data: str
+    mime: str = ""
+    name: str = ""
+
+
+@api.get("/fixture/v2/references")
+async def fixture_v2_references(operation: str = "", user=Depends(require_roles(*_FX_ROLES))):
+    """Saved Denplex fixtures and concept sketches, to reuse a proven concept (for example the brazing style)."""
+    q = {"operation": operation} if operation else {}
+    return await db.fixture_reference_library.find(q, {"_id": 0, "data": 0}).sort("created_at", -1).to_list(200)
+
+
+@api.get("/fixture/v2/references/{rid}/file")
+async def fixture_v2_reference_file(rid: str, user=Depends(require_roles(*_FX_ROLES))):
+    r = await db.fixture_reference_library.find_one({"id": rid}, {"_id": 0, "data": 1, "mime": 1, "name": 1})
+    if not r:
+        raise HTTPException(404, "Reference not found")
+    return r
+
+
+@api.post("/fixture/v2/references")
+async def fixture_v2_reference_add(body: FixtureReferenceIn, user=Depends(require_roles("admin", "manager"))):
+    op = (body.operation or "").lower()
+    if op not in _fx.OPERATIONS:
+        raise HTTPException(400, "Choose the operation this reference is for.")
+    if not body.title.strip():
+        raise HTTPException(400, "Give the reference a short name, for example 'D-head brazing, 4 pass'.")
+    r = _fx_ref_clean({"data": body.data, "mime": body.mime, "name": body.name, "note": body.note})
+    if await db.fixture_reference_library.count_documents({}) >= 200:
+        raise HTTPException(409, "The reference library is full (200). Delete one you no longer use.")
+    doc = {"id": str(uuid.uuid4()), "operation": op, "title": body.title.strip()[:120], "note": r["note"],
+           "name": r["name"], "mime": r["mime"], "data": r["data"],
+           "created_by_name": user.get("name") or user.get("email") or "", "created_at": now_iso()}
+    await db.fixture_reference_library.insert_one(dict(doc))
+    doc.pop("data")
+    return doc
+
+
+@api.delete("/fixture/v2/references/{rid}")
+async def fixture_v2_reference_delete(rid: str, user=Depends(require_roles("admin", "manager"))):
+    res = await db.fixture_reference_library.delete_one({"id": rid})
+    if not res.deleted_count:
+        raise HTTPException(404, "Reference not found")
+    return {"ok": True}
 
 
 @api.get("/fixture/v2/concepts")
@@ -17129,6 +17321,9 @@ async def fixture_v2_revise(cid: str, body: FixtureReviseIn, user=Depends(requir
     try:
         scheme, info = await _fx.ask_scheme(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, content)
     except _fx.FixtureAIError as e:
+        if e.info:
+            doc.setdefault("ai_runs", []).append(_fx_run_record("failed", e.info, st, e.message[:200]))
+            await _fx_save(doc, None, "revision", user.get("name") or "")
         raise HTTPException(e.status, e.message)
     doc.setdefault("ai_runs", []).append(_fx_run_record("revision", info, st, req[:200]))
     result = await _fx_build_and_finish(doc, scheme, st)
