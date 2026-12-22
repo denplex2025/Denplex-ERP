@@ -16782,6 +16782,7 @@ async def _fx_settings() -> Dict[str, Any]:
             "design_pct": float(val.get("design_pct") or 0),
             "development_assembly_pct": float(val.get("development_assembly_pct") or 0),
             "transport_pct": float(val.get("transport_pct") or 0),
+            "laser_rate_per_m_inr": float(val.get("laser_rate_per_m_inr") or 0),
             "materials": _fx_materials(val.get("materials"))}
 
 
@@ -16824,7 +16825,7 @@ async def fixture_v2_settings_put(body: Dict[str, Any], user=Depends(require_rol
     val = {"parts": parts, "materials": _fx_materials(body.get("materials") or cur["materials"])}
     for k in ("plate_rate_per_kg_inr", "steel_rate_per_kg_inr", "usd_inr", "hydraulic_bar", "pneumatic_bar",
               "machine_rate_inr", "lathe_rate_inr", "drilling_rate_inr", "design_pct",
-              "development_assembly_pct", "transport_pct"):
+              "development_assembly_pct", "transport_pct", "laser_rate_per_m_inr"):
         v = body.get(k, cur.get(k))
         try:
             val[k] = max(0.0, float(v or 0))
@@ -17004,6 +17005,11 @@ async def _fx_build_and_finish(doc: Dict[str, Any], scheme: Dict[str, Any], st: 
             build["files"]["made"] = await _fx_save_file(doc["id"], "made_zip", b["made_zip_base64"],
                                                          f"made_parts_rev{stamp}.zip")
             build["made_parts"] = b.get("made_parts") or []
+        if b.get("dxf_zip_base64"):
+            build["files"]["dxf"] = await _fx_save_file(doc["id"], "dxf_zip", b["dxf_zip_base64"],
+                                                        f"laser_dxf_rev{stamp}.zip")
+        if b.get("laser_parts"):
+            build["laser_parts"] = b["laser_parts"]
     except HTTPException as e:
         build = {"error": f"The 3D model could not be built: {e.detail}"}
     final = _fx.finalise(scheme, feat, inp, machine, build or None, pre["cutting"])
@@ -17266,7 +17272,7 @@ async def fixture_v2_get(cid: str, user=Depends(require_roles(*_FX_ROLES))):
 
 @api.get("/fixture/v2/concepts/{cid}/file/{kind}")
 async def fixture_v2_file(cid: str, kind: str, user=Depends(require_roles(*_FX_ROLES))):
-    if kind not in ("fixture_step", "fixture_glb", "part_step", "made_zip"):
+    if kind not in ("fixture_step", "fixture_glb", "part_step", "made_zip", "dxf_zip"):
         raise HTTPException(404, "Unknown file")
     f = await db.fixture_concept_files.find_one({"concept_id": cid, "kind": kind}, {"_id": 0})
     if not f:
@@ -17326,6 +17332,7 @@ async def fixture_v2_revise(cid: str, body: FixtureReviseIn, user=Depends(requir
             await _fx_save(doc, None, "revision", user.get("name") or "")
         raise HTTPException(e.status, e.message)
     doc.setdefault("ai_runs", []).append(_fx_run_record("revision", info, st, req[:200]))
+    scheme = _fx.keep_template_fields(doc.get("scheme") or {}, scheme)
     result = await _fx_build_and_finish(doc, scheme, st)
     doc["review"] = {**(doc.get("review") or {}), "status": "draft"}
     await _fx_save(doc, result, "revision", user.get("name") or "", req)

@@ -23,7 +23,8 @@ const OPS = [["milling", "VMC milling"], ["drilling", "Drilling"], ["turning", "
   ["welding", "Welding"], ["brazing", "Brazing"], ["assembly", "Assembly"], ["inspection", "Inspection"], ["leak_test", "Leak test"]];
 const MACHINING = new Set(["milling", "drilling", "turning", "grinding"]);
 const CLAMPING = [["manual", "Manual"], ["hydraulic", "Hydraulic"], ["pneumatic", "Pneumatic"]];
-const LOC_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block", "cradle_post", "comb_bar"];
+const LOC_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block", "cradle_post", "comb_bar", "finger_plate", "finger_l"];
+const BRAZING_STYLES = [["finger", "Separate finger plates"], ["top_bar", "One top bar"]];
 const MAX_REFS = 4;
 const SUP_TYPES = ["work_support", "adjustable_screw", "spring_support"];
 const CLAMP_TYPES = ["swing_clamp", "strap_clamp", "screw_clamp", "cam_clamp", "wedge_clamp", "toggle_clamp", "push_cylinder"];
@@ -156,7 +157,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
   const [f, setF] = useState({
     part_name: "", customer: "", material: "", operation: "milling", machine_id: "", clamping: "hydraulic",
     pressure_bar: "", batch_qty: "", stations: "", part_tol_mm: "", tool_dia_mm: "", ap_mm: "",
-    make_or_buy: "either",
+    make_or_buy: "either", brazing_style: "finger", check_holes: false,
     part_flexible: false, machined_text: "", notes: "", datums: { a: "", b: "", c: "" },
     machined_faces: [], machined_holes: [], part_size_mm: { x: "", y: "", z: "" },
   });
@@ -304,7 +305,12 @@ function NewConcept({ onBack, onStarted, onSettings }) {
                 {feat.tubes && ["brazing", "welding"].includes(f.operation) ? (
                   <div className="mt-4 rounded-md border border-green-200 bg-green-50 px-3 py-2.5 text-sm" data-testid="fx-tube-plan">
                     <div className="font-medium text-green-900">Pipe with child tubes: your standard brazing fixture</div>
-                    <div className="text-green-900 mt-0.5">Main pipe Ø{feat.tubes.main_od}{feat.tubes.legs?.length > 1 ? " (U shape)" : ""} with {feat.tubes.children?.length} child tube{feat.tubes.children?.length === 1 ? "" : "s"}. The ERP lays it flat on U-slot posts with the child tubes up in a slotted top bar, sized from the part itself. No AI is needed, so it costs nothing.</div>
+                    <div className="text-green-900 mt-0.5">Main pipe Ø{feat.tubes.main_od}{feat.tubes.legs?.length > 1 ? " (U shape)" : ""} with {feat.tubes.children?.length} child tube{feat.tubes.children?.length === 1 ? "" : "s"}. {f.brazing_style === "top_bar"
+                      ? "The ERP lays it on U-slot posts with the child tubes held in one slotted top bar, sized from the part itself."
+                      : "The ERP cuts everything from 10 mm MS on the laser: a base with most of it cut away, and a slotted finger plate for the main pipe and for each child tube's end."} No AI is needed, so it costs nothing.</div>
+                    <div className="mt-2.5 text-[13px] font-medium text-green-900">Tube holders</div>
+                    <div className="mt-1" data-testid="fx-brazing-style"><Pills options={BRAZING_STYLES} value={f.brazing_style} onChange={(v) => set("brazing_style", v)} /></div>
+                    <label className="mt-2.5 flex items-center gap-2 text-[13px] text-green-900" data-testid="fx-check-holes"><input type="checkbox" checked={!!f.check_holes} onChange={(e) => set("check_holes", e.target.checked)} className="h-4 w-4 accent-red-600" /> Add a row of holes to check the part after brazing</label>
                   </div>
                 ) : (
                 <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm">
@@ -483,6 +489,7 @@ function ConceptView({ id, onBack }) {
         <span className={`px-3 py-1.5 rounded-full text-[13px] font-semibold ${REVIEW_CLS[rv]}`}>{REVIEW_LABEL[rv]}</span>
         {c.build?.files?.step && <DownloadBtn id={c.id} kind="fixture_step" label="Download STEP" name={`${c.code}_rev${c.revision}.step`} />}
         {c.build?.files?.made && <DownloadBtn id={c.id} kind="made_zip" label="Made parts (STEP)" name={`${c.code}_rev${c.revision}_made_parts.zip`} />}
+        {c.build?.files?.dxf && <DownloadBtn id={c.id} kind="dxf_zip" label="Laser files (DXF)" name={`${c.code}_rev${c.revision}_laser_dxf.zip`} />}
       </> : null} />
   );
   if (c.status === "designing") {
@@ -728,8 +735,11 @@ function BomTab({ c }) {
           </table>
           <p className="text-xs text-slate-500 px-4 pb-3">Each part's STEP is in Made parts (STEP) at the top, for its drawing. Sizes come from the clamping force and a bending check; see Checks.</p>
         </Card>)}
-      {!!b.unpriced?.length && <p className="text-sm text-amber-800">{b.unpriced.length} lines have no price yet. Fill them once in Parts and prices on the concepts list; every concept after that is priced.</p>}
-      <p className="text-xs text-slate-500">Plate machining is a rule of thumb (1.5 h plus about 10 min per mounted element) at the machine's rate, drilling at the drilling rate, made parts by weight and hours. Design, development and transport are added as the percentages in Rates. Lead time is the longest bought-out item plus machining and 3 days for assembly.</p>
+      {b.laser && !!b.missing_rates?.length && <p className="text-sm text-amber-800">To price the laser-cut parts, fill in {b.missing_rates.join(" and ")} once in Parts and prices, under Rates and Raw material.</p>}
+      {!b.laser && !!b.unpriced?.length && <p className="text-sm text-amber-800">{b.unpriced.length} lines have no price yet. Fill them once in Parts and prices on the concepts list; every concept after that is priced.</p>}
+      {b.laser
+        ? <p className="text-xs text-slate-500">Every part is cut on the laser from MS plate: steel by weight at the MS rate, plus {b.laser_cut_m} m of cutting at the laser rate. No machining. Tack welding the fingers in is part of Development and assembly. Laser files (DXF) at the top has one DXF for each different part.</p>
+        : <p className="text-xs text-slate-500">Plate machining is a rule of thumb (1.5 h plus about 10 min per mounted element) at the machine's rate, drilling at the drilling rate, made parts by weight and hours. Design, development and transport are added as the percentages in Rates. Lead time is the longest bought-out item plus machining and 3 days for assembly.</p>}
     </div>
   );
 }
@@ -827,6 +837,10 @@ function PartsDialog({ open, onOpenChange }) {
                 {num("machine_rate_inr", "Machining (VMC)", "Used when the machine has no rate of its own.")}
                 {num("lathe_rate_inr", "Lathe")}
                 {num("drilling_rate_inr", "Drilling")}
+              </div>
+              <h3 className="text-sm font-semibold mt-4 mb-2">Laser cutting (₹ per metre of cut)</h3>
+              <div className="grid sm:grid-cols-3 gap-3">
+                {num("laser_rate_per_m_inr", "MS plate, up to 10 mm", "Prices brazing fixtures cut on the laser.")}
               </div>
               <h3 className="text-sm font-semibold mt-4 mb-2">Added on top (% of parts and machining)</h3>
               <div className="grid sm:grid-cols-3 gap-3">
