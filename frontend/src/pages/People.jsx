@@ -65,7 +65,7 @@ function Notes({ row, onSaved }) {
   );
 }
 
-function PersonRow({ row, checked, onCheck, onChange, labels, canRemove }) {
+function PersonRow({ row, checked, onCheck, onChange, labels, canRemove, onFind }) {
   const look = LOOK[row.looking?.level];
   const setStatus = async (status) => {
     try { await api.patch(`/people/${row.id}`, { status }); onChange(); }
@@ -112,7 +112,12 @@ function PersonRow({ row, checked, onCheck, onChange, labels, canRemove }) {
           <button type="button" className="flex items-center gap-1.5 text-left text-[13px] text-slate-800 hover:underline" onClick={() => copy(row.email, "Email")} title="Copy email">
             <Mail className="h-3.5 w-3.5 text-slate-400" /> <span className="truncate max-w-[14rem]">{row.email}</span>
           </button>
-        ) : <div className="text-xs text-slate-400">{row.email_state === "none" ? "No email found" : "No email yet"}</div>}
+        ) : (
+          <div className="text-xs text-slate-400">
+            {row.email_state === "none" ? "No email found" : "No email yet"}
+            {onFind && row.email_state !== "none" ? <> · <button type="button" className="text-slate-600 underline hover:text-slate-900" onClick={onFind}>Find</button></> : null}
+          </div>
+        )}
         {row.phone ? (
           <button type="button" className="mt-1 flex items-center gap-1.5 text-[13px] text-slate-800 hover:underline tabular-nums" onClick={() => copy(row.phone, "Number")} title="Copy number">
             <Phone className="h-3.5 w-3.5 text-slate-400" /> {row.phone}
@@ -289,30 +294,58 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
   );
 }
 
-function ContactDialog({ ids, phone, onClose, onDone }) {
+function ContactDialog({ ids, note, onClose, onDone }) {
   const [busy, setBusy] = useState(false);
+  const [phone, setPhone] = useState(false);
+  const [result, setResult] = useState(null);
   const n = ids?.length || 0;
+  useEffect(() => { if (n) { setResult(null); setPhone(false); } }, [n, ids]);
   const max = n * (1 + (phone ? 8 : 0));
   const go = async () => {
     setBusy(true);
     try {
       const r = await api.post("/people/contact", { ids, phone });
-      const d = r.data;
-      toast.success(`${d.emails} emails${phone ? `, ${d.phones} mobiles` : ""} found${d.phones_pending ? `. ${d.phones_pending} mobiles still on their way` : ""}`);
-      if (d.errors?.length) toast.error(`Apollo said: ${d.errors[0]}`);
-      onClose(); onDone();
+      setResult(r.data); onDone();
     } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't ask Apollo"); }
     finally { setBusy(false); }
   };
+  const opt = (title, sub, value) => (
+    <label className={`flex cursor-pointer gap-2.5 rounded-sm border px-3 py-2 ${phone === value ? "border-slate-800 bg-slate-50" : "border-slate-200"}`}>
+      <input type="radio" name="contact-kind" className="mt-1 accent-red-600" checked={phone === value} onChange={() => setPhone(value)} />
+      <span><span className="block text-slate-900">{title}</span><span className="block text-xs text-slate-500">{sub}</span></span>
+    </label>
+  );
   return (
     <Dialog open={n > 0} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-md">
-        <DialogHeader><DialogTitle>{phone ? "Get work email and mobile" : "Get work email"} for {n} {n === 1 ? "person" : "people"}</DialogTitle></DialogHeader>
-        <p className="text-sm text-slate-700">Apollo charges 1 credit for each email it finds{phone ? " and 8 more for each mobile number" : ""}, and nothing when it finds nothing. This can use up to <span className="font-semibold">{max} Apollo credits</span>.</p>
-        {phone ? <p className="text-sm text-slate-600">Mobile numbers can take a few minutes to arrive. The list fills them in as they come.</p> : null}
+        <DialogHeader><DialogTitle>Find contact details for {n} {n === 1 ? "person" : "people"}</DialogTitle></DialogHeader>
+        {result ? (
+          <div className="space-y-2 text-sm" data-testid="people-contact-result" aria-live="polite">
+            <p className="text-slate-900">
+              Apollo checked {result.checked} of {result.asked}: <span className="font-semibold">{result.emails}</span> work {result.emails === 1 ? "email" : "emails"} found
+              {phone ? <>, <span className="font-semibold">{result.phones}</span> {result.phones === 1 ? "mobile" : "mobiles"}</> : null}
+              {result.phones_pending ? `, ${result.phones_pending} mobiles still on their way` : ""}.
+            </p>
+            {result.not_found ? <p className="text-slate-600">{result.not_found} had nothing in Apollo. Those cost no credits.</p> : null}
+            <p className="text-slate-600">Credits used: at most {result.credits_max}.</p>
+            {result.stopped ? <p className="rounded-sm border border-amber-300 bg-amber-50 px-2.5 py-2 text-amber-900">{result.stopped}</p> : null}
+          </div>
+        ) : (
+          <div className="space-y-3 text-sm">
+            {note ? <p className="text-slate-600">{note}</p> : null}
+            <div className="space-y-2">
+              {opt("Work email only", "1 Apollo credit for each email found", false)}
+              {opt("Work email and mobile", "1 credit for the email and 8 more for each mobile found", true)}
+            </div>
+            <p className="text-slate-700">Nothing is charged when Apollo finds nothing. This uses up to <span className="font-semibold">{max} Apollo credits</span>.</p>
+            {phone ? <p className="text-xs text-slate-500">Mobiles can take a few minutes; the list fills them in as they arrive. Apollo may not give mobiles on its Free plan.</p> : null}
+          </div>
+        )}
         <DialogFooter>
-          <Button variant="outline" className="rounded-sm" onClick={onClose}>Cancel</Button>
-          <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={go} disabled={busy}>{busy ? "Asking Apollo…" : `Use up to ${max} credits`}</Button>
+          <Button variant="outline" className="rounded-sm" onClick={onClose}>{result ? "Close" : "Cancel"}</Button>
+          {result ? null : (
+            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={go} disabled={busy}>{busy ? "Asking Apollo…" : `Use up to ${max} credits`}</Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -371,6 +404,14 @@ export default function People() {
   };
 
   const conn = data?.connected || {};
+  const contactTargets = picked.length
+    ? { ids: picked, note: "" }
+    : (() => {
+      const missing = rows.filter((r) => !r.email && r.email_state !== "none").map((r) => r.id);
+      const ids = missing.slice(0, 50);
+      return { ids, note: `Nobody is picked, so this checks the ${ids.length} people shown without an email${missing.length > 50 ? " (the first 50)" : ""}. Tick rows to choose instead.` };
+    })();
+  const openContact = () => setContact(contactTargets);
   const counts = data?.counts || {};
   const labels = { roles: data?.roles || {}, fields: data?.fields || {} };
   const roleOptions = tab === "buyer" || tab === "candidate" ? (labels.roles[tab] || {}) : {};
@@ -389,6 +430,10 @@ export default function People() {
             <input ref={fileRef} type="file" accept=".csv" className="hidden" onChange={(e) => importFile(e.target.files?.[0])} />
             <Button variant="outline" className="rounded-sm" onClick={() => fileRef.current?.click()}>
               <Upload className="h-4 w-4 mr-1.5" /> Import CSV
+            </Button>
+            <Button variant="outline" className="rounded-sm" onClick={openContact} disabled={!conn.apollo || !contactTargets.ids.length} data-testid="people-contact"
+              title={conn.apollo ? "" : "Add the Apollo key in Settings, People data"}>
+              <Mail className="h-4 w-4 mr-1.5" /> Find contact details{picked.length ? ` (${picked.length})` : ""}
             </Button>
             <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={() => setFind(true)} disabled={!conn.coresignal} data-testid="people-find">
               <UserSearch className="h-4 w-4 mr-1.5" /> Find people
@@ -470,8 +515,7 @@ export default function People() {
         {picked.length ? (
           <div className="flex flex-wrap items-center gap-2 px-4 py-2 bg-slate-50 border-b border-slate-100 text-sm">
             <span className="text-slate-700">{picked.length} picked</span>
-            <Button size="sm" variant="outline" className="rounded-sm" disabled={!conn.apollo} onClick={() => setContact({ ids: picked, phone: false })}>Get work emails</Button>
-            <Button size="sm" variant="outline" className="rounded-sm" disabled={!conn.apollo} onClick={() => setContact({ ids: picked, phone: true })}>Get emails and mobiles</Button>
+            <Button size="sm" variant="outline" className="rounded-sm" disabled={!conn.apollo} onClick={() => setContact({ ids: picked })}>Find contact details</Button>
             <button type="button" className="text-xs text-slate-500 underline" onClick={() => setPicked([])}>Clear</button>
           </div>
         ) : null}
@@ -492,6 +536,7 @@ export default function People() {
               <tbody>
                 {rows.map((r) => (
                   <PersonRow key={r.id} row={r} labels={labels} onChange={load} canRemove={data?.is_admin || data?.can_remove}
+                    onFind={conn.apollo ? () => setContact({ ids: [r.id] }) : null}
                     checked={picked.includes(r.id)}
                     onCheck={(on) => setPicked((p) => (on ? [...p, r.id] : p.filter((x) => x !== r.id)))} />
                 ))}
@@ -507,7 +552,7 @@ export default function People() {
 
       <FindDialog open={find} onOpenChange={setFind} labels={labels} cities={cities} radii={radii}
         defaultKind={tab} onAdded={load} />
-      <ContactDialog ids={contact?.ids} phone={contact?.phone} onClose={() => setContact(null)} onDone={() => { setPicked([]); load(); }} />
+      <ContactDialog ids={contact?.ids} note={contact?.note} onClose={() => setContact(null)} onDone={() => { setPicked([]); load(); }} />
     </div>
   );
 }

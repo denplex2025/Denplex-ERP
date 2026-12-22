@@ -14420,6 +14420,23 @@ async def people_find_job(job_id: str, user=Depends(require_roles(*_PD_ROLES))):
     return out
 
 
+_PD_APOLLO_GAP = 1.3   # seconds between Apollo calls
+
+
+def _pd_apollo_refusal(code: int, text: str) -> str:
+    low = text.lower()
+    if code == 401:
+        return "Apollo says the API key isn't valid. Copy it again from Apollo, Settings, Integrations, API, and save it in Settings, People data."
+    if code in (402,) or "credit" in low:
+        return "Apollo says the account is out of credits for this. Credits are under Settings, Billing and credits in Apollo."
+    if code == 403:
+        return ("Apollo refused this call for the account's plan. Apollo limits some API calls, and mobile numbers, "
+                "on its Free plan; Apollo, Settings, Billing and credits shows what the plan includes.")
+    if code == 429:
+        return "Apollo says too many calls for now. Wait a minute and try the rest."
+    return f"Apollo refused the request ({code}). {text[:140]}"
+
+
 class PeopleContactIn(BaseModel):
     ids: List[str]
     phone: bool = False
@@ -14461,25 +14478,37 @@ async def people_contact(body: PeopleContactIn, user=Depends(require_roles(*_PD_
     key = _dec(c.get("apollo_key_encrypted", ""))
     if not key:
         raise HTTPException(400, "Add the Apollo API key in Settings, People data first")
-    found_email = found_phone = pending = 0
+    found_email = found_phone = pending = not_found = checked = 0
     errors: List[str] = []
+    stop = ""
     async with httpx.AsyncClient(timeout=45) as cx:
-        for pid in ids:
+        for n, pid in enumerate(ids):
             r = await db.people.find_one({"id": pid}, {"_id": 0})
             if not r:
                 continue
+            if n:
+                await asyncio.sleep(_PD_APOLLO_GAP)     # Apollo's Free plan allows 50 calls a minute
+            res = None
             try:
-                res = await cx.post(_pd.APOLLO_MATCH_URL, params=_pd.apollo_params(r, body.phone),
-                                    headers={"x-api-key": key, "accept": "application/json"})
+                for attempt in range(3):
+                    res = await cx.post(_pd.APOLLO_MATCH_URL, params=_pd.apollo_params(r, body.phone),
+                                        headers={"x-api-key": key, "accept": "application/json"})
+                    if res.status_code != 429:
+                        break
+                    await asyncio.sleep(_pd_retry_after(res, attempt + 2))
             except httpx.HTTPError as e:
                 errors.append(type(e).__name__)
                 continue
             if res.status_code >= 400:
                 errors.append(f"{res.status_code}: {_pd_redact(res.text, key)[:120]}")
-                if res.status_code in (401, 403, 422, 429):
+                if res.status_code in (401, 402, 403, 422, 429):
+                    stop = _pd_apollo_refusal(res.status_code, _pd_redact(res.text, key))
                     break
                 continue
+            checked += 1
             got = _pd.from_apollo_match(res.json())
+            if not got.get("email") and not got.get("phone") and not got.get("phone_request_id") and not r.get("email"):
+                not_found += 1
             upd: Dict[str, Any] = {"contact_checked_at": now_iso(), "contact_checked_by": user["name"]}
             if got.get("apollo_id"):
                 upd["source_ids.apollo"] = got["apollo_id"]
@@ -14504,8 +14533,9 @@ async def people_contact(body: PeopleContactIn, user=Depends(require_roles(*_PD_
         await _pd_note_error("apollo", errors[0])
     await write_audit(user["name"], "people_contact", "people", None,
                       {"asked": len(ids), "phone": body.phone, "emails": found_email, "phones": found_phone})
-    return {"asked": len(ids), "emails": found_email, "phones": found_phone, "phones_pending": pending,
-            "errors": errors[:3]}
+    return {"asked": len(ids), "checked": checked, "emails": found_email, "phones": found_phone,
+            "phones_pending": pending, "not_found": not_found, "stopped": stop, "errors": errors[:3],
+            "credits_max": found_email * _pd.APOLLO_EMAIL_CREDITS + (found_phone + pending) * _pd.APOLLO_PHONE_CREDITS}
 
 
 class PeopleUpdateIn(BaseModel):
