@@ -14031,7 +14031,7 @@ async def import_tenders(file: UploadFile = File(...), user=Depends(require_role
 #   email, a phone Apollo returns, status and notes. Read by admin, manager and sales; nobody is
 #   contacted from here.
 # Searches: db.people_searches keeps a Coresignal search's ids for an hour so "Add" fetches what
-#   the count showed.
+#   the count showed. Runs: db.people_jobs tracks a fetch run (progress, the ids that failed) for a day.
 import people_dir as _pd
 
 _PD_KEY = "people_dir"
@@ -14086,7 +14086,7 @@ async def put_people_settings(body: PeopleSettingsIn, user=Depends(require_roles
     upd: Dict[str, Any] = {}
     audit: Dict[str, Any] = {}
     for prov, key in (("coresignal", body.coresignal_key), ("apollo", body.apollo_key)):
-        key = (key or "").strip()
+        key = _pd.clean_key(key)
         if not key:
             continue
         if len(key) < 12 or len(key) > 4000 or re.search(r"\s", key):
@@ -14216,10 +14216,68 @@ class PeopleFindIn(BaseModel):
 
 async def _pd_coresignal_key() -> str:
     c = await _pd_cfg()
-    key = _dec(c.get("coresignal_key_encrypted", ""))
+    key = _pd.clean_key(_dec(c.get("coresignal_key_encrypted", "")))
     if not key:
         raise HTTPException(400, "Add the Coresignal API key in Settings, People data first")
     return key
+
+
+# Coresignal allows 5 requests a second on its trial, Mini and Starter plans (10 and up on bigger
+# plans), shared by search and collect. The ERP keeps to 3 a second across all its calls and waits
+# out a 429; Coresignal bills only 200 answers, so a refused call costs nothing.
+_PD_CS_PER_SEC = 3.0
+_PD_CS_TRIES = 6
+_pd_cs_lock = asyncio.Lock()
+_pd_cs_last = [0.0]
+
+
+async def _pd_cs_pace():
+    async with _pd_cs_lock:
+        loop = asyncio.get_running_loop()
+        wait = _pd_cs_last[0] + 1.0 / _PD_CS_PER_SEC - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _pd_cs_last[0] = loop.time()
+
+
+def _pd_retry_after(res: "httpx.Response", attempt: int) -> float:
+    try:
+        v = float(res.headers.get("retry-after") or 0)
+    except ValueError:
+        v = 0
+    return min(30.0, v if v > 0 else 1.5 * (2 ** attempt))
+
+
+async def _pd_cs_call(cx: "httpx.AsyncClient", method: str, url: str, key: str, **kw) -> "httpx.Response":
+    """Calls Coresignal with the key in its "apikey" header, as its docs say, paced to the rate
+    limit. A 429 is waited out and tried again. Some older keys are tokens that only work as
+    "Authorization: Bearer", so a 401 is tried once that way too."""
+    base = {"accept": "application/json"}
+    auth = {"apikey": key}
+    res = None
+    for attempt in range(_PD_CS_TRIES):
+        await _pd_cs_pace()
+        res = await cx.request(method, url, headers={**base, **auth}, **kw)
+        if res.status_code == 401 and "apikey" in auth:
+            auth = {"Authorization": f"Bearer {key}"}
+            await _pd_cs_pace()
+            alt = await cx.request(method, url, headers={**base, **auth}, **kw)
+            if alt.status_code == 401:
+                return res
+            res = alt
+        if res.status_code != 429:
+            return res
+        await asyncio.sleep(_pd_retry_after(res, attempt))
+    return res
+
+
+def _pd_cs_refusal(code: int, msg: str, key: str) -> str:
+    if code == 401:
+        return ("Coresignal says the API key isn't valid (401). In Coresignal's dashboard, open API Keys, copy the key "
+                f"again and paste it in Settings, People data. The saved key ends in {key[-4:]}.")
+    if code == 402:
+        return "Coresignal says the account has no API credits left (402)."
+    return f"Coresignal refused the search ({code}). {msg[:160]}"
 
 
 @api.post("/people/find/count")
@@ -14232,14 +14290,13 @@ async def people_find_count(body: PeopleFindIn, user=Depends(require_roles(*_PD_
     query = _pd.build_coresignal_query(body.kind, body.roles, body.fields, area)
     try:
         async with httpx.AsyncClient(timeout=60) as cx:
-            res = await cx.post(f"{_pd.CORESIGNAL_BASE}/search/es_dsl", json=query,
-                                headers={"apikey": key, "accept": "application/json"})
+            res = await _pd_cs_call(cx, "POST", f"{_pd.CORESIGNAL_BASE}/search/es_dsl", key, json=query)
     except httpx.HTTPError as e:
         raise HTTPException(502, f"Couldn't reach Coresignal ({type(e).__name__})")
     if res.status_code >= 400:
         msg = _pd_redact(res.text, key)
         await _pd_note_error("coresignal", f"Search refused ({res.status_code}): {msg}")
-        raise HTTPException(502, f"Coresignal refused the search ({res.status_code}). {msg[:160]}")
+        raise HTTPException(502, _pd_cs_refusal(res.status_code, msg, key))
     ids = _pd.search_ids(res.json())
     try:
         total = int(res.headers.get("x-total-count") or len(ids))
@@ -14264,39 +14321,120 @@ class PeopleAddIn(BaseModel):
     limit: int = 20
 
 
-@api.post("/people/find/add")
-async def people_find_add(body: PeopleAddIn, user=Depends(require_roles(*_PD_ROLES))):
-    """Fetches up to `limit` profiles from a counted search. Coresignal bills each one fetched."""
-    s = await db.people_searches.find_one({"id": body.search_id}, {"_id": 0})
-    if not s:
-        raise HTTPException(404, "That search has expired. Count again.")
-    key = await _pd_coresignal_key()
-    limit = max(1, min(_PD_MAX_ADD, int(body.limit or 1)))
-    ids = (s.get("ids") or [])[:limit]
-    sem = asyncio.Semaphore(4)
-    recs: List[Dict[str, Any]] = []
+def _pd_job_out(j: Dict[str, Any]) -> Dict[str, Any]:
+    j = {k: v for k, v in j.items() if k not in ("_id", "at_dt")}
+    if j.get("state") == "running" and j.get("updated_at", "") < (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat():
+        j["state"] = "stopped"      # the server restarted mid-run; the profiles saved so far are kept
+    j["failed"] = len(j.get("failed_ids") or [])
+    j.pop("failed_ids", None)
+    return j
+
+
+async def _pd_run_add(job_id: str, search_id: str, kind: str, ids: List[int], key: str, by: str):
+    """Fetches the profiles one by one at Coresignal's pace and saves each as it lands, so a stop
+    halfway never loses (or re-bills) the ones already fetched."""
+    sem = asyncio.Semaphore(3)
+    failed: List[int] = []
     errors: List[str] = []
+    tally = {"done": 0, "fetched": 0, "new": 0, "updated": 0, "skipped": 0}
+
+    async def push():
+        await db.people_jobs.update_one({"id": job_id}, {"$set": {**tally, "errors": errors[:3], "updated_at": now_iso(),
+                                                                  "failed_ids": failed}})
 
     async def one(cx, pid):
         async with sem:
             try:
-                r = await cx.get(f"{_pd.CORESIGNAL_BASE}/collect/{pid}", headers={"apikey": key, "accept": "application/json"})
+                if await db.people.find_one({"source_ids.coresignal": pid}, {"_id": 1}):
+                    tally["skipped"] += 1           # already in the directory: not fetched, not billed
+                    return
+                r = await _pd_cs_call(cx, "GET", f"{_pd.CORESIGNAL_BASE}/collect/{pid}", key)
                 if r.status_code == 200:
-                    recs.append(_pd.from_coresignal(r.json(), s["kind"]))
-                elif r.status_code != 404:
+                    n, u = await _pd_save([_pd.from_coresignal(r.json(), kind)], by)
+                    tally["fetched"] += 1
+                    tally["new"] += n
+                    tally["updated"] += u
+                elif r.status_code == 404:
+                    tally["skipped"] += 1           # profile gone from Coresignal
+                else:
+                    failed.append(pid)
                     errors.append(f"{r.status_code}: {_pd_redact(r.text, key)[:120]}")
-            except httpx.HTTPError as e:
+            except Exception as e:  # noqa: BLE001 — one bad profile mustn't stop the run
+                failed.append(pid)
                 errors.append(type(e).__name__)
+            finally:
+                tally["done"] += 1
+                await push()
 
-    async with httpx.AsyncClient(timeout=60) as cx:
-        await asyncio.gather(*(one(cx, i) for i in ids))
-    new, upd = await _pd_save(recs, user["name"])
+    try:
+        async with httpx.AsyncClient(timeout=60) as cx:
+            await asyncio.gather(*(one(cx, i) for i in ids))
+    finally:
+        # Put the ones that didn't come through back at the front, so "Fetch the rest" retries them.
+        s = await db.people_searches.find_one({"id": search_id}, {"_id": 0, "ids": 1})
+        if s is not None and failed:
+            await db.people_searches.update_one({"id": search_id}, {"$set": {"ids": failed + [i for i in (s.get("ids") or []) if i not in failed]}})
+        await db.people_jobs.update_one({"id": job_id}, {"$set": {**tally, "failed_ids": failed, "errors": errors[:3],
+                                                                  "state": "done", "updated_at": now_iso()}})
+        if errors:
+            await _pd_note_error("coresignal", f"Some profiles weren't fetched: {errors[0]}")
+        await write_audit(by, "people_add", "people", search_id,
+                          {"asked": len(ids), "fetched": tally["fetched"], "new": tally["new"], "failed": len(failed)})
+
+
+@api.post("/people/find/add")
+async def people_find_add(body: PeopleAddIn, user=Depends(require_roles(*_PD_ROLES))):
+    """Starts fetching up to `limit` profiles from a counted search. Coresignal bills each one it
+    sends; the ERP keeps to its rate limit and never fetches a profile already in the directory.
+    Poll GET /people/find/jobs/{id} for progress."""
+    s = await db.people_searches.find_one({"id": body.search_id}, {"_id": 0})
+    if not s:
+        raise HTTPException(404, "That search has expired. Count again.")
+    running = await db.people_jobs.find_one({"search_id": body.search_id, "state": "running"}, {"_id": 0})
+    if running and _pd_job_out(dict(running))["state"] == "running":
+        return _pd_job_out(running)
+    key = await _pd_coresignal_key()
+    limit = max(1, min(_PD_MAX_ADD, int(body.limit or 1)))
+    ids = (s.get("ids") or [])[:limit]
     await db.people_searches.update_one({"id": body.search_id}, {"$set": {"ids": (s.get("ids") or [])[limit:]}})
-    if errors:
-        await _pd_note_error("coresignal", f"Some profiles weren't fetched: {errors[0]}")
-    await write_audit(user["name"], "people_add", "people", body.search_id,
-                      {"asked": len(ids), "fetched": len(recs), "new": new})
-    return {"asked": len(ids), "fetched": len(recs), "new": new, "updated": upd, "errors": errors[:3]}
+    job = {"id": new_id(), "search_id": body.search_id, "kind": s["kind"], "total": len(ids), "done": 0,
+           "fetched": 0, "new": 0, "updated": 0, "skipped": 0, "failed_ids": [], "errors": [],
+           "state": "running", "by": user["name"], "at": now_iso(), "updated_at": now_iso(),
+           "at_dt": datetime.now(timezone.utc)}
+    await db.people_jobs.insert_one(dict(job))
+    t = asyncio.create_task(_pd_run_add(job["id"], body.search_id, s["kind"], ids, key, user["name"]))
+    _pd_tasks.add(t)
+    t.add_done_callback(_pd_tasks.discard)
+    return _pd_job_out(job)
+
+
+@api.get("/people/find/jobs/{job_id}")
+async def people_find_job(job_id: str, user=Depends(require_roles(*_PD_ROLES))):
+    j = await db.people_jobs.find_one({"id": job_id}, {"_id": 0})
+    if not j:
+        raise HTTPException(404, "That run has expired")
+    s = await db.people_searches.find_one({"id": j["search_id"]}, {"_id": 0, "ids": 1})
+    out = _pd_job_out(j)
+    out["search_left"] = len((s or {}).get("ids") or []) if s else 0
+    out["search_open"] = bool(s)
+    return out
+
+
+_PD_APOLLO_GAP = 1.3   # seconds between Apollo calls
+
+
+def _pd_apollo_refusal(code: int, text: str) -> str:
+    low = text.lower()
+    if code == 401:
+        return "Apollo says the API key isn't valid. Copy it again from Apollo, Settings, Integrations, API, and save it in Settings, People data."
+    if code in (402,) or "credit" in low:
+        return "Apollo says the account is out of credits for this. Credits are under Settings, Billing and credits in Apollo."
+    if code == 403:
+        return ("Apollo refused this call for the account's plan. Apollo limits some API calls, and mobile numbers, "
+                "on its Free plan; Apollo, Settings, Billing and credits shows what the plan includes.")
+    if code == 429:
+        return "Apollo says too many calls for now. Wait a minute and try the rest."
+    return f"Apollo refused the request ({code}). {text[:140]}"
 
 
 class PeopleContactIn(BaseModel):
@@ -14340,25 +14478,37 @@ async def people_contact(body: PeopleContactIn, user=Depends(require_roles(*_PD_
     key = _dec(c.get("apollo_key_encrypted", ""))
     if not key:
         raise HTTPException(400, "Add the Apollo API key in Settings, People data first")
-    found_email = found_phone = pending = 0
+    found_email = found_phone = pending = not_found = checked = 0
     errors: List[str] = []
+    stop = ""
     async with httpx.AsyncClient(timeout=45) as cx:
-        for pid in ids:
+        for n, pid in enumerate(ids):
             r = await db.people.find_one({"id": pid}, {"_id": 0})
             if not r:
                 continue
+            if n:
+                await asyncio.sleep(_PD_APOLLO_GAP)     # Apollo's Free plan allows 50 calls a minute
+            res = None
             try:
-                res = await cx.post(_pd.APOLLO_MATCH_URL, params=_pd.apollo_params(r, body.phone),
-                                    headers={"x-api-key": key, "accept": "application/json"})
+                for attempt in range(3):
+                    res = await cx.post(_pd.APOLLO_MATCH_URL, params=_pd.apollo_params(r, body.phone),
+                                        headers={"x-api-key": key, "accept": "application/json"})
+                    if res.status_code != 429:
+                        break
+                    await asyncio.sleep(_pd_retry_after(res, attempt + 2))
             except httpx.HTTPError as e:
                 errors.append(type(e).__name__)
                 continue
             if res.status_code >= 400:
                 errors.append(f"{res.status_code}: {_pd_redact(res.text, key)[:120]}")
-                if res.status_code in (401, 403, 422, 429):
+                if res.status_code in (401, 402, 403, 422, 429):
+                    stop = _pd_apollo_refusal(res.status_code, _pd_redact(res.text, key))
                     break
                 continue
+            checked += 1
             got = _pd.from_apollo_match(res.json())
+            if not got.get("email") and not got.get("phone") and not got.get("phone_request_id") and not r.get("email"):
+                not_found += 1
             upd: Dict[str, Any] = {"contact_checked_at": now_iso(), "contact_checked_by": user["name"]}
             if got.get("apollo_id"):
                 upd["source_ids.apollo"] = got["apollo_id"]
@@ -14383,8 +14533,9 @@ async def people_contact(body: PeopleContactIn, user=Depends(require_roles(*_PD_
         await _pd_note_error("apollo", errors[0])
     await write_audit(user["name"], "people_contact", "people", None,
                       {"asked": len(ids), "phone": body.phone, "emails": found_email, "phones": found_phone})
-    return {"asked": len(ids), "emails": found_email, "phones": found_phone, "phones_pending": pending,
-            "errors": errors[:3]}
+    return {"asked": len(ids), "checked": checked, "emails": found_email, "phones": found_phone,
+            "phones_pending": pending, "not_found": not_found, "stopped": stop, "errors": errors[:3],
+            "credits_max": found_email * _pd.APOLLO_EMAIL_CREDITS + (found_phone + pending) * _pd.APOLLO_PHONE_CREDITS}
 
 
 class PeopleUpdateIn(BaseModel):
@@ -14457,6 +14608,8 @@ async def _pd_startup():
         await db.people.create_index("source_ids.coresignal")
         await db.people_searches.create_index("at_dt", expireAfterSeconds=3600)
         await db.people_searches.create_index("id", unique=True)
+        await db.people_jobs.create_index("at_dt", expireAfterSeconds=86400)
+        await db.people_jobs.create_index("id", unique=True)
     except Exception as e:
         logging.warning("people index: %s", type(e).__name__)
 
