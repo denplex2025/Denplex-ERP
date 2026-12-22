@@ -359,7 +359,8 @@ def readiness(inp: Dict[str, Any], features: Optional[Dict[str, Any]]) -> Dict[s
     plan = "tube_template" if (t and not (inp.get("datums") or {}).get("a") and not inp.get("use_ai")) else "ai"
     return {"ready": not missing, "missing": missing, "warnings": warnings, "plan": plan,
             "tubes": ({"main_od": t.get("main_od"), "children": len(t.get("children") or []),
-                       "legs": len(t.get("legs") or [])} if t else None)}
+                       "legs": len(t.get("legs") or []),
+                       "angle": tube_angle_choice(t, inp, (features or {}).get("bbox_mm"))} if t else None)}
 
 
 def features_text(feat: Dict[str, Any], inp: Dict[str, Any]) -> str:
@@ -928,6 +929,83 @@ def _top_bar_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dic
     }
 
 
+SMALL_ASSEMBLY_MM = 400.0      # longest side; up to this the child tubes lean back 30 deg, bigger ones stand at 90
+PART_ANGLES = ("auto", "30", "90")
+
+
+def tube_angle_choice(tubes: Optional[Dict[str, Any]], inp: Dict[str, Any],
+                      bbox: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """How Denplex sets a brazed tube assembly in its fixture (Neel, Dec 22 2026):
+    - small assemblies (like the L-header): the child tubes lean back 30 deg, so the flux spreads,
+      gravity keeps each child tube seated, and the brazer sees the joints better;
+    - bigger assemblies: the child tubes stand at 90 deg to the base, so every joint is brazed from the top.
+    Returns the target lean from vertical and why."""
+    choice = str(inp.get("part_angle") or "auto").lower()
+    size = max([float((bbox or {}).get(k) or 0) for k in ("x", "y", "z")] or [0.0])
+    if choice == "30":
+        target, why = 30.0, "you chose 30 degrees"
+    elif choice == "90":
+        target, why = 0.0, "you chose 90 degrees (upright)"
+    elif size and size <= SMALL_ASSEMBLY_MM:
+        target, why = 30.0, f"small assembly ({size:.0f} mm, up to {SMALL_ASSEMBLY_MM:.0f} mm)"
+    else:
+        target, why = 0.0, (f"bigger assembly ({size:.0f} mm, over {SMALL_ASSEMBLY_MM:.0f} mm)" if size
+                            else "size not known")
+    return {"lean_deg": target, "choice": choice, "why": why, "size_mm": round(size)}
+
+
+def _rot(v, k, ang):
+    """v turned about unit axis k by ang radians (Rodrigues)."""
+    c, sn = math.cos(ang), math.sin(ang)
+    kx = (k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0])
+    kd = sum(k[i] * v[i] for i in range(3))
+    return tuple(v[i] * c + kx[i] * sn + k[i] * kd * (1 - c) for i in range(3))
+
+
+def _lean_of(d, m, n):
+    """Signed lean of direction d from up n, about the main axis m, positive leaning back (+Y in the
+    fixture, away from the operator). The fixture's front (-Y) is m x n."""
+    front = (m[1] * n[2] - m[2] * n[1], m[2] * n[0] - m[0] * n[2], m[0] * n[1] - m[1] * n[0])
+    dz = sum(d[i] * n[i] for i in range(3))
+    dy = -sum(d[i] * front[i] for i in range(3))
+    return math.degrees(math.atan2(dy, dz))
+
+
+def tube_orient(tubes: Optional[Dict[str, Any]], inp: Dict[str, Any],
+                bbox: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """The turn that lays the part in the fixture: main pipe along X, then turned about it so the child
+    tubes lean back 30 deg (small assemblies) or stand at 90 deg (bigger ones). A part whose tubes are
+    already within 10 deg of that is left as modelled, as the D-head is (its tubes lean about 35 deg)."""
+    choice = tube_angle_choice(tubes, inp, bbox)
+    if not tubes or not tubes.get("orient"):
+        return None, choice
+    m = _u3(tubes.get("axis") or (1, 0, 0))
+    n = _u3(tubes.get("up") or (0, 0, 1))
+    kids = tubes.get("children") or []
+    if not kids:
+        return tubes["orient"], choice
+    dm = _u3([sum(float(c["dir"][i]) for c in kids) for i in range(3)])
+    lean0 = _lean_of(dm, m, n)
+    target = choice["lean_deg"]
+    choice["lean_as_modelled_deg"] = round(lean0, 1)
+    if abs(abs(lean0) - target) <= 10.0:
+        choice["turned_deg"] = 0.0
+        choice["lean_deg"] = round(abs(lean0), 1)
+        return tubes["orient"], choice
+    goal = target                       # a lean is always back, away from the operator at the front
+    best = None
+    for sgn in (1.0, -1.0):
+        delta = math.radians(sgn * (goal - lean0))
+        n2 = _u3(_rot(n, m, delta))
+        err = abs(_lean_of(dm, m, n2) - goal)
+        if best is None or err < best[0]:
+            best = (err, n2, sgn * (goal - lean0))
+    _e, n2, turned = best
+    b2 = (m[1] * n2[2] - m[2] * n2[1], m[2] * n2[0] - m[0] * n2[2], m[0] * n2[1] - m[1] * n2[0])
+    choice["turned_deg"] = round(turned, 1)
+    return {"a": [round(-v, 6) for v in n2], "b": [round(v, 6) for v in b2]}, choice
+
+
 BRAZING_STYLES = ("finger", "top_bar")
 
 
@@ -1150,12 +1228,26 @@ def _finger_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict
         "access_notes": [f"Main pipe axis {axis_h:g} mm above the plate, so the torch reaches under every joint."],
         "risks": [], "inspection_points": ([f"Check-hole row: {len(holes)} holes for the tube ends"] if holes else []),
         "operator_steps": steps,
-        "assumptions": ["Built from Denplex's laser-cut brazing fixtures; the AI was not needed.",
+        "assumptions": _angle_note(inp) + ["Built from Denplex's laser-cut brazing fixtures; the AI was not needed.",
                         "Base and fingers 10 mm MS cut on the fiber laser; fingers tab into the base and are tack welded.",
                         "Part number laser-engraved on the base plate in place of a separate tag plate."],
         "open_questions": [], "notes": [], "source": "denplex_tube_template", "style": "finger",
         "_bbox": [bx, by, float(bb.get("z") or 0)],
     }
+
+
+def _angle_note(inp: Dict[str, Any]) -> List[str]:
+    a = inp.get("tube_angle") or {}
+    if not a:
+        return []
+    if not a.get("lean_deg"):
+        what = "child tubes stand at 90 degrees to the base, so every joint is brazed from the top"
+    else:
+        what = (f"child tubes lean {a['lean_deg']:g} degrees from upright, so the flux spreads, gravity keeps each "
+                "child tube seated and the brazer sees the joints")
+    how = (f"the part was turned {abs(a['turned_deg']):g} degrees about the main pipe" if a.get("turned_deg")
+           else "the part sits as modelled")
+    return [f"Part angle: {what}; {how} ({a.get('why')})."]
 
 
 def tube_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1167,6 +1259,7 @@ def tube_template(feat: Dict[str, Any], inp: Dict[str, Any]) -> Optional[Dict[st
         s = _top_bar_template(feat, inp)
         if s:
             s["style"] = "top_bar"
+            s["assumptions"] = _angle_note(inp) + list(s.get("assumptions") or [])
             if inp.get("check_holes"):
                 ext = s["plate"]["extent"]
                 holes, y0 = check_hole_row((feat.get("tubes") or {}).get("children") or [], ext[1])

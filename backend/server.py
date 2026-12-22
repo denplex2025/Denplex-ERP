@@ -17073,8 +17073,9 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
             b = fm.get(d.get("b") or "")
             orient = {"a": a["normal"], "b": b["normal"] if b else None} if a else None
             if tubes and not (inp.get("datums_as_modelled") or {}).get("a") and not (inp.get("datums") or {}).get("a"):
-                # A pipe with child tubes: lay it the Denplex way (main pipe along X, child tubes up).
-                orient = tubes.get("orient")
+                # A pipe with child tubes: lay it the Denplex way (main pipe along X), turned so the child
+                # tubes lean back 30 deg on a small assembly or stand at 90 deg on a bigger one.
+                orient, inp["tube_angle"] = _fx.tube_orient(tubes, inp, raw.get("bbox_mm"))
             ori = await _fx_cad("/fixture-v2/part", {"step_base64": step_b64, "orient": orient, "views": 3})
             feat = ori.get("features") or {}
             views = ori.get("views") or []

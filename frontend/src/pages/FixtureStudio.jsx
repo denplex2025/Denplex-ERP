@@ -25,6 +25,7 @@ const MACHINING = new Set(["milling", "drilling", "turning", "grinding"]);
 const CLAMPING = [["manual", "Manual"], ["hydraulic", "Hydraulic"], ["pneumatic", "Pneumatic"]];
 const LOC_TYPES = ["rest_pad", "round_pin", "diamond_pin", "side_stop", "v_block", "cradle_post", "comb_bar", "finger_plate", "finger_l"];
 const BRAZING_STYLES = [["finger", "Separate finger plates"], ["top_bar", "One top bar"]];
+const PART_ANGLES = [["auto", "Auto"], ["30", "30° lean"], ["90", "90°, upright"]];
 const MAX_REFS = 4;
 const SUP_TYPES = ["work_support", "adjustable_screw", "spring_support"];
 const CLAMP_TYPES = ["swing_clamp", "strap_clamp", "screw_clamp", "cam_clamp", "wedge_clamp", "toggle_clamp", "push_cylinder"];
@@ -157,7 +158,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
   const [f, setF] = useState({
     part_name: "", customer: "", material: "", operation: "milling", machine_id: "", clamping: "hydraulic",
     pressure_bar: "", batch_qty: "", stations: "", part_tol_mm: "", tool_dia_mm: "", ap_mm: "",
-    make_or_buy: "either", brazing_style: "finger", check_holes: false,
+    make_or_buy: "either", brazing_style: "finger", check_holes: false, part_angle: "auto",
     part_flexible: false, machined_text: "", notes: "", datums: { a: "", b: "", c: "" },
     machined_faces: [], machined_holes: [], part_size_mm: { x: "", y: "", z: "" },
   });
@@ -310,6 +311,13 @@ function NewConcept({ onBack, onStarted, onSettings }) {
                       : "The ERP cuts everything from 10 mm MS on the laser: a base with most of it cut away, and a slotted finger plate for the main pipe and for each child tube's end."} No AI is needed, so it costs nothing.</div>
                     <div className="mt-2.5 text-[13px] font-medium text-green-900">Tube holders</div>
                     <div className="mt-1" data-testid="fx-brazing-style"><Pills options={BRAZING_STYLES} value={f.brazing_style} onChange={(v) => set("brazing_style", v)} /></div>
+                    <div className="mt-2.5 text-[13px] font-medium text-green-900">Part angle</div>
+                    <div className="mt-1" data-testid="fx-part-angle"><Pills options={PART_ANGLES} value={f.part_angle} onChange={(v) => set("part_angle", v)} /></div>
+                    <div className="mt-1 text-xs text-green-800">
+                      {f.part_angle === "auto"
+                        ? `Small assemblies (up to 400 mm) lean the child tubes back 30°, so the flux spreads, they stay seated and the brazer sees the joints. Bigger ones stand them at 90°, brazed from the top.${ready?.tubes?.angle ? ` This one: ${ready.tubes.angle.lean_deg ? "30° lean" : "90°, upright"} (${ready.tubes.angle.size_mm} mm).` : ""}`
+                        : f.part_angle === "30" ? "Child tubes lean back 30°." : "Child tubes stand at 90°, brazed from the top."}
+                    </div>
                     <label className="mt-2.5 flex items-center gap-2 text-[13px] text-green-900" data-testid="fx-check-holes"><input type="checkbox" checked={!!f.check_holes} onChange={(e) => set("check_holes", e.target.checked)} className="h-4 w-4 accent-red-600" /> Add a row of holes to check the part after brazing</label>
                   </div>
                 ) : (

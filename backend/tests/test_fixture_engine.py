@@ -1,3 +1,4 @@
+import math
 """Tests for fixture_engine: the arithmetic and checks that wrap the AI's scheme.
 
 The part is a real STEP read by the CAD service (a pump-housing-like casting: 214 x 168 flange
@@ -468,3 +469,29 @@ def test_an_ai_revision_keeps_the_finger_slots():
     out = fe.keep_template_fields(old, new)
     assert out["locators"][0]["x"] == 70.0 and out["locators"][0]["slot_pts"] == old["locators"][0]["slot_pts"]
     assert out["plate"]["laser"] and out["locators"][3]["normal"] == old["locators"][3]["normal"]
+
+
+LH_TUBES = {"main_od": 9.53, "axis": [1, 0, 0], "up": [0, 0, 1], "orient": {"a": [0, 0, -1], "b": [0, -1, 0]},
+            "legs": [], "children": [{"od": 4.55, "end": [x, 4.8, 120.0], "dir": [0, 0, 1]} for x in (10, 90, 170)]}
+
+
+def test_small_assemblies_lean_back_30_and_big_ones_stand_upright():
+    o, a = fe.tube_orient(LH_TUBES, {}, {"x": 229, "y": 20, "z": 120})
+    assert a["lean_deg"] == 30 and abs(abs(a["turned_deg"]) - 30) < 0.5
+    # Turned about the main pipe (X): up is now 30 degrees back from Z, and the pipe still runs along X.
+    up = [-v for v in o["a"]]
+    assert abs(up[0]) < 1e-6 and abs(up[2] - math.cos(math.radians(30))) < 1e-3
+    assert abs(fe._lean_of((0, 0, 1), (1, 0, 0), tuple(up)) - (-30)) < 0.5 or abs(fe._lean_of((0, 0, 1), (1, 0, 0), tuple(up)) - 30) < 0.5
+    o2, a2 = fe.tube_orient(LH_TUBES, {}, {"x": 650, "y": 200, "z": 400})
+    assert a2["lean_deg"] == 0 and a2["turned_deg"] == 0 and o2 == LH_TUBES["orient"]
+    o3, a3 = fe.tube_orient(LH_TUBES, {"part_angle": "90"}, {"x": 229})
+    assert a3["lean_deg"] == 0 and o3 == LH_TUBES["orient"]
+    o4, a4 = fe.tube_orient(LH_TUBES, {"part_angle": "30"}, {"x": 900})
+    assert a4["lean_deg"] == 30
+
+
+def test_a_part_already_near_the_angle_stays_as_modelled():
+    _o, a = fe.tube_orient(DHEAD_FEAT["tubes"] | {"orient": {"a": [0, 0, -1], "b": [0, -1, 0]}}, {}, {"x": 241})
+    assert a["turned_deg"] == 0 and a["lean_deg"] == 35
+    note = fe._angle_note({"tube_angle": a})[0]
+    assert "35 degrees from upright" in note and "as modelled" in note

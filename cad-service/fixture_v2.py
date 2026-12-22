@@ -425,7 +425,9 @@ def tube_layout(shape) -> Optional[Dict[str, Any]]:
         n = _unit(mean)
     b = _cross(m, n)
     orient = {"a": [_r(-v, 6) for v in n], "b": [_r(v, 6) for v in b]}
-    oriented = abs(n[2]) > 0.999 and abs(m[0]) > 0.999
+    # Laid out: main pipe along X. The part may be turned about it (child tubes leaning back), so
+    # "up" only has to be square to the pipe.
+    oriented = abs(m[0]) > 0.999 and abs(n[0]) < 0.02
 
     out_legs = []
     for L in legs:
