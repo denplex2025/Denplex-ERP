@@ -482,7 +482,9 @@ function SchemeTab({ c, onSaved }) {
     setBusy(false);
   };
   const cell = "h-9 w-full min-w-[64px] border border-slate-300 rounded px-1.5 text-sm bg-white";
-  const Table = ({ group, cols }) => (
+  // A plain function, not a component: a component defined here would remount on every keystroke
+  // and the cell being typed in would lose focus.
+  const renderTable = (group, cols) => (
     <div className="overflow-x-auto">
       <table className="w-full text-sm min-w-[720px]">
         <thead><tr>{cols.map(([k, l]) => <Th key={k}>{l}</Th>)}<Th>Why</Th><Th /></tr></thead>
@@ -511,13 +513,13 @@ function SchemeTab({ c, onSaved }) {
     <div className="flex flex-col gap-5">
       <p className="text-sm text-slate-600">Positions are millimetres on the part as it sits in the fixture: datum A down, datum B to the front. Pins snap to the centre of the hole you pick. Changing numbers here rebuilds the model and re-runs every check with no AI cost.</p>
       <section><h3 className="font-semibold mb-2">Locators</h3>
-        <Table group="locators" cols={[["id", "Id"], ["datum", "Datum", ["A", "B", "C"]], ["type", "Type", LOC_TYPES], ["x", "x"], ["y", "y"], ["dia_mm", "Dia"], ["hole_id", "Hole", holes], ["face", "Face", ["", "-x", "+x", "-y", "+y"]]]} />
+        {renderTable("locators", [["id", "Id"], ["datum", "Datum", ["A", "B", "C"]], ["type", "Type", LOC_TYPES], ["x", "x"], ["y", "y"], ["dia_mm", "Dia"], ["hole_id", "Hole", holes], ["face", "Face", ["", "-x", "+x", "-y", "+y"]]])}
         <button type="button" onClick={() => add("locators")} className="text-sm underline mt-1">Add locator</button></section>
       <section><h3 className="font-semibold mb-2">Supports</h3>
-        <Table group="supports" cols={[["id", "Id"], ["type", "Type", SUP_TYPES], ["x", "x"], ["y", "y"], ["dia_mm", "Dia"]]} />
+        {renderTable("supports", [["id", "Id"], ["type", "Type", SUP_TYPES], ["x", "x"], ["y", "y"], ["dia_mm", "Dia"]])}
         <button type="button" onClick={() => add("supports")} className="text-sm underline mt-1">Add support</button></section>
       <section><h3 className="font-semibold mb-2">Clamps</h3>
-        <Table group="clamps" cols={[["id", "Id"], ["type", "Type", CLAMP_TYPES], ["x", "x"], ["y", "y"], ["z", "z (face height)"], ["pushes_onto", "Pushes onto"], ["bears_on", "Bears on", ["flange", "rib", "boss", "solid_wall", "thin_wall", "finished_face", "weld_joint", "braze_joint", "machined_datum"]], ["face", "Face (pushers)", ["", "-x", "+x", "-y", "+y"]]]} />
+        {renderTable("clamps", [["id", "Id"], ["type", "Type", CLAMP_TYPES], ["x", "x"], ["y", "y"], ["z", "z (face height)"], ["pushes_onto", "Pushes onto"], ["bears_on", "Bears on", ["flange", "rib", "boss", "solid_wall", "thin_wall", "finished_face", "weld_joint", "braze_joint", "machined_datum"]], ["face", "Face (pushers)", ["", "-x", "+x", "-y", "+y"]]])}
         <button type="button" onClick={() => add("clamps")} className="text-sm underline mt-1">Add clamp</button></section>
       <div className="flex flex-wrap gap-2 items-center">
         <Button onClick={save} disabled={!dirty || busy} className="bg-red-600 hover:bg-red-700">{busy ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Wrench className="h-4 w-4 mr-1" />} Save and rebuild (free)</Button>
