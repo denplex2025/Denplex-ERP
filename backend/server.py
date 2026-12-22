@@ -16974,6 +16974,12 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
             await db.fixture_concepts.update_one({"id": cid}, {"$set": {"stage": doc["stage"], "updated_at": now_iso()}})
             raw = (await _fx_cad("/fixture-v2/part", {"step_base64": step_b64, "views": 0})).get("features") or {}
             fm = {f["id"]: f for f in raw.get("faces") or []}
+            # A retry starts again from the part as modelled, so use the engineer's own ids.
+            if inp.get("datums_as_modelled") is not None:
+                inp["datums"] = dict(inp["datums_as_modelled"])
+                for k in ("machined_faces", "machined_holes"):
+                    if f"{k}_as_modelled" in inp:
+                        inp[k] = list(inp[f"{k}_as_modelled"] or [])
             d = inp.get("datums") or {}
             a = fm.get(d.get("a") or "")
             b = fm.get(d.get("b") or "")
@@ -16983,6 +16989,8 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
             views = ori.get("views") or []
             idmap = _fx_map_ids(raw, feat)
             inp["datums_as_modelled"] = dict(d)
+            inp["machined_faces_as_modelled"] = list(inp.get("machined_faces") or [])
+            inp["machined_holes_as_modelled"] = list(inp.get("machined_holes") or [])
             inp["datums"] = {k: idmap.get(v) for k, v in d.items() if v}
             inp["machined_faces"] = [idmap[x] for x in inp.get("machined_faces") or [] if x in idmap]
             inp["machined_holes"] = [idmap[x] for x in inp.get("machined_holes") or [] if x in idmap]
@@ -17010,6 +17018,8 @@ async def _fx_design_job(cid: str, step_b64: str, drawing: Dict[str, str], by: s
         doc["stage"] = ""
         await _fx_save(doc, result, "generate", by)
     except _fx.FixtureAIError as e:
+        if e.info:           # the call ran and was billed even though its answer can't be used
+            doc.setdefault("ai_runs", []).append(_fx_run_record("failed", e.info, st, e.message[:200]))
         doc.update({"status": "failed", "stage": "", "error": e.message})
         await _fx_save(doc, None, "generate", by)
     except HTTPException as e:
@@ -17042,12 +17052,38 @@ async def fixture_v2_generate(body: FixtureGenerateIn, user=Depends(require_role
     if body.step_base64:
         if not await _fx_save_file(cid, "part_step", body.step_base64, inp.get("part_file_name") or "part.step"):
             raise HTTPException(413, "The STEP file is too large to keep (12 MB limit). Simplify or compress it.")
+    if body.drawing_base64:
+        doc["inputs"]["drawing_mime"] = body.drawing_mime
+        await _fx_save_file(cid, "drawing", body.drawing_base64, "drawing")
     await db.fixture_concepts.insert_one(dict(doc))
     task = asyncio.create_task(_fx_design_job(cid, body.step_base64,
                                               {"data": body.drawing_base64, "mime": body.drawing_mime}, by))
     _FX_TASKS.add(task)
     task.add_done_callback(_FX_TASKS.discard)
     return {"id": cid, "code": code, "status": "designing"}
+
+
+@api.post("/fixture/v2/concepts/{cid}/retry")
+async def fixture_v2_retry(cid: str, user=Depends(require_roles(*_FX_ROLES))):
+    """Run the design again for a concept whose first design did not finish, with the same part,
+    drawing and job; nothing has to be entered again."""
+    if not ANTHROPIC_API_KEY:
+        raise HTTPException(503, "AI is not configured. Set ANTHROPIC_API_KEY in the backend environment.")
+    doc = await db.fixture_concepts.find_one({"id": cid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Concept not found")
+    if doc.get("status") != "failed" or doc.get("scheme"):
+        raise HTTPException(409, "Only a design that did not finish can be run again; use Revise for changes.")
+    step = await _fx_load_file(cid, "part_step")
+    drawing = await _fx_load_file(cid, "drawing")
+    await db.fixture_concepts.update_one({"id": cid}, {"$set": {"status": "designing", "stage": "Starting",
+                                                                "error": "", "updated_at": now_iso()}})
+    by = user.get("name") or user.get("email") or ""
+    task = asyncio.create_task(_fx_design_job(cid, step or "", {"data": drawing or "",
+                                                                "mime": (doc.get("inputs") or {}).get("drawing_mime")}, by))
+    _FX_TASKS.add(task)
+    task.add_done_callback(_FX_TASKS.discard)
+    return {"id": cid, "status": "designing"}
 
 
 @api.get("/fixture/v2/concepts")
@@ -17129,6 +17165,9 @@ async def fixture_v2_revise(cid: str, body: FixtureReviseIn, user=Depends(requir
     try:
         scheme, info = await _fx.ask_scheme(ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, content)
     except _fx.FixtureAIError as e:
+        if e.info:
+            doc.setdefault("ai_runs", []).append(_fx_run_record("failed", e.info, st, e.message[:200]))
+            await _fx_save(doc, None, "revision", user.get("name") or "")
         raise HTTPException(e.status, e.message)
     doc.setdefault("ai_runs", []).append(_fx_run_record("revision", info, st, req[:200]))
     result = await _fx_build_and_finish(doc, scheme, st)

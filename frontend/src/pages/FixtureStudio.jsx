@@ -350,6 +350,7 @@ function NewConcept({ onBack, onStarted, onSettings }) {
 function ConceptView({ id, onBack }) {
   const [c, setC] = useState(null);
   const [tab, setTab] = useState("model");
+  const [retrying, setRetrying] = useState(false);
   const load = useCallback(() => api.get(`/fixture/v2/concepts/${id}`, { silent: true }).then((r) => setC(r.data)).catch(() => toast.error("Could not load the concept.")), [id]);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
@@ -358,6 +359,12 @@ function ConceptView({ id, onBack }) {
     return () => clearInterval(t);
   }, [c?.status, load]);
 
+  const retry = async () => {
+    setRetrying(true);
+    try { await api.post(`/fixture/v2/concepts/${id}/retry`); await load(); }
+    catch (err) { toast.error(err?.response?.data?.detail || "Could not start it again."); }
+    setRetrying(false);
+  };
   if (!c) return <div className="p-6 text-sm text-slate-500 flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</div>;
   const rv = c.review?.status || "draft";
   const header = (
@@ -374,7 +381,11 @@ function ConceptView({ id, onBack }) {
     return (<>{header}<Card className="p-8 text-center"><Loader2 className="h-6 w-6 animate-spin mx-auto text-red-600" /><div className="mt-3 font-medium">{c.stage || "Designing"}…</div><div className="text-sm text-slate-500 mt-1">The ERP checks the AI's scheme and fixes hard errors once before showing it. One to three minutes.</div></Card></>);
   }
   if (c.status === "failed" && !c.scheme) {
-    return (<>{header}<Card className="p-6"><div className="text-red-700 font-medium">The design did not finish.</div><div className="text-sm text-slate-600 mt-1">{c.error}</div></Card></>);
+    const spent = (c.ai_runs || []).reduce((t, r) => t + (r.cost_inr || 0), 0);
+    return (<>{header}<Card className="p-6"><div className="text-red-700 font-medium">The design did not finish.</div><div className="text-sm text-slate-600 mt-1">{c.error}</div>
+      {spent > 0 && <div className="text-xs text-slate-500 mt-1">AI spend on this concept so far: {rs(spent)}</div>}
+      <Button className="mt-4 bg-red-600 hover:bg-red-700" disabled={retrying} onClick={retry}>{retrying ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : null} Try again</Button>
+      <div className="text-xs text-slate-500 mt-2">Uses the same part, drawing and job details; nothing to enter again.</div></Card></>);
   }
   const counts = c.checks?.counts || {};
   return (

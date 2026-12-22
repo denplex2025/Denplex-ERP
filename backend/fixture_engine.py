@@ -30,6 +30,7 @@ part's underside at z = 0, datum B the front face at y = 0, X along the part, Z 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,6 +47,9 @@ except Exception:  # pragma: no cover
 
 FIXTURE_MODEL = os.environ.get("FIXTURE_MODEL", "claude-opus-5-5")
 FIXTURE_EFFORT = os.environ.get("FIXTURE_EFFORT", "high")
+# Streaming, so a high ceiling is safe; thinking counts toward it, and a big part (many tubes or holes)
+# can need far more than a small one. Cut off answers are billed and useless, so leave room.
+MAX_TOKENS = int(os.environ.get("FIXTURE_MAX_TOKENS", "64000"))
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 _FALLBACK_MODELS = ("claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-6",
                     "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2")
@@ -139,8 +143,11 @@ PACKS = {"milling": PACK_MACHINING, "drilling": PACK_MACHINING, "grinding": PACK
 
 # ----------------------------------------------------------------------------- the answer's shape
 
-NUM = {"type": ["number", "null"]}
-STR = {"type": ["string", "null"]}
+# No union types ("type": [x, "null"]) anywhere: the API compiles the schema into a grammar and
+# union types make that grammar grow fast, so a schema full of them is refused as too complex.
+# "Not used" is "" for text and 0 for numbers instead, turned back into None by clean_blanks().
+NUM = {"type": "number"}
+STR = {"type": "string"}
 
 
 def _obj(props: Dict[str, Any]) -> Dict[str, Any]:
@@ -150,7 +157,7 @@ def _obj(props: Dict[str, Any]) -> Dict[str, Any]:
 
 def _enum(values: List[str], nullable: bool = False) -> Dict[str, Any]:
     if nullable:
-        return {"type": ["string", "null"], "enum": values + [None]}
+        return {"type": "string", "enum": values + [""]}
     return {"type": "string", "enum": values}
 
 
@@ -194,7 +201,7 @@ SCHEME_SCHEMA = _obj({
     "poka_yoke": {"type": "string"},
     "cutting": _obj({
         "kind": _enum(["face_mill", "end_mill", "drill", "bore", "tap", "turn", "none"]),
-        "tool_dia_mm": NUM, "ap_mm": NUM, "ae_mm": NUM, "fz_mm": NUM, "teeth": {"type": ["integer", "null"]},
+        "tool_dia_mm": NUM, "ap_mm": NUM, "ae_mm": NUM, "fz_mm": NUM, "teeth": {"type": "integer"},
         "main_force_direction": _enum(["-x", "+x", "-y", "+y", "-z"], nullable=True),
     }),
     "access_notes": {"type": "array", "items": {"type": "string"}},
@@ -234,12 +241,12 @@ SYSTEM = (
     "- Clamps: x, y = the contact point on the part; z = the height of the face clamped on (from the "
     "faces list, for example a flange top); pushes_onto = the id of the locator it pushes the part onto. "
     "push_cylinder: face = the side face it pushes on; it pushes the part onto the opposite side stop.\n"
-    "- side on top clamps: which side of the part the clamp body stands (leave null to let the ERP pick).\n"
+    "- side on top clamps: which side of the part the clamp body stands (leave "" to let the ERP pick).\n"
     "Clamp types (the ERP sizes each one, its stud, bracket or cam, and checks its strength):\n"
     "- swing_clamp: hydraulic or pneumatic only, presses down.\n"
     "- strap_clamp: MADE in-house. Strap on a stud with flange nut, heel block behind; presses down on a "
     "flange or top face. Gives 6-16 kN by hand; the choice for heavy milling with manual clamping.\n"
-    "- screw_clamp: MADE in-house. Bracket with hand screw and swivel pad. face null = presses down from "
+    "- screw_clamp: MADE in-house. Bracket with hand screw and swivel pad. face "" = presses down from "
     "an arm over the part; face set = pushes sideways on that face onto the opposite side stop.\n"
     "- cam_clamp: MADE in-house. Strap closed by an eccentric cam lever; quick, about 2 kN; light cuts, "
     "drilling, assembly.\n"
@@ -251,6 +258,7 @@ SYSTEM = (
     "- push_cylinder: hydraulic or pneumatic side pusher on 'face'.\n"
     "With MANUAL clamping use only strap, screw, cam, wedge and toggle clamps. Follow the engineer's "
     "make-or-buy choice in THE JOB.\n"
+    "For any value that does not apply, give \"\" for text and 0 for numbers.\n"
     "Keep the design as simple as the job allows: fewest elements that locate and hold correctly. "
     "Give a reason for each element in a few words. In open_questions list anything the engineer "
     "should confirm; never hide an assumption.\n\n"
@@ -906,10 +914,34 @@ def bom_and_cost(scheme: Dict[str, Any], inp: Dict[str, Any], build: Optional[Di
 # ----------------------------------------------------------------------------- AI calls
 
 class FixtureAIError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, info: Optional[Dict[str, Any]] = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.info = info          # tokens and cost when the call ran and was billed
+
+
+_BLANK_TO_NONE = {
+    "locators": ("dia_mm", "hole_id", "face", "length_mm"),
+    "supports": ("dia_mm",),
+    "clamps": ("toggle_style", "face", "side"),
+}
+_CUT_BLANK = ("tool_dia_mm", "ap_mm", "ae_mm", "fz_mm", "teeth", "main_force_direction")
+
+
+def clean_blanks(scheme: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn the schema's "" and 0 placeholders back into None, so 'not set' reads as not set."""
+    for group, keys in _BLANK_TO_NONE.items():
+        for item in scheme.get(group) or []:
+            for k in keys:
+                if item.get(k) in ("", 0, 0.0):
+                    item[k] = None
+    cut = scheme.get("cutting")
+    if isinstance(cut, dict):
+        for k in _CUT_BLANK:
+            if cut.get(k) in ("", 0, 0.0):
+                cut[k] = None
+    return scheme
 
 
 def cost_usd(model: str, usage: Dict[str, Any]) -> Optional[float]:
@@ -938,7 +970,7 @@ async def ask_scheme(api_key: str, base_url: str, content: List[Dict[str, Any]],
         kw = {"betas": [FALLBACK_BETA], "fallbacks": "default"}
 
     async def _run(cfg, sys_text):
-        async with client.beta.messages.stream(model=model, max_tokens=32000, system=sys_text,
+        async with client.beta.messages.stream(model=model, max_tokens=MAX_TOKENS, system=sys_text,
                                                messages=[{"role": "user", "content": content}],
                                                output_config=cfg, **kw) as stream:
             return await stream.get_final_message()
@@ -948,6 +980,8 @@ async def ask_scheme(api_key: str, base_url: str, content: List[Dict[str, Any]],
             msg = await _run(output_config, SYSTEM)
         except anthropic.BadRequestError as e:
             text = (getattr(e, "message", "") or str(e)).lower()
+            logging.getLogger(__name__).warning("fixture AI request refused (%s); retrying without the schema",
+                                                (getattr(e, "message", "") or str(e))[:500])
             if "schema" not in text and "format" not in text and "output_config" not in text:
                 raise
             cfg = {k: v for k, v in output_config.items() if k != "format"}
@@ -971,9 +1005,10 @@ async def ask_scheme(api_key: str, base_url: str, content: List[Dict[str, Any]],
     info = {"model": used, "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
             "cost_usd": cost_usd(used, usage) or cost_usd(model, usage) or 0.0}
     if msg.stop_reason == "refusal":
-        raise FixtureAIError(422, "The AI declined this request. Check the files and notes, then try again.")
+        raise FixtureAIError(422, "The AI declined this request. Check the files and notes, then try again.", info)
     if msg.stop_reason == "max_tokens":
-        raise FixtureAIError(422, "The design ran longer than one answer allows. Simplify the notes and try again.")
+        raise FixtureAIError(422, "The AI's answer was cut off before it finished. Press Try again; if it happens "
+                                  "again, tell Denplex's admin.", info)
     text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
     try:
         data = json.loads(text)
@@ -982,8 +1017,8 @@ async def ask_scheme(api_key: str, base_url: str, content: List[Dict[str, Any]],
         try:
             data = json.loads(text[s:e + 1])
         except Exception:
-            raise FixtureAIError(502, "The AI answer could not be read. Try again.")
-    return data, info
+            raise FixtureAIError(502, "The AI answer could not be read. Try again.", info)
+    return clean_blanks(data), info
 
 
 def design_content(inp: Dict[str, Any], feat: Dict[str, Any], machine: Optional[Dict[str, Any]],

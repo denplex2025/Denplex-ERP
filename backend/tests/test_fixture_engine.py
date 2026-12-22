@@ -282,3 +282,30 @@ def test_type_change_note_is_kept_once_across_reruns_and_dropped_after_an_edit()
     s["clamps"][0]["type"] = "cam_clamp"          # the engineer changes one clamp by hand
     out = fe.finalise(s, FEAT, MANUAL, MACHINE, BUILD)
     assert len([f for f in out["checks"]["findings"] if f["rule"] == "CLAMPING/type"]) == 2
+
+
+def test_schema_has_no_union_types():
+    # Union types ("type": [x, "null"]) make the API's compiled grammar too big; keep none.
+    found = []
+
+    def walk(n, path):
+        if isinstance(n, dict):
+            if isinstance(n.get("type"), list) or "anyOf" in n:
+                found.append(path)
+            for k, v in (n.get("properties") or {}).items():
+                walk(v, f"{path}.{k}")
+            if n.get("items"):
+                walk(n["items"], path + "[]")
+    walk(fe.SCHEME_SCHEMA, "")
+    assert not found, found
+
+
+def test_blank_placeholders_become_none():
+    s = {"locators": [{"id": "A1", "x": 0, "y": 0, "dia_mm": 0, "hole_id": "", "face": "", "length_mm": 0}],
+         "supports": [{"dia_mm": 0}], "clamps": [{"face": "", "side": "", "toggle_style": "", "x": 0}],
+         "cutting": {"tool_dia_mm": 0, "teeth": 0, "main_force_direction": ""}}
+    fe.clean_blanks(s)
+    l = s["locators"][0]
+    assert l["x"] == 0 and l["dia_mm"] is None and l["hole_id"] is None and l["face"] is None
+    assert s["clamps"][0]["face"] is None and s["clamps"][0]["x"] == 0
+    assert s["cutting"]["teeth"] is None and s["cutting"]["main_force_direction"] is None
