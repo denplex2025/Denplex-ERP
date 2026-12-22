@@ -8,7 +8,7 @@ import {
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, FileSearch, Wallet, Sparkles, BookOpen,
   Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, Send,
-  UserCog, Factory, Gauge, Box, PiggyBank, FileSpreadsheet, ClipboardPen, FilePlus2, Files, FileCheck2, RotateCcw, Smartphone, Award, Microscope, Ruler, Network
+  UserCog, Factory, Gauge, Box, PiggyBank, FileSpreadsheet, ClipboardPen, FilePlus2, Files, FileCheck2, RotateCcw, Smartphone, Award, Microscope, Ruler, Network, Contact
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
@@ -148,6 +148,7 @@ const NAV_GROUPS = [
       { to: "/app/sale-orders/new", label: "New Sale Order", icon: FilePlus2, testid: "nav-so-new", end: true },
       { to: "/app/email-docs", label: "POs & Payments from Email", icon: MailCheck, testid: "nav-email-docs" },
       { to: "/app/tenders", label: "Tenders", icon: FileSearch, testid: "nav-tenders" },
+      { to: "/app/people", label: "People Directory", icon: Contact, testid: "nav-people" },
       { to: "/app/docs/delivery-challans", label: "Delivery Challans", icon: Truck, testid: "nav-delivery-challans" },
       { to: "/app/invoices", label: "Sale Invoices", icon: ReceiptIcon, testid: "nav-invoices" },
       { to: "/app/invoices/new", label: "New Sale Invoice", icon: ReceiptIcon, testid: "nav-invoice-new", end: true },
@@ -242,6 +243,7 @@ const NAV_GROUPS = [
     roles: ["manager"],
     items: [
       { to: "/app/hr", label: "HR", icon: UsersRound, testid: "nav-hr" },
+      { to: "/app/people?kind=candidate", label: "Candidates", icon: Contact, testid: "nav-hr-candidates" },
     ],
   },
   {

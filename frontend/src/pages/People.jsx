@@ -1,0 +1,473 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import api from "@/lib/api";
+import { toast } from "sonner";
+import { PageHeader, Card, Stat, Th, Td, Empty } from "@/components/erp/Primitives";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { Upload, UserSearch, SlidersHorizontal, Copy, ExternalLink, StickyNote, Trash2, MapPin, Mail, Phone } from "lucide-react";
+
+// Sales > People directory (and HR > Candidates): one list of buyers to sell to and people to
+// hire. Profiles come from Coresignal, work email and mobile from Apollo, or a CSV export from
+// either; nothing is read from LinkedIn pages. Nobody is contacted from here: the page stores,
+// sorts and copies, and every message is still sent by a person.
+
+const TABS = [
+  { key: "buyer", label: "Buyers" },
+  { key: "candidate", label: "Candidates" },
+  { key: "shortlisted", label: "Shortlisted" },
+  { key: "all", label: "All" },
+];
+
+const STATUS = { new: "New", shortlisted: "Shortlisted", contacted: "Contacted", not_suitable: "Not suitable" };
+
+const LOOK = {
+  says: { text: "Says open to work", cls: "bg-emerald-50 text-emerald-800 border-emerald-200" },
+  between: { text: "Not in a job now", cls: "bg-amber-50 text-amber-800 border-amber-200" },
+  recent: { text: "Recently moved on", cls: "bg-slate-50 text-slate-700 border-slate-200" },
+};
+
+const sel = "h-8 rounded-sm border border-slate-300 bg-white px-2 text-sm text-slate-800";
+
+const copy = async (text, what) => {
+  try { await navigator.clipboard.writeText(text); toast.success(`${what} copied`); }
+  catch { toast.error("Couldn't copy"); }
+};
+
+const kmText = (d) => (d === null || d === undefined ? "" : d < 1 ? "at Denplex" : `${Math.round(d)} km away`);
+
+function Notes({ row, onSaved }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState(row.notes || "");
+  const save = async () => {
+    try { await api.patch(`/people/${row.id}`, { notes: text }); setOpen(false); onSaved(); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Couldn't save the note"); }
+  };
+  return (
+    <>
+      <Button size="sm" variant="ghost" className="rounded-sm px-2" title={row.notes ? "Edit note" : "Add a note"} aria-label="Note"
+        onClick={() => { setText(row.notes || ""); setOpen(true); }}>
+        <StickyNote className={`h-4 w-4 ${row.notes ? "text-slate-800" : "text-slate-400"}`} />
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader><DialogTitle>Note on {row.full_name}</DialogTitle></DialogHeader>
+          <Textarea rows={5} value={text} onChange={(e) => setText(e.target.value)} placeholder="Spoke on 3 Jan, wants a quote for welding fixtures…" />
+          <DialogFooter>
+            <Button variant="outline" className="rounded-sm" onClick={() => setOpen(false)}>Cancel</Button>
+            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={save}>Save note</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
+function PersonRow({ row, checked, onCheck, onChange, labels, canRemove }) {
+  const look = LOOK[row.looking?.level];
+  const setStatus = async (status) => {
+    try { await api.patch(`/people/${row.id}`, { status }); onChange(); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Couldn't change it"); }
+  };
+  const remove = async () => {
+    if (!window.confirm(`Remove ${row.full_name} and everything stored about them?`)) return;
+    try { await api.delete(`/people/${row.id}`); onChange(); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Couldn't remove"); }
+  };
+  const roleText = (row.roles || []).map((r) => labels.roles?.[row.kind]?.[r]).filter(Boolean).join(", ");
+  return (
+    <tr className="align-top" data-testid="person-row">
+      <Td className="w-8 pr-0">
+        <input type="checkbox" className="mt-1 h-4 w-4 accent-red-600" checked={checked} onChange={(e) => onCheck(e.target.checked)} aria-label={`Select ${row.full_name}`} />
+      </Td>
+      <Td className="max-w-[30rem]">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[14px] font-medium text-slate-900">{row.full_name}</span>
+          {row.linkedin_url ? (
+            <a href={row.linkedin_url} target="_blank" rel="noopener noreferrer" title="Open their LinkedIn profile" className="text-slate-400 hover:text-slate-700">
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          ) : null}
+        </div>
+        {row.headline ? <div className="text-[12.5px] text-slate-500 line-clamp-1">{row.headline}</div> : null}
+        <div className="mt-1.5 flex flex-wrap gap-1">
+          {look ? <span className={`rounded-sm border px-1.5 py-0.5 text-[11.5px] ${look.cls}`} title={row.looking.why}>{look.text}</span> : null}
+          {(row.highlights || []).map((h) => (
+            <span key={h} className="rounded-sm bg-slate-100 px-1.5 py-0.5 text-[11.5px] text-slate-700">{h}</span>
+          ))}
+        </div>
+      </Td>
+      <Td className="max-w-[16rem]">
+        <div className="text-slate-800">{row.title || "—"}</div>
+        <div className="text-xs text-slate-500">{row.company}{roleText ? ` · ${roleText}` : ""}</div>
+      </Td>
+      <Td className="whitespace-nowrap">
+        <div className="text-slate-800">{row.city || row.location || "—"}</div>
+        <div className="text-xs text-slate-500">{kmText(row.distance_km)}</div>
+      </Td>
+      <Td className="min-w-[12rem]">
+        {row.email ? (
+          <button type="button" className="flex items-center gap-1.5 text-left text-[13px] text-slate-800 hover:underline" onClick={() => copy(row.email, "Email")} title="Copy email">
+            <Mail className="h-3.5 w-3.5 text-slate-400" /> <span className="truncate max-w-[14rem]">{row.email}</span>
+          </button>
+        ) : <div className="text-xs text-slate-400">{row.email_state === "none" ? "No email found" : "No email yet"}</div>}
+        {row.phone ? (
+          <button type="button" className="mt-1 flex items-center gap-1.5 text-[13px] text-slate-800 hover:underline tabular-nums" onClick={() => copy(row.phone, "Number")} title="Copy number">
+            <Phone className="h-3.5 w-3.5 text-slate-400" /> {row.phone}
+          </button>
+        ) : row.phone_state === "pending" ? <div className="mt-1 text-xs text-slate-500">Mobile on its way from Apollo</div>
+          : row.phone_state === "none" ? <div className="mt-1 text-xs text-slate-400">No mobile found</div> : null}
+      </Td>
+      <Td>
+        <select value={row.status || "new"} onChange={(e) => setStatus(e.target.value)} className="h-8 rounded-sm border border-slate-300 bg-white px-1.5 text-xs text-slate-800" aria-label="Status">
+          {Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+      </Td>
+      <Td className="erp-actions whitespace-nowrap text-right">
+        <Notes row={row} onSaved={onChange} />
+        {canRemove ? (
+          <Button size="sm" variant="ghost" className="rounded-sm px-2" onClick={remove} title="Remove from the directory" aria-label="Remove">
+            <Trash2 className="h-4 w-4 text-slate-400" />
+          </Button>
+        ) : null}
+      </Td>
+    </tr>
+  );
+}
+
+function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, onAdded }) {
+  const [kind, setKind] = useState(defaultKind === "candidate" ? "candidate" : "buyer");
+  const [roles, setRoles] = useState([]);
+  const [fields, setFields] = useState([]);
+  const [area, setArea] = useState("r:100");
+  const [count, setCount] = useState(null);
+  const [n, setN] = useState(20);
+  const [busy, setBusy] = useState("");
+
+  useEffect(() => { if (open) { setKind(defaultKind === "candidate" ? "candidate" : "buyer"); setCount(null); } }, [open, defaultKind]);
+  useEffect(() => { setRoles([]); setCount(null); }, [kind]);
+
+  const toggle = (list, set, k) => { set(list.includes(k) ? list.filter((x) => x !== k) : [...list, k]); setCount(null); };
+  const areaBody = () => area.startsWith("r:") ? { radius_km: Number(area.slice(2)) }
+    : area.startsWith("c:") ? { city: area.slice(2) } : area === "gujarat" ? { state: "Gujarat" } : {};
+
+  const doCount = async () => {
+    setBusy("count");
+    try {
+      const r = await api.post("/people/find/count", { kind, roles, fields, ...areaBody() });
+      setCount(r.data); setN(Math.min(20, r.data.can_add || 0));
+    } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't search Coresignal"); }
+    finally { setBusy(""); }
+  };
+  const doAdd = async () => {
+    setBusy("add");
+    try {
+      const r = await api.post("/people/find/add", { search_id: count.search_id, limit: n });
+      toast.success(`${r.data.new} new people added${r.data.updated ? `, ${r.data.updated} updated` : ""}`);
+      if (r.data.errors?.length) toast.error(`Some profiles didn't come through: ${r.data.errors[0]}`);
+      onOpenChange(false); onAdded();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't add them"); }
+    finally { setBusy(""); }
+  };
+
+  const roleSet = labels.roles?.[kind] || {};
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader><DialogTitle>Find people on Coresignal</DialogTitle></DialogHeader>
+        <div className="space-y-4 text-sm">
+          <div className="flex gap-5 border-b border-slate-200">
+            {[["buyer", "Buyers to sell to"], ["candidate", "Candidates to hire"]].map(([k, t]) => (
+              <button key={k} type="button" onClick={() => setKind(k)}
+                className={`-mb-px border-b-2 pb-2 ${kind === k ? "border-red-600 font-medium text-slate-900" : "border-transparent text-slate-500"}`}>{t}</button>
+            ))}
+          </div>
+          <fieldset>
+            <legend className="text-slate-800">{kind === "buyer" ? "Their job" : "Job they'd do"}</legend>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {Object.entries(roleSet).map(([k, v]) => (
+                <button key={k} type="button" onClick={() => toggle(roles, setRoles, k)}
+                  className={`rounded-sm border px-2.5 py-1 ${roles.includes(k) ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 text-slate-700 hover:bg-slate-50"}`}>{v}</button>
+              ))}
+            </div>
+            <p className="mt-1 text-xs text-slate-500">None picked means all of them.</p>
+          </fieldset>
+          <fieldset>
+            <legend className="text-slate-800">{kind === "buyer" ? "Work they buy (optional)" : "Experience in"}</legend>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {Object.entries(labels.fields || {}).map(([k, v]) => (
+                <button key={k} type="button" onClick={() => toggle(fields, setFields, k)}
+                  className={`rounded-sm border px-2.5 py-1 ${fields.includes(k) ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 text-slate-700 hover:bg-slate-50"}`}>{v}</button>
+              ))}
+            </div>
+            {kind === "buyer" ? <p className="mt-1 text-xs text-slate-500">Buyers are kept to manufacturing and engineering companies either way.</p> : null}
+          </fieldset>
+          <label className="block">
+            <span className="text-slate-800">Where</span>
+            <select value={area} onChange={(e) => { setArea(e.target.value); setCount(null); }} className={`${sel} mt-1.5 w-full h-9`}>
+              <optgroup label="Around Santej and Vatva">
+                {radii.map((r) => <option key={r} value={`r:${r}`}>Within {r} km</option>)}
+              </optgroup>
+              <optgroup label="A city">
+                {cities.map((c) => <option key={c} value={`c:${c}`}>{c}</option>)}
+              </optgroup>
+              <optgroup label="Wider">
+                <option value="gujarat">All of Gujarat</option>
+                <option value="india">All of India</option>
+              </optgroup>
+            </select>
+          </label>
+          {count ? (
+            <div className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2.5">
+              <p className="text-slate-900"><span className="font-semibold tabular-nums">{count.total.toLocaleString("en-IN")}</span> profiles match.
+                {count.already_in ? ` ${count.already_in} of the first ${count.page} are already in the directory and won't be fetched again.` : ""}</p>
+              <div className="mt-2 flex items-center gap-2">
+                <span>Add</span>
+                <Input type="number" min={1} max={count.can_add} value={n} onChange={(e) => setN(Math.max(1, Math.min(count.can_add, Number(e.target.value) || 1)))} className="h-8 w-20 rounded-sm" />
+                <span>of them</span>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-600">Coresignal bills each profile it sends at your plan's collect rate, so this uses up to {n} profile credits. Email and mobile are a separate step on Apollo.</p>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">Counting runs one Coresignal search and fetches no profile.</p>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" className="rounded-sm" onClick={() => onOpenChange(false)}>Cancel</Button>
+          {count ? (
+            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={doAdd} disabled={!!busy || !count.can_add}>
+              {busy === "add" ? "Adding…" : `Add ${n} people`}
+            </Button>
+          ) : (
+            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={doCount} disabled={!!busy}>{busy === "count" ? "Counting…" : "Count matches"}</Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ContactDialog({ ids, phone, onClose, onDone }) {
+  const [busy, setBusy] = useState(false);
+  const n = ids?.length || 0;
+  const max = n * (1 + (phone ? 8 : 0));
+  const go = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post("/people/contact", { ids, phone });
+      const d = r.data;
+      toast.success(`${d.emails} emails${phone ? `, ${d.phones} mobiles` : ""} found${d.phones_pending ? `. ${d.phones_pending} mobiles still on their way` : ""}`);
+      if (d.errors?.length) toast.error(`Apollo said: ${d.errors[0]}`);
+      onClose(); onDone();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't ask Apollo"); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Dialog open={n > 0} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-md">
+        <DialogHeader><DialogTitle>{phone ? "Get work email and mobile" : "Get work email"} for {n} {n === 1 ? "person" : "people"}</DialogTitle></DialogHeader>
+        <p className="text-sm text-slate-700">Apollo charges 1 credit for each email it finds{phone ? " and 8 more for each mobile number" : ""}, and nothing when it finds nothing. This can use up to <span className="font-semibold">{max} Apollo credits</span>.</p>
+        {phone ? <p className="text-sm text-slate-600">Mobile numbers can take a few minutes to arrive. The list fills them in as they come.</p> : null}
+        <DialogFooter>
+          <Button variant="outline" className="rounded-sm" onClick={onClose}>Cancel</Button>
+          <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={go} disabled={busy}>{busy ? "Asking Apollo…" : `Use up to ${max} credits`}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export default function People() {
+  const [params] = useSearchParams();
+  const [tab, setTab] = useState(params.get("kind") === "candidate" ? "candidate" : "buyer");
+  const [role, setRole] = useState("");
+  const [field, setField] = useState("");
+  const [area, setArea] = useState("");
+  const [looking, setLooking] = useState("");
+  const [has, setHas] = useState("");
+  const [q, setQ] = useState("");
+  const [data, setData] = useState(null);
+  const [picked, setPicked] = useState([]);
+  const [find, setFind] = useState(false);
+  const [contact, setContact] = useState(null);
+  const fileRef = useRef(null);
+
+  useEffect(() => { const k = params.get("kind"); if (k === "candidate" || k === "buyer") setTab(k); }, [params]);
+
+  const query = useMemo(() => {
+    const p = { q, role, field, looking, has, sort: "nearest" };
+    if (tab === "buyer" || tab === "candidate") p.kind = tab;
+    if (tab === "shortlisted") p.status = "shortlisted";
+    if (area.startsWith("r:")) p.radius = Number(area.slice(2));
+    if (area.startsWith("c:")) p.city = area.slice(2);
+    if (area === "gujarat") p.state = "Gujarat";
+    return p;
+  }, [tab, role, field, area, looking, has, q]);
+
+  const load = useCallback(async () => {
+    try { const r = await api.get("/people", { params: query }); setData(r.data); }
+    catch (e) { setData({ error: e?.response?.data?.detail || "Couldn't load the directory" }); }
+  }, [query]);
+
+  useEffect(() => { const t = setTimeout(load, q ? 250 : 0); return () => clearTimeout(t); }, [load, q]);
+  useEffect(() => { setRole(""); setPicked([]); }, [tab]);
+
+  const rows = useMemo(() => data?.rows || [], [data]);
+  const pending = rows.some((r) => r.phone_state === "pending");
+  useEffect(() => { if (!pending) return undefined; const t = setInterval(load, 20000); return () => clearInterval(t); }, [pending, load]);
+
+  const importFile = async (file) => {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("kind", tab === "candidate" || tab === "buyer" ? tab : "");
+    try {
+      const r = await api.post("/people/import", fd, { headers: { "Content-Type": "multipart/form-data" } });
+      toast.success(r.data.message); load();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't read that file"); }
+    finally { if (fileRef.current) fileRef.current.value = ""; }
+  };
+
+  const conn = data?.connected || {};
+  const counts = data?.counts || {};
+  const labels = { roles: data?.roles || {}, fields: data?.fields || {} };
+  const roleOptions = tab === "buyer" || tab === "candidate" ? (labels.roles[tab] || {}) : {};
+  const cities = data?.cities?.length ? data.cities : ["Ahmedabad", "Gandhinagar", "Vadodara", "Surat", "Rajkot"];
+  const radii = data?.radii || [25, 50, 100, 200, 400];
+  const allPicked = rows.length > 0 && rows.every((r) => picked.includes(r.id));
+
+  return (
+    <div data-testid="people-page">
+      <PageHeader
+        overline="Sales and HR"
+        title="People directory"
+        subtitle="Buyers to sell to and people to hire, nearest to Santej and Vatva first. Profiles come from Coresignal, work emails and mobiles from Apollo. Nobody is contacted from this page."
+        actions={
+          <>
+            <input ref={fileRef} type="file" accept=".csv" className="hidden" onChange={(e) => importFile(e.target.files?.[0])} />
+            <Button variant="outline" className="rounded-sm" onClick={() => fileRef.current?.click()}>
+              <Upload className="h-4 w-4 mr-1.5" /> Import CSV
+            </Button>
+            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={() => setFind(true)} disabled={!conn.coresignal} data-testid="people-find">
+              <UserSearch className="h-4 w-4 mr-1.5" /> Find people
+            </Button>
+            {data?.is_admin ? (
+              <Button asChild variant="outline" className="rounded-sm">
+                <Link to="/app/settings?tab=people"><SlidersHorizontal className="h-4 w-4 mr-1.5" /> Keys</Link>
+              </Button>
+            ) : null}
+          </>
+        }
+      />
+
+      {data && !data.error && (!conn.coresignal || !conn.apollo) ? (
+        <Card className="p-5 mb-4 max-w-3xl">
+          <p className="text-[15px] font-semibold text-slate-900">
+            {!conn.coresignal && !conn.apollo ? "Add the Coresignal and Apollo keys to fill the directory" : !conn.coresignal ? "Add the Coresignal key to find new people" : "Add the Apollo key to get emails and mobiles"}
+          </p>
+          <p className="text-sm text-slate-600 mt-1">
+            Each key is copied from that service's own settings page and pasted in{" "}
+            {data.is_admin ? <Link to="/app/settings?tab=people" className="underline">Settings, People data</Link> : "Settings, People data (an admin does this)"}.
+            Until then you can import a CSV exported from either service.
+          </p>
+        </Card>
+      ) : null}
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+        <Stat label="In this view" value={data?.total ?? "—"} />
+        <Stat label="With work email" value={data?.with_email ?? "—"} />
+        <Stat label="With mobile" value={data?.with_phone ?? "—"} />
+        <Stat label="May be open to work" value={data?.looking ?? "—"} accent="text-emerald-700" hint="From what they wrote, or no current job" />
+      </div>
+
+      <Card>
+        <div className="border-b border-[color:var(--erp-line,#E2E5E9)] px-4 pt-3">
+          <div className="flex gap-5 overflow-x-auto -mb-px" role="tablist">
+            {TABS.map((t) => (
+              <button key={t.key} role="tab" aria-selected={tab === t.key} onClick={() => setTab(t.key)}
+                className={`whitespace-nowrap border-b-2 pb-2.5 text-sm ${tab === t.key ? "border-red-600 text-slate-900 font-medium" : "border-transparent text-slate-500 hover:text-slate-800"}`}>
+                {t.label} <span className="tabular-nums text-slate-400">{counts[t.key] ?? ""}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-b border-slate-100">
+          <MapPin className="h-4 w-4 text-slate-400" aria-hidden="true" />
+          <select value={area} onChange={(e) => setArea(e.target.value)} className={sel} aria-label="Where" data-testid="people-area">
+            <option value="">Anywhere, nearest first</option>
+            <optgroup label="Around Santej and Vatva">
+              {radii.map((r) => <option key={r} value={`r:${r}`}>Within {r} km</option>)}
+            </optgroup>
+            <optgroup label="A city">
+              {cities.map((c) => <option key={c} value={`c:${c}`}>{c}</option>)}
+            </optgroup>
+            <option value="gujarat">All of Gujarat</option>
+          </select>
+          {Object.keys(roleOptions).length ? (
+            <select value={role} onChange={(e) => setRole(e.target.value)} className={sel} aria-label="Job">
+              <option value="">Every job</option>
+              {Object.entries(roleOptions).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+          ) : null}
+          <select value={field} onChange={(e) => setField(e.target.value)} className={sel} aria-label="Experience">
+            <option value="">Any experience</option>
+            {Object.entries(labels.fields).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+          <select value={looking} onChange={(e) => setLooking(e.target.value)} className={sel} aria-label="Open to work">
+            <option value="">Open to work or not</option>
+            <option value="any">May be open to work</option>
+            <option value="says">Says open to work</option>
+          </select>
+          <select value={has} onChange={(e) => setHas(e.target.value)} className={sel} aria-label="Contact">
+            <option value="">With or without contact</option>
+            <option value="email">Has work email</option>
+            <option value="phone">Has mobile</option>
+          </select>
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name, company, title" className="h-8 w-full sm:w-56 rounded-sm sm:ml-auto" />
+        </div>
+        {picked.length ? (
+          <div className="flex flex-wrap items-center gap-2 px-4 py-2 bg-slate-50 border-b border-slate-100 text-sm">
+            <span className="text-slate-700">{picked.length} picked</span>
+            <Button size="sm" variant="outline" className="rounded-sm" disabled={!conn.apollo} onClick={() => setContact({ ids: picked, phone: false })}>Get work emails</Button>
+            <Button size="sm" variant="outline" className="rounded-sm" disabled={!conn.apollo} onClick={() => setContact({ ids: picked, phone: true })}>Get emails and mobiles</Button>
+            <button type="button" className="text-xs text-slate-500 underline" onClick={() => setPicked([])}>Clear</button>
+          </div>
+        ) : null}
+        {data?.error ? <p className="p-6 text-sm text-red-700">{data.error}</p> : !data ? <p className="p-6 text-sm text-slate-500">Loading…</p> : rows.length === 0 ? (
+          <Empty label={counts.all ? "No one matches these filters." : "The directory is empty. Use Find people or Import CSV."} />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full erp-stack">
+              <thead>
+                <tr>
+                  <Th className="w-8 pr-0">
+                    <input type="checkbox" className="h-4 w-4 accent-red-600" checked={allPicked} aria-label="Pick all shown"
+                      onChange={(e) => setPicked(e.target.checked ? rows.map((r) => r.id) : [])} />
+                  </Th>
+                  <Th>Person</Th><Th>Role and company</Th><Th>Place</Th><Th>Contact</Th><Th>Status</Th><Th className="text-right"> </Th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <PersonRow key={r.id} row={r} labels={labels} onChange={load} canRemove={data?.is_admin || data?.can_remove}
+                    checked={picked.includes(r.id)}
+                    onCheck={(on) => setPicked((p) => (on ? [...p, r.id] : p.filter((x) => x !== r.id)))} />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+      {data?.total > rows.length ? <p className="text-xs text-slate-500 mt-3">Showing the first {rows.length} of {data.total}. Narrow the filters to see the rest.</p> : null}
+      <p className="text-xs text-slate-500 mt-3">
+        &ldquo;Open to work&rdquo; is read from what the person wrote (&ldquo;seeking new opportunities&rdquo;, #OpenToWork) or from having no current job. LinkedIn&rsquo;s own badge isn&rsquo;t in either service&rsquo;s data. Distances are straight-line from the nearer of Santej and Vatva.
+      </p>
+
+      <FindDialog open={find} onOpenChange={setFind} labels={labels} cities={cities} radii={radii}
+        defaultKind={tab} onAdded={load} />
+      <ContactDialog ids={contact?.ids} phone={contact?.phone} onClose={() => setContact(null)} onDone={() => { setPicked([]); load(); }} />
+    </div>
+  );
+}
