@@ -145,8 +145,27 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
   const [count, setCount] = useState(null);
   const [n, setN] = useState(20);
   const [busy, setBusy] = useState("");
+  const [job, setJob] = useState(null);
 
-  useEffect(() => { if (open) { setKind(defaultKind === "candidate" ? "candidate" : "buyer"); setCount(null); } }, [open, defaultKind]);
+  useEffect(() => { if (open) { setKind(defaultKind === "candidate" ? "candidate" : "buyer"); setCount(null); setJob(null); } }, [open, defaultKind]);
+  const running = job?.state === "running";
+  useEffect(() => {
+    if (!running) return undefined;
+    const t = setInterval(async () => {
+      try {
+        const r = await api.get(`/people/find/jobs/${job.id}`);
+        setJob(r.data);
+        if (r.data.state !== "running") {
+          onAdded();
+          if (!r.data.failed) {
+            toast.success(`${r.data.new} new people added${r.data.updated ? `, ${r.data.updated} updated` : ""}`);
+            onOpenChange(false);
+          }
+        }
+      } catch { /* keep polling */ }
+    }, 1500);
+    return () => clearInterval(t);
+  }, [running, job?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setRoles([]); setCount(null); }, [kind]);
 
   const toggle = (list, set, k) => { set(list.includes(k) ? list.filter((x) => x !== k) : [...list, k]); setCount(null); };
@@ -161,13 +180,11 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
     } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't search Coresignal"); }
     finally { setBusy(""); }
   };
-  const doAdd = async () => {
+  const doAdd = async (limit = n) => {
     setBusy("add");
     try {
-      const r = await api.post("/people/find/add", { search_id: count.search_id, limit: n });
-      toast.success(`${r.data.new} new people added${r.data.updated ? `, ${r.data.updated} updated` : ""}`);
-      if (r.data.errors?.length) toast.error(`Some profiles didn't come through: ${r.data.errors[0]}`);
-      onOpenChange(false); onAdded();
+      const r = await api.post("/people/find/add", { search_id: (job?.search_id || count.search_id), limit });
+      setJob(r.data);
     } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't add them"); }
     finally { setBusy(""); }
   };
@@ -219,7 +236,24 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
               </optgroup>
             </select>
           </label>
-          {count ? (
+          {job ? (
+            <div className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2.5" data-testid="people-progress" aria-live="polite">
+              <p className="text-slate-900">
+                {running ? "Fetching profiles from Coresignal" : job.state === "stopped" ? "The run stopped partway" : "Done"}:{" "}
+                <span className="font-semibold tabular-nums">{job.done}</span> of <span className="tabular-nums">{job.total}</span>
+              </p>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                <div className="h-full bg-red-600 transition-[width] duration-300" style={{ width: `${job.total ? Math.round((100 * job.done) / job.total) : 0}%` }} />
+              </div>
+              <p className="mt-2 text-xs text-slate-600">
+                {job.new} new, {job.updated} updated{job.skipped ? `, ${job.skipped} already in or gone` : ""}{job.failed ? `, ${job.failed} didn't come through` : ""}.
+                {" "}Each profile is saved as it arrives. The ERP keeps to Coresignal's rate limit, so this takes about a second a profile{running ? ", and it carries on if you close this" : ""}.
+              </p>
+              {!running && job.failed ? (
+                <p className="mt-1.5 text-xs text-slate-600">{job.errors?.[0] ? `Coresignal said ${job.errors[0].slice(0, 80)}. ` : ""}Nothing is billed for those, and fetching them again only asks for the {job.failed} missing.</p>
+              ) : null}
+            </div>
+          ) : count ? (
             <div className="rounded-sm border border-slate-200 bg-slate-50 px-3 py-2.5">
               <p className="text-slate-900"><span className="font-semibold tabular-nums">{count.total.toLocaleString("en-IN")}</span> profiles match.
                 {count.already_in ? ` ${count.already_in} of the first ${count.page} are already in the directory and won't be fetched again.` : ""}</p>
@@ -235,9 +269,15 @@ function FindDialog({ open, onOpenChange, labels, cities, radii, defaultKind, on
           )}
         </div>
         <DialogFooter>
-          <Button variant="outline" className="rounded-sm" onClick={() => onOpenChange(false)}>Cancel</Button>
-          {count ? (
-            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={doAdd} disabled={!!busy || !count.can_add}>
+          <Button variant="outline" className="rounded-sm" onClick={() => onOpenChange(false)}>{job ? "Close" : "Cancel"}</Button>
+          {job ? (
+            !running && job.failed && job.search_open ? (
+              <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={() => doAdd(job.failed)} disabled={!!busy}>
+                {busy === "add" ? "Starting…" : `Fetch the ${job.failed} missing`}
+              </Button>
+            ) : null
+          ) : count ? (
+            <Button className="rounded-sm bg-red-600 hover:bg-red-700" onClick={() => doAdd()} disabled={!!busy || !count.can_add}>
               {busy === "add" ? "Adding…" : `Add ${n} people`}
             </Button>
           ) : (
