@@ -299,3 +299,22 @@ def test_a_broken_check_reports_not_checked_rather_than_passing():
 def test_every_check_runs():
     r = review(GOOD)
     assert r["checks_run"] == 10
+
+
+# ---------------------------------------------------------------- additions for generator v2
+
+def test_round_pin_counted_as_two_points_completes_3_2_1():
+    s = copy.deepcopy(GOOD)
+    s["locators"] = [l for l in s["locators"] if l["id"] in ("A1", "A2", "A3", "B1", "B2")]
+    s["locators"][3]["points"] = 2          # round pin in a hole: two contacts
+    s["locators"][4]["datum"] = "C"         # diamond pin: the rotation
+    f = check_locator_count(s)
+    assert not sev(f, ERROR) and not sev(f, WARN), [x.message for x in f]
+
+
+def test_work_support_under_a_clamp_counts_as_support():
+    s = copy.deepcopy(GOOD)
+    s["clamps"] = [{"id": "CL9", "pos": (0, -10), "onto": "rib", "direction_into_locator": True}]
+    assert sev(check_clamp_placement(s), ERROR), "no support near (0,-10) in GOOD"
+    s["supports"] = [{"id": "S1", "pos": (0, -12)}]
+    assert not sev(check_clamp_placement(s), ERROR)

@@ -75,6 +75,7 @@ const GSTReports = lazy(() => import("./pages/GSTReports"));
 const BankCash = lazy(() => import("./pages/BankCash"));
 const FinancialStatements = lazy(() => import("./pages/FinancialStatements"));
 const FixtureConcept = lazy(() => import("./pages/FixtureConcept"));
+const FixtureStudio = lazy(() => import("./pages/FixtureStudio"));
 const CADViewer = lazy(() => import("./pages/CADViewer"));
 const DrawingToCAD = lazy(() => import("./pages/DrawingToCAD"));
 const MachiningQuote = lazy(() => import("./pages/MachiningQuote"));
@@ -191,7 +192,8 @@ function App() {
               <Route path="purchase-returns" element={page(PurchaseReturns)} />
               <Route path="parts" element={page(Parts)} />
               <Route path="part-library" element={page(PartLibrary)} />
-              <Route path="fixture-concept" element={page(FixtureConcept)} />
+              <Route path="fixture-concept" element={page(FixtureStudio)} />
+              <Route path="fixture-concept-classic" element={page(FixtureConcept)} />
               <Route path="cad-viewer" element={page(CADViewer)} />
               <Route path="drawing-to-cad" element={page(DrawingToCAD)} />
               <Route path="machining-quote" element={page(MachiningQuote)} />
