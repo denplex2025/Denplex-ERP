@@ -569,6 +569,19 @@ def dedupe_key(rec: Dict[str, Any]) -> str:
     return "nc:" + base
 
 
+def clean_key(s: Any) -> str:
+    """A pasted API key without the wrapping people copy by accident: quotes, a header name, Bearer."""
+    k = str(s or "").strip()
+    for _ in range(3):
+        k = k.strip().strip('"\'`\u201c\u201d\u2018\u2019').strip()
+        low = k.lower()
+        for pre in ("apikey:", "api key:", "x-api-key:", "authorization:", "bearer "):
+            if low.startswith(pre):
+                k = k[len(pre):]
+                break
+    return k.strip()
+
+
 def mask_secret(s: str) -> str:
     s = (s or "").strip()
     return ("•" * 4 + s[-4:]) if len(s) > 4 else ""

@@ -14086,7 +14086,7 @@ async def put_people_settings(body: PeopleSettingsIn, user=Depends(require_roles
     upd: Dict[str, Any] = {}
     audit: Dict[str, Any] = {}
     for prov, key in (("coresignal", body.coresignal_key), ("apollo", body.apollo_key)):
-        key = (key or "").strip()
+        key = _pd.clean_key(key)
         if not key:
             continue
         if len(key) < 12 or len(key) > 4000 or re.search(r"\s", key):
@@ -14216,10 +14216,31 @@ class PeopleFindIn(BaseModel):
 
 async def _pd_coresignal_key() -> str:
     c = await _pd_cfg()
-    key = _dec(c.get("coresignal_key_encrypted", ""))
+    key = _pd.clean_key(_dec(c.get("coresignal_key_encrypted", "")))
     if not key:
         raise HTTPException(400, "Add the Coresignal API key in Settings, People data first")
     return key
+
+
+async def _pd_cs_call(cx: "httpx.AsyncClient", method: str, url: str, key: str, **kw) -> "httpx.Response":
+    """Calls Coresignal with the key in its "apikey" header, as its docs say. Some older keys are
+    tokens that only work as "Authorization: Bearer", so a 401 is tried once that way too."""
+    base = {"accept": "application/json"}
+    res = await cx.request(method, url, headers={**base, "apikey": key}, **kw)
+    if res.status_code == 401:
+        alt = await cx.request(method, url, headers={**base, "Authorization": f"Bearer {key}"}, **kw)
+        if alt.status_code != 401:
+            return alt
+    return res
+
+
+def _pd_cs_refusal(code: int, msg: str, key: str) -> str:
+    if code == 401:
+        return ("Coresignal says the API key isn't valid (401). In Coresignal's dashboard, open API Keys, copy the key "
+                f"again and paste it in Settings, People data. The saved key ends in {key[-4:]}.")
+    if code == 402:
+        return "Coresignal says the account has no API credits left (402)."
+    return f"Coresignal refused the search ({code}). {msg[:160]}"
 
 
 @api.post("/people/find/count")
@@ -14232,14 +14253,13 @@ async def people_find_count(body: PeopleFindIn, user=Depends(require_roles(*_PD_
     query = _pd.build_coresignal_query(body.kind, body.roles, body.fields, area)
     try:
         async with httpx.AsyncClient(timeout=60) as cx:
-            res = await cx.post(f"{_pd.CORESIGNAL_BASE}/search/es_dsl", json=query,
-                                headers={"apikey": key, "accept": "application/json"})
+            res = await _pd_cs_call(cx, "POST", f"{_pd.CORESIGNAL_BASE}/search/es_dsl", key, json=query)
     except httpx.HTTPError as e:
         raise HTTPException(502, f"Couldn't reach Coresignal ({type(e).__name__})")
     if res.status_code >= 400:
         msg = _pd_redact(res.text, key)
         await _pd_note_error("coresignal", f"Search refused ({res.status_code}): {msg}")
-        raise HTTPException(502, f"Coresignal refused the search ({res.status_code}). {msg[:160]}")
+        raise HTTPException(502, _pd_cs_refusal(res.status_code, msg, key))
     ids = _pd.search_ids(res.json())
     try:
         total = int(res.headers.get("x-total-count") or len(ids))
@@ -14280,7 +14300,7 @@ async def people_find_add(body: PeopleAddIn, user=Depends(require_roles(*_PD_ROL
     async def one(cx, pid):
         async with sem:
             try:
-                r = await cx.get(f"{_pd.CORESIGNAL_BASE}/collect/{pid}", headers={"apikey": key, "accept": "application/json"})
+                r = await _pd_cs_call(cx, "GET", f"{_pd.CORESIGNAL_BASE}/collect/{pid}", key)
                 if r.status_code == 200:
                     recs.append(_pd.from_coresignal(r.json(), s["kind"]))
                 elif r.status_code != 404:

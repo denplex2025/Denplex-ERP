@@ -119,3 +119,11 @@ def test_csv_list_column_wins():
     a, b = [P.enrich(r) for r in P.parse_csv(data, "buyer")]
     assert a["kind"] == "candidate" and a["roles"] == ["manufacturing"]
     assert b["kind"] == "buyer"
+
+
+def test_clean_key_drops_pasted_wrapping():
+    assert P.clean_key('  "abcDEF123456789"  ') == "abcDEF123456789"
+    assert P.clean_key("apikey: abcDEF123456789") == "abcDEF123456789"
+    assert P.clean_key("Bearer eyJhbGciOi.x.y") == "eyJhbGciOi.x.y"
+    assert P.clean_key("\u201cabcDEF123456789\u201d") == "abcDEF123456789"
+    assert P.clean_key("abcDEF123456789") == "abcDEF123456789"
