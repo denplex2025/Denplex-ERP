@@ -112,3 +112,10 @@ def test_csv_import():
     assert r["full_name"] == "Asha Shah" and r["email"] == "asha@acme.in" and r["phone"] == "+919825000000"
     assert r["roles"] == ["purchase"] and r["city"] == "Ahmedabad"
     assert P.dedupe_key(r) == "li:asha-s"
+
+
+def test_csv_list_column_wins():
+    data = b"Name,Title,List\nRavi,VMC Programmer,candidate\nAsha,Purchase Manager,\n"
+    a, b = [P.enrich(r) for r in P.parse_csv(data, "buyer")]
+    assert a["kind"] == "candidate" and a["roles"] == ["manufacturing"]
+    assert b["kind"] == "buyer"

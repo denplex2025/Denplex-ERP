@@ -514,6 +514,7 @@ _HEADERS = {
     "country": ["country", "location_country"],
     "location": ["location", "location_full"],
     "industry": ["industry"],
+    "list": ["list", "kind", "type", "directory"],
 }
 
 
@@ -529,7 +530,9 @@ def parse_csv(data: bytes, kind: str) -> List[Dict[str, Any]]:
         name = g("full_name") or " ".join(x for x in (g("first_name"), g("last_name")) if x)
         if not name:
             continue
-        rec = {"kind": kind if kind in KINDS else "", "full_name": name[:120], "title": g("title")[:160],
+        own = g("list").lower()
+        own = "candidate" if own.startswith("cand") else "buyer" if own.startswith("buy") else ""
+        rec = {"kind": own or (kind if kind in KINDS else ""), "full_name": name[:120], "title": g("title")[:160],
                "company": g("company")[:160], "headline": g("headline")[:300], "industry": g("industry")[:80],
                "city": g("city")[:60], "state": g("state")[:60], "country": g("country")[:60],
                "location": g("location")[:120], "linkedin_url": clean_linkedin(g("linkedin_url")),
