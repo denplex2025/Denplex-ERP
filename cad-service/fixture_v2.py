@@ -297,6 +297,12 @@ def suggest_datums(feat: Dict[str, Any]) -> Dict[str, Optional[str]]:
     if not faces:
         return {"a": None, "b": None, "c": None}
     a = faces[0]
+    bb = feat.get("bbox_mm") or {}
+    x, y, z = (float(bb.get(k) or 0) for k in ("x", "y", "z"))
+    biggest = max(x * y, x * z, y * z, 1.0)
+    if float(a.get("area_mm2") or 0) < 0.1 * biggest:
+        # Mostly round (tubes, pipes): no flat face worth sitting on, so leave the choice to the AI.
+        return {"a": None, "b": None, "c": None}
     b = next((f for f in faces[1:] if abs(_dot(f["normal"], a["normal"])) < 0.1), None)
     c = None
     if b:
@@ -661,15 +667,15 @@ def build_fixture(spec: Dict[str, Any], part_shape=None) -> Dict[str, Any]:
                 else:
                     keep_pts += [(ex, ey - half, 35.0), (ex, ey + half, 35.0)]
     pl = spec.get("plate") or {}
-    tag_xy = (margin + 40, min(margin, 25.0) / 2 + 20)
+    tag_xy = (margin + 60, min(margin, 25.0) / 2 + 15)
     if pl.get("tag_plate"):
-        keep_pts.append((tag_xy[0], tag_xy[1], 50.0))
+        keep_pts.append((tag_xy[0], tag_xy[1], 65.0))
     if pl.get("lightening_cutouts"):
         plate = _lightening_cutouts(plate, plate_l, plate_w, t, keep_pts)
     asm.add(plate, name="sub_plate", color=cq.Color(*PLATE_COLOR))
     solids = [plate]
     if pl.get("tag_plate"):
-        tag = cq.Workplane("XY").box(80, 40, 3).translate((tag_xy[0], tag_xy[1], t + 1.5))
+        tag = cq.Workplane("XY").box(120, 30, 3).translate((tag_xy[0], tag_xy[1], t + 1.5))
         asm.add(tag, name="tag_plate", color=cq.Color(0.85, 0.85, 0.82))
         solids.append(tag)
     for s, parts in enumerate(station_parts):

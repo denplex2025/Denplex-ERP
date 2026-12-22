@@ -330,7 +330,8 @@ def readiness(inp: Dict[str, Any], features: Optional[Dict[str, Any]]) -> Dict[s
         d = inp.get("datums") or {}
         sd = (features or {}).get("suggested_datums") or {}
         if not d.get("a") and not sd.get("a"):
-            missing.append("Choose the face the part sits on (datum A).")
+            warnings.append("The part has no big flat face to sit on, so the AI decides how it sits. Check it "
+                            "on the 3D model and correct it if needed.")
         if op in MACHINING_OPS:
             mf = inp.get("machined_faces") or []
             mh = inp.get("machined_holes") or []
@@ -910,7 +911,7 @@ def locator_made_parts(scheme: Dict[str, Any]) -> List[Dict[str, Any]]:
         dia = float(l.get("dia_mm") or 20)
         z = float(l.get("z") or dia / 2)
         if t == "cradle_post":
-            w, d, h = max(20.0, dia + 12), 16.0, pad + z + dia * 0.25
+            w, d, h = dia + 30, 20.0, pad + z + dia * 0.15
             out.append({"name": f"Cradle post for Ø{dia:g} tube", "size": f"{w:.0f} x {d:.0f} x {h:.0f} mm, U slot R{dia / 2:g}",
                         "qty": 1, "mass_kg": round(w * d * h * 7.85e-6, 2), "hours": 1.0, "material": "MS",
                         "for": [str(l.get("id"))]})
@@ -918,16 +919,26 @@ def locator_made_parts(scheme: Dict[str, Any]) -> List[Dict[str, Any]]:
             L = float(l.get("length_mm") or 200)
             n = len(l.get("slots") or [])
             hp = pad + z
-            out.append({"name": "Comb bar", "size": f"{L:.0f} x 30 x 20 mm, {n} slots for Ø{dia:g}", "qty": 1,
-                        "mass_kg": round(L * 30 * 20 * 7.85e-6, 2), "hours": round(1.5 + 0.2 * n, 1), "material": "MS",
+            bw = max(25.0, dia + 12)
+            out.append({"name": "Comb bar", "size": f"{L:.0f} x {bw:.0f} x 20 mm, {n} slots for Ø{dia:g}", "qty": 1,
+                        "mass_kg": round(L * bw * 20 * 7.85e-6, 2), "hours": round(1.5 + 0.2 * n, 1), "material": "MS",
                         "for": [str(l.get("id"))]})
-            out.append({"name": "Pillar for comb bar", "size": f"25 x 25 x {hp:.0f} mm", "qty": 2,
-                        "mass_kg": round(25 * 25 * hp * 7.85e-6, 2), "hours": 0.5, "material": "MS",
+            out.append({"name": "Pillar for comb bar", "size": f"30 x 30 x {hp:.0f} mm", "qty": 2,
+                        "mass_kg": round(30 * 30 * hp * 7.85e-6, 2), "hours": 0.5, "material": "MS",
                         "for": [str(l.get("id"))]})
     if (scheme.get("plate") or {}).get("tag_plate"):
         out.append({"name": "Part-number tag plate", "size": "120 x 30 x 3 mm, engraved", "qty": 1,
                     "mass_kg": 0.08, "hours": 0.25, "material": "SS", "for": ["plate"]})
-    return out
+    # Identical parts (two posts for the same tube at the same height) are one line with a quantity.
+    merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for m in out:
+        k = (m["name"], m["size"])
+        if k in merged:
+            merged[k]["qty"] += m["qty"]
+            merged[k]["for"] = merged[k]["for"] + m["for"]
+        else:
+            merged[k] = dict(m)
+    return list(merged.values())
 
 
 def default_parts() -> List[Dict[str, Any]]:
