@@ -6,6 +6,7 @@ import api from "@/lib/api";
 import { toast } from "sonner";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 
 const SOURCE_OPTIONS = [
   { value: "manual", label: "Manual" },
@@ -28,7 +29,7 @@ const fields = [
   { name: "email", label: "Email" },
   { name: "source", label: "Source", type: "select", options: SOURCE_OPTIONS },
   { name: "status", label: "Status", type: "select", options: [
-      {value:"new",label:"New"},{value:"contacted",label:"Contacted"},{value:"qualified",label:"Qualified"},
+      {value:"new",label:"New"},{value:"to_check",label:"To check"},{value:"contacted",label:"Contacted"},{value:"qualified",label:"Qualified"},
       {value:"converted",label:"Converted"},{value:"lost",label:"Lost"}] },
   { name: "product", label: "Product" },
   { name: "quantity", label: "Quantity" },
@@ -99,6 +100,68 @@ function MarketplaceLine({ st }) {
   );
 }
 
+// Until Dec 23 2026 "Fetch leads from email" added the newest inbox mails as leads, OTPs, bills,
+// promotions and tender alerts included. This note lists those leads (the server knows them by how
+// they were stored) so a person can tick and clear them. Cleared leads go to the Recycle Bin.
+function OldEmailLeadsNote({ onCleared }) {
+  const [data, setData] = useState(null);
+  const [open, setOpen] = useState(false);
+  const [pick, setPick] = useState(new Set());
+  const [busy, setBusy] = useState(false);
+  const load = () => api.get("/leads/email-cleanup", { silent: true }).then((r) => setData(r.data)).catch(() => setData(null));
+  useEffect(() => { load(); }, []);
+  if (!data?.count) return null;
+  const openList = () => {
+    // Leads someone already worked on (status changed from New) start unticked.
+    setPick(new Set(data.rows.filter((r) => (r.status || "new") === "new").map((r) => r.id)));
+    setOpen(true);
+  };
+  const flip = (id) => setPick((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const clear = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post("/leads/email-cleanup", { ids: [...pick] });
+      toast.success(`${r.data.moved} ${r.data.moved === 1 ? "lead" : "leads"} moved to the Recycle Bin`);
+      setOpen(false); load(); onCleared && onCleared();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Could not clear"); }
+    finally { setBusy(false); }
+  };
+  return (
+    <>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-l-2 border-amber-400 bg-amber-50 px-3 py-2.5" data-testid="old-email-leads">
+        <p className="text-sm text-slate-700 max-w-3xl">
+          {data.count} {data.count === 1 ? "lead was" : "leads were"} added by the old "Fetch leads from email" button, which took every recent
+          inbox mail, including OTPs, bills and promotions.
+        </p>
+        <Button size="sm" variant="outline" className="rounded-sm bg-white" onClick={openList} data-testid="old-email-leads-open">Review and clear</Button>
+      </div>
+      <Dialog open={open} onOpenChange={(v) => { if (!v) setOpen(false); }}>
+        <DialogContent className="rounded-sm max-w-2xl" data-testid="old-email-leads-dialog">
+          <DialogHeader><DialogTitle className="font-display">Leads from the old email button</DialogTitle></DialogHeader>
+          <p className="text-sm text-slate-600">Untick any real enquiry you want to keep. The rest go to the Recycle Bin, where you can restore them.</p>
+          <div className="max-h-[50vh] overflow-y-auto border border-slate-200 divide-y divide-slate-100">
+            {data.rows.map((r) => (
+              <label key={r.id} className="flex items-start gap-3 px-3 py-2 text-sm cursor-pointer hover:bg-slate-50">
+                <input type="checkbox" className="mt-1" checked={pick.has(r.id)} onChange={() => flip(r.id)} disabled={busy} />
+                <span className="min-w-0">
+                  <span className="block text-slate-900 truncate">{r.requirement || "(no subject)"}</span>
+                  <span className="block text-xs text-slate-500 truncate">{r.name}{r.email ? ` · ${r.email}` : ""}{r.status && r.status !== "new" ? ` · ${r.status}` : ""}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" className="rounded-sm" onClick={() => setOpen(false)}>Cancel</Button>
+            <Button onClick={clear} disabled={busy || pick.size === 0} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="old-email-leads-clear">
+              {busy ? "Clearing…" : `Move ${pick.size} to Recycle Bin`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
 export default function Leads() {
   const [syncing, setSyncing] = useState(false);
   const [tick, setTick] = useState(0);
@@ -134,7 +197,7 @@ export default function Leads() {
       defaults={{ status: "new", source: "manual" }}
       whatsappField="phone"
       emptyLabel="No leads yet. Click 'New' to add your first."
-      aboveTable={<MarketplaceLine st={ml} />}
+      aboveTable={<><OldEmailLeadsNote onCleared={() => setTick((t) => t + 1)} /><MarketplaceLine st={ml} /></>}
       extraTopActions={
         <>
           <Button onClick={sync} disabled={syncing} variant="outline" className="rounded-sm border-slate-300" data-testid="marketplace-sync">

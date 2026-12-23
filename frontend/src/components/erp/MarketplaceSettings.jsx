@@ -248,7 +248,7 @@ const MAIL_SOURCES = {
   },
   email_enquiry: {
     title: "Enquiry emails",
-    blurb: "Buyers who write straight to your mailbox: an enquiry, an RFQ, a request for a quote or a drawing to make. Each one becomes a lead with the sender, company, phone, what they asked for and the attachment names. Newsletters, alerts, POs, payment mails, tender alerts, replies, job applications, supplier offers and IndiaMART or TradeIndia mail are left out. Nothing in the mailbox is changed or marked as read.",
+    blurb: "Buyers who write straight to your mailbox: an enquiry, an RFQ, a request for a quote or a drawing to make. Each one becomes a lead with the sender, company, phone, what they asked for and the attachment names. Newsletters, alerts, POs, payment mails, tender alerts, replies, job applications, supplier offers and IndiaMART or TradeIndia mail are left out. A mail that asks for something but not clearly comes in as To check, not as a new lead. Nothing in the mailbox is changed or marked as read.",
     pick: "Mailboxes where customers send enquiries",
     start: "Read enquiry emails",
     firstAdd: "First add the mailbox where customers write to you",
