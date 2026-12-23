@@ -55,6 +55,12 @@ SKIP_SENDER_DOMAINS = (
     "railway.app", "github.com", "vercel.com", "mongodb.com", "aisensy.com", "zapier.com",
     "canva.com", "elevenlabs.io", "windsor.ai", "apollo.io", "coresignal.com", "mfg.com",
     "xometry.com", "hubspot.com", "mailchimp.com", "sendgrid.net", "amazonses.com",
+    "airtel.in", "airtel.com", "jio.com", "myvi.in", "bsnl.co.in", "volza.com", "icicilombard.com",
+    "policybazaar.com", "naukri.com", "indeed.com", "foundit.in", "tofler.in", "zaubacorp.com",
+    "bidassist.com", "tendertiger.com", "tendersontime.com", "tenderdetail.com", "govtprocurement.com",
+    "gem.gov.in", "eprocure.gov.in", "nprocure.com", "swiggy.in", "zomato.com", "uber.com", "olacabs.com",
+    "makemytrip.com", "goibibo.com", "irctc.co.in", "indigo.in", "goindigo.in", "airindia.com",
+    "microsoft.com", "office.com", "apple.com", "adobe.com", "notion.so", "slack.com", "zoom.us",
     "indusind.com", "hdfcbank.bank.in", "hdfcbank.net", "hdfcbank.com", "icicibank.com", "sbi.co.in",
     "axisbank.com", "kotak.com", "kotak.bank.in", "idfcfirstbank.com", "idfcfirst.bank.in",
     "yesbank.in", "bankofbaroda.com", "bankofbaroda.co.in", "pnb.co.in", "hsbc.co.in", "hsbc.com",
@@ -74,7 +80,14 @@ _SUBJ_OTHER = re.compile(
     r"resume|curriculum\s+vitae|\bcv\b|job\s+application|application\s+for\s+(the\s+)?(post|job|position)|"
     r"internship|vacancy|walk[-\s]?in|tender\s+alert|newsletter|webinar|unsubscribe|"
     r"gst\s*(return|r-?\d)|tds|itr|out\s+of\s+office|automatic\s+reply|auto[-\s]?reply|undeliverable|"
-    r"delivery\s+status\s+notification|mail\s+delivery)\b", re.I)
+    r"delivery\s+status\s+notification|mail\s+delivery|"
+    # bills, accounts and services we use
+    r"bill|e-?bill|recharge|due\s+date|amount\s+due|renewal|subscription|your\s+plan|policy|premium|"
+    # product sign-ups, trials and marketing
+    r"free\s+trial|trial|demo|webinar|welcome|getting\s+started|onboard(ing)?|thank(s|\s+you)\s+for|verify|"
+    r"confirm\s+your|activate|invitation|invite|survey|feedback|reminder|alerts?|notification|digest|"
+    r"report|tenders?|bids?|results?|%\s*off|sale|discount|cashback|free|upgrade|offer\s+(ends|valid)|"
+    r"save\s+this\s+search|new\s+contacts|is\s+better)\b", re.I)
 
 _SUBJ_REPLY = re.compile(r"^\s*(re|aw|sv|ans)\s*(\[\d+\])?\s*:", re.I)
 _SUBJ_FWD = re.compile(r"^\s*(fwd?|fw)\s*:", re.I)
@@ -116,7 +129,11 @@ _PITCH = re.compile(
     r"against\s+your\s+(enquiry|inquiry|rfq)|thank\s+you\s+for\s+your\s+(enquiry|inquiry)|"
     r"seo|search\s+engine|digital\s+marketing|website\s+(design|development)|guest\s+post|backlinks?|"
     r"business\s+loan|personal\s+loan|credit\s+card|insurance\s+(plan|policy)|lakh\s+leads|"
-    r"email\s+list|database\s+of)\b", re.I)
+    r"email\s+list|database\s+of|"
+    r"(book|schedule)\s+a\s+(call|meeting|demo|slot)|free\s+(trial|demo|consultation)|(\d+|few)\s+minutes\s+of\s+your\s+time|"
+    r"would\s+you\s+be\s+open\s+to|are\s+you\s+the\s+right\s+person|click\s+here|learn\s+more|sign\s+up|"
+    r"view\s+(this\s+email\s+)?in\s+(your\s+)?browser|unsubscribe|opt[-\s]?out|privacy\s+policy|all\s+rights\s+reserved|"
+    r"our\s+(solution|software|platform|product)s?\s+(helps?|can|lets?)|reduce\s+\w+\s+time|improve\s+\w+\s+accuracy)\b", re.I)
 
 _CAD_EXT = (".step", ".stp", ".igs", ".iges", ".dwg", ".dxf", ".x_t", ".x_b", ".sldprt", ".sldasm",
             ".prt", ".ipt", ".catpart", ".stl", ".3mf", ".sat", ".parasolid")
@@ -362,9 +379,20 @@ def classify(raw: bytes, mailbox: str, own_domains: Iterable[str] = (),
         return None, "pitch_or_supplier_quote"
     if _SUBJ_OTHER.search(subject) and not _SUBJ_ASK.search(subject):
         return None, "other_subject"
+    if _PITCH.search(text):              # an unsubscribe line or a demo offer anywhere in the mail
+        return None, "pitch_or_supplier_quote"
+    if len(re.findall(r"https?://", text)) > 8:   # newsletters and promotions are mostly links
+        return None, "bulk"
     atts = attachment_names(msg)
     pts, asks, why = score(subject, head, atts)
-    if not asks or pts < 4:
+    subj_ask = bool(_SUBJ_ASK.search(subject))
+    body_ask = bool(_BODY_ASK.search(head))
+    cad = any(a.lower().endswith(_CAD_EXT) for a in atts)
+    work = bool(_WORK.search(subject) or _WORK.search(head[:3000]))
+    # A lead: the subject and the body both ask, or a request comes with a drawing.
+    sure = (subj_ask and (body_ask or cad)) or (body_ask and cad) or (subj_ask and work and pts >= 5)
+    # Asks for something but not clearly: kept as "to check" instead of a new lead.
+    if not sure and not (asks and pts >= 3 and work):
         return None, "not_an_enquiry"
 
     mid = (msg.get("Message-ID") or "").strip().strip("<>")
@@ -405,6 +433,7 @@ def classify(raw: bytes, mailbox: str, own_domains: Iterable[str] = (),
         "enquiry_at": received,
         "enquiry_type": "Direct email",
         "existing_customer": is_customer,
+        "status": "new" if sure else "to_check",
         "sent_to": to_cc,
         "score": pts,
     }, ""

@@ -103,3 +103,43 @@ def test_vague_mail_is_not_a_lead():
     assert ee.classify(mail("friend@gmail.com", "Hello", "How are you? Meet on Sunday."), BOX, OWN)[1] == "not_an_enquiry"
     # Talks about parts but asks for nothing.
     assert ee.classify(mail("a@b.com", "Our new parts catalogue", "See our parts."), BOX, OWN)[0] is None
+
+
+# Real kinds of mail that the old "Fetch leads from email" button turned into leads (23 Dec 2026).
+# None of them carries List-Unsubscribe here, so the body and subject rules must catch them alone.
+JUNK = [
+    ("Airtel <noreply@airtel.in>", "OTP to complete your request on Airtel Thanks for Business", "Your OTP is 482913."),
+    ("Jimly Gogoi <jimly@apimetrology.in>", "Reduce Inspection Time & Improve Accuracy with API Metrology",
+     "Dear Sir, our CMM solutions help you reduce inspection time. Would you be open to a 15 minutes call? "
+     "Please share a suitable time for a demo."),
+    ("ICICI Lombard <care@icicilombard.com>", "Behind every successful business is a protected team",
+     "Get group health insurance for your team. Click here to know more."),
+    ("Apollo <hello@mail.apollo.io>", "Save this search once, get new contacts weekly", "Save your search."),
+    ("Tender247 Tender Alert <alerts@tender247.com>", "62 New Tender/s, 23-Dec-26 - Tender247", "New tenders"),
+    ("Coresignal <team@coresignal.com>", "Getting started with Coresignal", "Welcome aboard"),
+    ("Apollo <hello@mail.apollo.io>", "Free is good. Pro is better.", "Upgrade to Pro"),
+    ("Raakesh Saraff <raakesh@volza.com>", "Thank you for your free trial request- Volza",
+     "Thank you for your interest. We are looking forward to show you the data. Please share your requirement."),
+    ("Volza <hello@volza.com>", "Excited to Have You Onboard! Let's Begin Your Volza Journey", "Welcome"),
+    ("(665) Competitor Bids Activity Report <reports@bidassist.com>",
+     "(243) New Tender Results : Participation Insights - 22.12.2026", "See results"),
+    ("Torrent Power <ebill@torrentpower.com>", "Your electricity bill for December 2026", "Amount due Rs 18,240"),
+    ("Accounts <accounts@toolsupplier.in>", "Invoice INV-2291 for your order", "Please find our invoice attached."),
+]
+
+
+def test_old_button_junk_is_never_a_lead():
+    for frm, subj, body in JUNK:
+        lead, why = ee.classify(mail(frm, subj, body), BOX, OWN)
+        assert lead is None, (subj, why)
+
+
+def test_vague_ask_is_held_to_check_not_added_as_new():
+    raw = mail("p.shah@kemtech.co.in", "Machining parts",
+               "Hello, we require machining of some aluminium parts. Please call me.")
+    lead, why = ee.classify(raw, BOX, OWN)
+    assert lead and lead["status"] == "to_check"
+    raw = mail("p.shah@kemtech.co.in", "RFQ for machining parts", "Please quote for the attached drawing.",
+               attach=["part.step"])
+    lead, _ = ee.classify(raw, BOX, OWN)
+    assert lead and lead["status"] == "new"

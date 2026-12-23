@@ -12067,6 +12067,8 @@ async def _ml_store(norms: List[Dict[str, Any]], new_docs: Optional[List[Dict[st
         for k in ("mailbox", "existing_customer", "sent_to"):
             if n.get(k) not in (None, ""):
                 doc[k] = n[k]
+        if n.get("status") == "to_check":   # an email that asks for something, but not clearly
+            doc["status"] = "to_check"
         r = await db.leads.update_one({"external_id": doc["external_id"]}, {"$setOnInsert": doc}, upsert=True)
         if r.upserted_id is not None:
             added += 1
@@ -15265,6 +15267,38 @@ async def email_sync_one(acct_id: str, max: int = 25, user=Depends(require_roles
 @api.post("/email/sync-leads")
 async def email_sync_all(max: int = 25, user=Depends(require_roles("admin"))):
     return await _ee_sync_now(user)
+
+
+# ---------- Clearing leads added by the old "Fetch leads from email" button ----------
+# Until Dec 23 2026 that button added the 25 newest inbox mails of every mailbox as leads (OTPs,
+# bills, promotions and tender alerts included). Those leads carry an external_id of
+# "<mailbox>::<IMAP number>"; leads from the enquiry reader carry "email:<Message-ID>" instead.
+# Nothing is deleted on its own: a person picks them on the Leads page, and what they clear goes to
+# the Recycle Bin, where it can be restored.
+_OLD_EMAIL_LEADS = {"source": "email", "external_id": {"$regex": "::"}}
+
+
+@api.get("/leads/email-cleanup")
+async def email_cleanup_list(user=Depends(require_roles("admin", "manager", "sales"))):
+    rows = await db.leads.find(_OLD_EMAIL_LEADS, {"_id": 0, "id": 1, "name": 1, "email": 1, "requirement": 1,
+                                                  "status": 1, "created_at": 1}).sort("created_at", -1).to_list(500)
+    return {"count": len(rows), "rows": rows}
+
+
+class LeadIdsIn(BaseModel):
+    ids: List[str]
+
+
+@api.post("/leads/email-cleanup")
+async def email_cleanup_clear(body: LeadIdsIn, user=Depends(require_roles("admin", "manager", "sales"))):
+    ids = list(dict.fromkeys(i for i in body.ids if i))[:500]
+    moved = 0
+    async for d in db.leads.find({**_OLD_EMAIL_LEADS, "id": {"$in": ids}}):
+        await _recycle("leads", "Lead", d, user)
+        await db.leads.delete_one({"id": d["id"]})
+        moved += 1
+    await write_audit(user["name"], "email_leads_cleared", "leads", None, {"moved_to_recycle_bin": moved})
+    return {"moved": moved}
 
 
 # ---------- Which readers use each mailbox ----------
