@@ -11,6 +11,7 @@ import {
 import { MobileDataProvider, useMobileData } from "./MobileDataContext";
 import { Sheet, haptic, timeAgo, useTick, fmtDate } from "./mobileKit";
 import { useTiles } from "./koshixTiles";
+import useNewItems, { NewItemsContext } from "@/hooks/useNewItems";
 
 // Mobile-first shell for the Koshix app: sticky top bar + bottom tab nav.
 // Kept as a separate route tree (mounted at /m) from the desktop AppLayout so it can be
@@ -51,6 +52,7 @@ function Shell() {
   // The middle tab is the daily-job tile each person picks in Menu > Daily jobs > Edit.
   const { user } = useAuth();
   const { tab: picked } = useTiles(user);
+  const newItems = useNewItems(!!user);
   const tabs = picked && picked.to !== "/m/items"
     ? [TABS[0], TABS[1], { to: picked.to, label: picked.label, icon: picked.icon }, TABS[2], TABS[3]]
     : TABS;
@@ -93,7 +95,9 @@ function Shell() {
       </header>
 
       <main className="flex-1 pb-24 w-full max-w-xl mx-auto">
-        <Outlet />
+        <NewItemsContext.Provider value={newItems}>
+          <Outlet />
+        </NewItemsContext.Provider>
       </main>
 
       <nav className={`fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur border-t border-neutral-200 grid ${tabs.length === 5 ? "grid-cols-5" : "grid-cols-4"} z-30 max-w-xl mx-auto pb-[env(safe-area-inset-bottom)]`}>
@@ -109,8 +113,14 @@ function Shell() {
           >
             {({ isActive }) => (
               <>
-                <span className={`flex items-center justify-center h-7 w-12 rounded-full mb-0.5 transition-all duration-200 ${isActive ? "bg-red-50 scale-100" : "scale-90"}`}>
+                <span className={`relative flex items-center justify-center h-7 w-12 rounded-full mb-0.5 transition-all duration-200 ${isActive ? "bg-red-50 scale-100" : "scale-90"}`}>
                   <t.icon className="h-5 w-5" strokeWidth={isActive ? 2.4 : 2} />
+                  {newItems.badges[t.to]?.count > 0 && (
+                    <span className="absolute -top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-4 text-center tabular-nums"
+                      aria-label={newItems.badges[t.to].title}>
+                      {newItems.badges[t.to].count > 9 ? "9+" : newItems.badges[t.to].count}
+                    </span>
+                  )}
                 </span>
                 <span className="truncate max-w-full px-0.5">{t.label}</span>
               </>

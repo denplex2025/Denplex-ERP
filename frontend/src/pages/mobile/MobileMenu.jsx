@@ -13,6 +13,7 @@ import {
 import { clearMobileCache } from "./MobileDataContext";
 import { SearchBox, Sheet, haptic } from "./mobileKit";
 import { useTiles } from "./koshixTiles";
+import { useNewItemsBadges } from "@/hooks/useNewItems";
 
 const RECENT_KEY = "koshix_recent_pages";
 const readRecent = () => { try { return JSON.parse(localStorage.getItem(RECENT_KEY)) || []; } catch { return []; } };
@@ -141,6 +142,7 @@ export default function MobileMenu() {
   const initials = String(user?.name || "U").trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 
   const tiles = useTiles(user);
+  const { badges } = useNewItemsBadges();
   const [editing, setEditing] = useState(false);
   const openTile = (t) => { haptic(); nav(t.to); };
 
@@ -171,7 +173,13 @@ export default function MobileMenu() {
                     <t.icon className="h-5 w-5" />
                   </span>
                   <span className="text-[12px] font-semibold text-neutral-800 text-center leading-tight">{t.label}</span>
-                  {tiles.tab?.key === t.key && <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-red-600" aria-label="In the bottom bar" />}
+                  {tiles.tab?.key === t.key && !badges[t.to]?.count && <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-red-600" aria-label="In the bottom bar" />}
+                  {badges[t.to]?.count > 0 && (
+                    <span className="absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[11px] font-bold leading-[18px] text-center tabular-nums"
+                      aria-label={badges[t.to].title}>
+                      {badges[t.to].count > 99 ? "99+" : badges[t.to].count}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>

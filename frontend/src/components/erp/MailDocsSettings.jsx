@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { RefreshCw } from "lucide-react";
 import MailboxPicker from "@/components/erp/MailboxPicker";
+import UnreadMailboxes from "@/components/erp/UnreadMailboxes";
 
 // Settings > POs & Payments from Email. Picks the mailboxes (from Email Accounts) that get customer
 // purchase orders, bank credit alerts and payment advices. The ERP reads it on its own, read-only,
@@ -140,6 +141,11 @@ export default function MailDocsSettings() {
             </div>
           ) : null}
         </div>
+
+        {st.connected && !editing ? (
+          <UnreadMailboxes accounts={accounts} selected={st.account_ids || []} busy={busy}
+            onAdd={(ids) => save({ account_ids: ids }, "save")} what="POs and payments" testid="mail-docs-unread" />
+        ) : null}
 
         {showForm ? (
           <div className="mt-5 border-t border-slate-100 pt-5">

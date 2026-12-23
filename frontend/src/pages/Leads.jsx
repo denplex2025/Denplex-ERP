@@ -76,11 +76,11 @@ const ago = (iso) => {
 
 function MarketplaceLine({ st }) {
   if (!st) return null;
-  const on = ["indiamart", "indiamart_email", "tradeindia"].filter((k) => st[k]?.connected);
+  const on = ["indiamart", "indiamart_email", "tradeindia", "email_enquiry"].filter((k) => st[k]?.connected);
   if (!on.length) {
     return (
       <p className="text-xs text-slate-500 mb-3" data-testid="ml-status">
-        IndiaMART and TradeIndia aren't connected yet. <Link to="/app/settings?tab=marketplaces" className="text-slate-700 underline">Connect them in Settings</Link> and new enquiries come in here on their own.
+        IndiaMART, TradeIndia and enquiry emails aren't connected yet. <Link to="/app/settings?tab=marketplaces" className="text-slate-700 underline">Connect them in Settings</Link> and new enquiries come in here on their own.
       </p>
     );
   }
@@ -110,7 +110,7 @@ export default function Leads() {
     try {
       const r = await api.post("/leads/marketplaces/sync?source=all");
       const res = (r.data.results || []).filter((x) => x.skipped !== "not_connected");
-      if (!res.length) toast.message("Connect IndiaMART or TradeIndia in Settings first");
+      if (!res.length) toast.message("Connect IndiaMART, TradeIndia or enquiry emails in Settings first");
       else {
         const bad = res.filter((x) => !x.ok && x.skipped !== "too_soon");
         if (r.data.added) toast.success(`${r.data.added} new ${r.data.added === 1 ? "enquiry" : "enquiries"} added`);
@@ -119,15 +119,6 @@ export default function Leads() {
       }
       setTick((t) => t + 1); loadMl();
     } catch (e) { toast.error(e?.response?.data?.detail || "Could not check"); }
-    finally { setSyncing(false); }
-  };
-  const syncEmail = async () => {
-    setSyncing(true);
-    try {
-      const r = await api.post("/email/sync-leads");
-      toast.success(`Email: ${r.data.added} new leads from ${r.data.scanned} messages across ${r.data.per_account?.length || 0} mailbox(es)`);
-      setTick(t => t + 1);
-    } catch (e) { toast.error(e?.response?.data?.detail || "Connect a mailbox in Settings → Email Accounts first"); }
     finally { setSyncing(false); }
   };
   return (
@@ -147,10 +138,7 @@ export default function Leads() {
       extraTopActions={
         <>
           <Button onClick={sync} disabled={syncing} variant="outline" className="rounded-sm border-slate-300" data-testid="marketplace-sync">
-            <RefreshCw className={`h-4 w-4 mr-1 ${syncing ? "animate-spin" : ""}`} /> Check IndiaMART & TradeIndia
-          </Button>
-          <Button onClick={syncEmail} disabled={syncing} variant="outline" className="rounded-sm border-slate-300" data-testid="email-sync">
-            <RefreshCw className={`h-4 w-4 mr-1 ${syncing ? "animate-spin" : ""}`} /> Fetch leads from email
+            <RefreshCw className={`h-4 w-4 mr-1 ${syncing ? "animate-spin" : ""}`} /> Check for new enquiries
           </Button>
         </>
       }
