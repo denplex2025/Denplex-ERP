@@ -15,7 +15,7 @@ import MarketplaceSettings from "@/components/erp/MarketplaceSettings";
 import MailDocsSettings from "@/components/erp/MailDocsSettings";
 import TenderSettings from "@/components/erp/TenderSettings";
 import PeopleSettings from "@/components/erp/PeopleSettings";
-import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database } from "lucide-react";
+import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database, ListChecks } from "lucide-react";
 import { toast } from "sonner";
 import { CURRENCIES, money, getCurrency, setCurrency } from "@/lib/currency";
 import { THEMES, getTheme, setTheme, normalizeHex, readableOn, contrastOn } from "@/lib/theme";
@@ -184,7 +184,7 @@ export default function Settings() {
           <TabsTrigger value="system-email" className="rounded-sm" data-testid="tab-system-email">System Email</TabsTrigger>
           <TabsTrigger value="vyapar" className="rounded-sm" data-testid="tab-vyapar">Vyapar Import</TabsTrigger>
           <TabsTrigger value="twilio" className="rounded-sm" data-testid="tab-twilio">Twilio WhatsApp</TabsTrigger>
-          <TabsTrigger value="marketplaces" className="rounded-sm" data-testid="tab-marketplaces">IndiaMART & TradeIndia</TabsTrigger>
+          <TabsTrigger value="marketplaces" className="rounded-sm" data-testid="tab-marketplaces">IndiaMART, TradeIndia & email</TabsTrigger>
           <TabsTrigger value="mail-docs" className="rounded-sm" data-testid="tab-mail-docs">POs & Payments from Email</TabsTrigger>
           <TabsTrigger value="tenders" className="rounded-sm" data-testid="tab-tenders">Tenders</TabsTrigger>
           <TabsTrigger value="people" className="rounded-sm" data-testid="tab-people">People data</TabsTrigger>
@@ -541,13 +541,17 @@ function EmailAccountsPanel() {
   const [loading, setLoading] = useState(true);
   const [addOpen, setAddOpen] = useState(false);
   const [inboxAcct, setInboxAcct] = useState(null);
+  const [usage, setUsage] = useState(null);       // which readers use each mailbox (admins only)
+  const [usageAcct, setUsageAcct] = useState(null);
 
   const load = async () => {
     setLoading(true);
     try { const r = await api.get("/email/accounts"); setAccounts(r.data || []); }
     catch (e) { toast.error("Failed to load email accounts"); }
     finally { setLoading(false); }
+    api.get("/email/accounts/usage").then((r) => setUsage(r.data)).catch(() => setUsage(null));
   };
+  const readerLabel = (k) => (usage?.readers || []).find((x) => x.key === k)?.label || k;
   useEffect(() => { load(); }, []);
 
   const remove = async (a) => {
@@ -592,7 +596,7 @@ function EmailAccountsPanel() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="bg-slate-50 text-left text-xs uppercase tracking-wider text-slate-600">
-                  <th className="px-3 py-2">Email</th><th className="px-3 py-2">Provider</th><th className="px-3 py-2">Default</th><th className="px-3 py-2">Last test</th><th className="px-3 py-2 text-right">Actions</th>
+                  <th className="px-3 py-2">Email</th><th className="px-3 py-2">Provider</th>{usage ? <th className="px-3 py-2">Read for</th> : null}<th className="px-3 py-2">Default</th><th className="px-3 py-2">Last test</th><th className="px-3 py-2 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -600,6 +604,20 @@ function EmailAccountsPanel() {
                   <tr key={a.id} className="border-t border-slate-100 hover:bg-slate-50" data-testid={`email-acct-row-${a.email}`}>
                     <td className="px-3 py-2 font-mono-tech">{a.email}</td>
                     <td className="px-3 py-2">{a.label}</td>
+                    {usage ? (
+                      <td className="px-3 py-2" data-testid={`email-acct-usage-${a.email}`}>
+                        {a.can_read === false ? <div className="text-xs text-red-700">Reading mail doesn't work. Re-test it.</div> : null}
+                        {(usage.usage?.[a.id] || []).length ? (
+                          <div className="flex flex-wrap gap-1">
+                            {usage.usage[a.id].map((k) => (
+                              <span key={k} className="inline-flex items-center rounded-sm bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700">{readerLabel(k)}</span>
+                            ))}
+                          </div>
+                        ) : (
+                          <button type="button" onClick={() => setUsageAcct(a)} className="text-xs text-sky-800 underline underline-offset-2">Nothing yet. Choose</button>
+                        )}
+                      </td>
+                    ) : null}
                     <td className="px-3 py-2">
                       {a.is_default ? (
                         <span className="inline-flex items-center gap-1 text-emerald-700 text-xs"><Star className="h-3 w-3 fill-emerald-700" /> Default</span>
@@ -613,6 +631,7 @@ function EmailAccountsPanel() {
                         : <span className="text-red-600" title={a.last_test_error}>Failed</span>}
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
+                      {usage ? <Button size="icon" variant="ghost" className="h-8 w-8" onClick={()=>setUsageAcct(a)} title="Choose what the ERP reads from this mailbox" data-testid={`usage-${a.email}`}><ListChecks className="h-4 w-4 text-slate-700" /></Button> : null}
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={()=>test(a)} title="Re-test"><RefreshCw className="h-4 w-4 text-slate-700" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={()=>setInboxAcct(a)} title="View inbox" data-testid={`view-inbox-${a.email}`}><Inbox className="h-4 w-4 text-slate-700" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={()=>remove(a)} title="Disconnect" data-testid={`remove-${a.email}`}><Trash2 className="h-4 w-4 text-red-600" /></Button>
@@ -636,20 +655,71 @@ function EmailAccountsPanel() {
         <p className="text-xs text-slate-500 mt-3">Your password is encrypted at rest and only used to connect to Google's servers. No Google Cloud Console / Client ID setup required. Works for any number of Gmail or Workspace accounts.</p>
       </Card>
 
-      <AddEmailAccountDialog open={addOpen} onClose={()=>setAddOpen(false)} onSaved={load} />
+      <AddEmailAccountDialog open={addOpen} onClose={()=>setAddOpen(false)} onSaved={load} readers={usage?.readers} />
+      <MailboxUsageDialog account={usageAcct} usage={usage} onClose={() => setUsageAcct(null)} onSaved={(u) => setUsage(u)} />
       <InboxDialog account={inboxAcct} onClose={()=>setInboxAcct(null)} />
     </div>
   );
 }
 
-function AddEmailAccountDialog({ open, onClose, onSaved }) {
+// What the ERP reads from a new mailbox unless unticked. Tender alerts and IndiaMART emails are
+// usually one mailbox each, so they start unticked.
+const DEFAULT_READERS = ["mail_docs", "email_enquiry"];
+
+function ReaderTicks({ readers, value, onChange, disabled }) {
+  return (
+    <div className="space-y-1.5">
+      {(readers || []).map((r) => (
+        <label key={r.key} className="flex items-center gap-2 text-sm text-slate-800 cursor-pointer">
+          <input type="checkbox" checked={value.includes(r.key)} disabled={disabled}
+            onChange={() => onChange(value.includes(r.key) ? value.filter((x) => x !== r.key) : [...value, r.key])}
+            data-testid={`reader-${r.key}`} />
+          {r.label}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function MailboxUsageDialog({ account, usage, onClose, onSaved }) {
+  const [pick, setPick] = useState([]);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { if (account) setPick(usage?.usage?.[account.id] || []); }, [account, usage]);
+  if (!account) return null;
+  const save = async () => {
+    setSaving(true);
+    try {
+      const r = await api.put(`/email/accounts/${account.id}/usage`, { readers: pick });
+      onSaved(r.data);
+      toast.success((r.data.started || []).length ? `Saved. Reading ${account.email} now; new items show up in a minute or two.` : "Saved");
+      onClose();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Could not save"); }
+    finally { setSaving(false); }
+  };
+  return (
+    <Dialog open={!!account} onOpenChange={(v) => { if (!v) onClose(); }}>
+      <DialogContent className="rounded-sm max-w-md" data-testid="mailbox-usage-dialog">
+        <DialogHeader><DialogTitle className="font-display">What to read from {account.email}</DialogTitle></DialogHeader>
+        <ReaderTicks readers={usage?.readers} value={pick} onChange={setPick} disabled={saving} />
+        <p className="text-xs text-slate-500">The ERP only reads. Nothing in the mailbox is changed or marked as read.</p>
+        <DialogFooter>
+          <Button variant="outline" className="rounded-sm" onClick={onClose}>Cancel</Button>
+          <Button onClick={save} disabled={saving} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="mailbox-usage-save">{saving ? "Saving…" : "Save"}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function AddEmailAccountDialog({ open, onClose, onSaved, readers }) {
   const [email, setEmail] = useState("");
   const [pw, setPw] = useState("");
   const [label, setLabel] = useState("");
   const [isDefault, setIsDefault] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [use, setUse] = useState(DEFAULT_READERS);
 
-  useEffect(() => { if (open) { setEmail(""); setPw(""); setLabel(""); setIsDefault(false); } }, [open]);
+  useEffect(() => { if (open) { setEmail(""); setPw(""); setLabel(""); setIsDefault(false); setUse(DEFAULT_READERS); } }, [open]);
 
   const submit = async () => {
     if (!email || !pw) { toast.error("Email and App Password are required"); return; }
@@ -658,6 +728,12 @@ function AddEmailAccountDialog({ open, onClose, onSaved }) {
       const r = await api.post("/email/accounts", { email, app_password: pw, label, is_default: isDefault });
       toast.success(`Connected ${r.data.email}`);
       if (r.data.imap_warning) toast.warning(r.data.imap_warning);
+      if (readers && use.length) {
+        try {
+          await api.put(`/email/accounts/${r.data.id}/usage`, { readers: use });
+          toast.message(`Reading ${r.data.email} for ${use.map((k) => readers.find((x) => x.key === k)?.label || k).join(", ")}. New items show up in a minute or two.`);
+        } catch (e) { toast.error(e?.response?.data?.detail || "Connected, but couldn't switch on reading. Use the list button on its row."); }
+      }
       onSaved && onSaved();
       onClose();
     } catch (e) {
@@ -683,6 +759,12 @@ function AddEmailAccountDialog({ open, onClose, onSaved }) {
             <Switch checked={isDefault} onCheckedChange={setIsDefault} id="is-default" data-testid="is-default-switch" />
             <Label htmlFor="is-default" className="text-sm">Use as default sender</Label>
           </div>
+          {readers ? (
+            <div className="border-t border-slate-100 pt-3">
+              <p className="text-sm text-slate-800 mb-1.5">Also read this mailbox for</p>
+              <ReaderTicks readers={readers} value={use} onChange={setUse} disabled={saving} />
+            </div>
+          ) : null}
           <p className="text-xs text-slate-500">Don't have an App Password? <a className="text-red-600 underline" target="_blank" rel="noreferrer" href="https://myaccount.google.com/apppasswords">Generate one in 30 seconds</a> — make sure 2-Step Verification is ON first.</p>
         </div>
         <DialogFooter>

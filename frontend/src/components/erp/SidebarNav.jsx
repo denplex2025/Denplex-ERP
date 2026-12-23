@@ -50,8 +50,11 @@ function Highlight({ text, q }) {
   );
 }
 
-const NavItem = forwardRef(function NavItem({ item, rail, q, pinned, onTogglePin, onNavigate, selected, activeTo, group }, ref) {
+const badgeText = (n) => (n > 99 ? "99+" : String(n));
+
+const NavItem = forwardRef(function NavItem({ item, rail, q, pinned, onTogglePin, onNavigate, selected, activeTo, group, badge }, ref) {
   const isActive = activeTo === item.to;
+  const n = badge?.count || 0;
   const link = (
     <NavLink
       ref={ref}
@@ -68,6 +71,11 @@ const NavItem = forwardRef(function NavItem({ item, rail, q, pinned, onTogglePin
       {isActive && !rail && <span className="rail-active-bar" aria-hidden="true" />}
       <item.icon className={`${rail ? "h-5 w-5" : "h-[18px] w-[18px]"} shrink-0 transition-transform duration-150 group-hover/item:scale-110`} strokeWidth={2.1} />
       {!rail && <span className="truncate flex-1"><Highlight text={item.label} q={q} /></span>}
+      {n > 0 && (
+        <span className={`rail-badge is-fresh ${rail ? "rail-badge-dot" : ""}`} title={badge.title} aria-label={badge.title} data-testid={`badge-${item.testid}`}>
+          {badgeText(n)}
+        </span>
+      )}
     </NavLink>
   );
   if (!rail) {
@@ -99,13 +107,14 @@ const NavItem = forwardRef(function NavItem({ item, rail, q, pinned, onTogglePin
       <TooltipTrigger asChild>{link}</TooltipTrigger>
       <TooltipContent side="right" sideOffset={10} className="rail-tip">
         <div className="font-medium">{item.label}</div>
+        {n > 0 && <div className="text-xs mt-0.5">{badge.title}</div>}
         {group && <div className="rail-tip-sub">{group}</div>}
       </TooltipContent>
     </Tooltip>
   );
 });
 
-export default function SidebarNav({ groups, rail, onNavigate, onExpand, filterRef }) {
+export default function SidebarNav({ groups, rail, onNavigate, onExpand, filterRef, badges = {} }) {
   const { pathname } = useLocation();
   const nav = useNavigate();
   const [closed, setClosed] = useState(() => readList(LS_CLOSED));
@@ -196,6 +205,7 @@ export default function SidebarNav({ groups, rail, onNavigate, onExpand, filterR
       onTogglePin: togglePin,
       onNavigate: () => { setQ(""); onNavigate && onNavigate(); },
       activeTo,
+      badge: badges[it.to],
       selected: isSel,
       ref: isSel ? selRef : it.to === activeTo ? activeRef : undefined,
     };
@@ -289,6 +299,7 @@ export default function SidebarNav({ groups, rail, onNavigate, onExpand, filterR
           // clicked, so groups never hide their icons there.
           const isOpen = !head || !!filtered || rail || !closed.includes(head);
           const holdsActive = !!head && activeHead === head;
+          const newInGroup = group.items.reduce((sum, it) => sum + (badges[it.to]?.count || 0), 0);
           return (
             <div key={head || `group-${gi}`} className={gi > 0 ? "mt-3" : ""} data-testid={head ? `nav-group-${head.toLowerCase()}` : undefined}>
               {head && (
@@ -306,7 +317,9 @@ export default function SidebarNav({ groups, rail, onNavigate, onExpand, filterR
                       <span className="truncate">{head}</span>
                       {holdsActive && !isOpen && <span className="rail-dot" aria-label="current page is in here" />}
                       <span className="ml-auto flex items-center gap-1">
-                        {!isOpen && <span className="rail-count">{group.items.length}</span>}
+                        {!isOpen && (newInGroup > 0
+                          ? <span className="rail-badge" title={`${newInGroup} new in ${head}`}>{badgeText(newInGroup)}</span>
+                          : <span className="rail-count">{group.items.length}</span>)}
                         {!filtered && <ChevronDown className={`h-3.5 w-3.5 transition-transform duration-200 ${isOpen ? "" : "-rotate-90"}`} />}
                       </span>
                     </button>

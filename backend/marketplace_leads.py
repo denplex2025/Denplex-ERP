@@ -62,7 +62,8 @@ INDIAMART_QUERY_TYPES = {
     "WA": "WhatsApp enquiry",
 }
 
-SOURCE_LABELS = {"indiamart": "IndiaMART", "tradeindia": "TradeIndia", "indiamart_email": "IndiaMART emails"}
+SOURCE_LABELS = {"indiamart": "IndiaMART", "tradeindia": "TradeIndia", "indiamart_email": "IndiaMART emails",
+                 "email_enquiry": "Enquiry emails"}
 
 
 class MarketplaceError(Exception):

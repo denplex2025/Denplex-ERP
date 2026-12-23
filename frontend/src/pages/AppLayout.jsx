@@ -16,6 +16,7 @@ import GlobalSpinner from "@/components/erp/GlobalSpinner";
 import FloatingActions from "@/components/erp/FloatingActions";
 import Aria from "@/components/erp/Aria";
 import SidebarNav from "@/components/erp/SidebarNav";
+import useNewItems from "@/hooks/useNewItems";
 import { ReceiptIcon, hydrateCurrency } from "@/lib/currency";
 import { hydrateTheme } from "@/lib/theme";
 
@@ -278,6 +279,7 @@ export default function AppLayout() {
   const [open, setOpen] = useState(false);
   const contentRef = useRef(null);
   useStackLabels(contentRef);
+  const newItems = useNewItems(!!user);
   const [zoom, setZoom] = useState(() => { try { return parseFloat(localStorage.getItem("erp_zoom")) || 1; } catch (e) { return 1; } });
   useEffect(() => { try { document.documentElement.style.zoom = String(zoom); localStorage.setItem("erp_zoom", String(zoom)); } catch (e) {} }, [zoom]);
   const setZ = (z) => setZoom(Math.min(1.5, Math.max(0.7, Math.round(z * 100) / 100)));
@@ -460,6 +462,7 @@ export default function AppLayout() {
           onNavigate={() => setOpen(false)}
           onExpand={() => setRailW(RAIL_DEFAULT)}
           filterRef={filterRef}
+          badges={newItems.badges}
         />
         <div className={`rail-foot shrink-0 ${showRail ? "p-2" : "p-3"}`}>
           <Link
@@ -541,7 +544,7 @@ export default function AppLayout() {
             menu drawer; it used to sit here as a bare icon right where the thumb lands. */}
         <div className="lg:hidden sticky top-0 z-30 bg-white border-b border-slate-200">
           <div className="h-14 flex items-center px-2 gap-1">
-            <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" onClick={() => setOpen(!open)} aria-label="Open menu" data-testid="mobile-menu-toggle"><Menu className="h-5 w-5" /></Button>
+            <Button variant="ghost" size="icon" className="relative h-11 w-11 shrink-0" onClick={() => setOpen(!open)} aria-label={newItems.total ? `Open menu, ${newItems.total} new` : "Open menu"} data-testid="mobile-menu-toggle"><Menu className="h-5 w-5" />{newItems.total > 0 && <span className="menu-new-dot" aria-hidden="true" />}</Button>
             <div className="flex-1 min-w-0 px-1"><Crumb groups={visibleGroups} /></div>
             <Link to="/m" aria-label="Back to Koshix home" title="Koshix home" data-testid="mobile-koshix-home"
               className="h-11 w-11 shrink-0 inline-flex items-center justify-center rounded-md text-slate-700 hover:bg-slate-100">

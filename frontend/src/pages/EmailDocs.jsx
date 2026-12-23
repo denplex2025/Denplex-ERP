@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { RefreshCw, FileText } from "lucide-react";
+import UnreadMailboxes from "@/components/erp/UnreadMailboxes";
 
 // Sales > POs & Payments from Email: customer POs and payments the ERP found in the mailbox set in
 // Settings > POs & Payments from Email. Each PO is linked to its customer and kept with its PDF
@@ -282,6 +283,32 @@ function PayRow({ row, onRecord, onDone }) {
   );
 }
 
+// Admins only (the settings routes are admin-only): mailboxes in Email Accounts that aren't read
+// for POs and payments yet, with one button to add them. Others simply see nothing here.
+function UnreadNote({ onAdded }) {
+  const [cfg, setCfg] = useState(null);
+  const [accounts, setAccounts] = useState(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    Promise.all([api.get("/settings/mail-docs", { silent: true }), api.get("/email/accounts", { silent: true })])
+      .then(([s, a]) => { setCfg(s.data); setAccounts(a.data || []); }).catch(() => {});
+  }, []);
+  if (!cfg || !cfg.connected || !accounts) return null;
+  const add = async (ids) => {
+    setBusy(true);
+    try {
+      const r = await api.put("/settings/mail-docs", { account_ids: ids });
+      setCfg(r.data.status);
+      const t = r.data.test;
+      if (t && !t.ok) toast.error(t.message || "Couldn't read that mailbox");
+      else toast.success(t?.found ? `${t.found} POs and payments found in the new mailboxes` : "Added. Nothing new in their last 30 days.");
+      onAdded && onAdded();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Could not add"); }
+    finally { setBusy(false); }
+  };
+  return <div className="mb-3 -mt-1"><UnreadMailboxes accounts={accounts} selected={cfg.account_ids || []} onAdd={add} busy={busy} what="POs and payments" testid="ed-unread" /></div>;
+}
+
 export default function EmailDocs() {
   const [kind, setKind] = useState("customer_po");
   const [show, setShow] = useState("all");
@@ -343,6 +370,7 @@ export default function EmailDocs() {
           {st.auto_record_payments ? " Certain payments are recorded on their own." : " Payments wait here for one click."}
         </p>
       ) : null}
+      {st?.connected ? <UnreadNote onAdded={load} /> : null}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex gap-1">{tab("customer_po", "Purchase orders")}{tab("payment", "Payments received")}</div>
         <div className="flex gap-2">
