@@ -1,7 +1,6 @@
 import { Link, Outlet, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
-import { Toaster } from "sonner";
 import {
   LayoutDashboard, Boxes, Layers, ClipboardList, FileText,
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
@@ -570,7 +569,7 @@ export default function AppLayout() {
       <GlobalSpinner />
       <FloatingActions />
       <Aria />
-      <Toaster position="top-right" richColors />
+      {/* Pop-ups come from the one Toaster in App.js; a second one here showed each pop-up twice. */}
     </div>
   );
 }

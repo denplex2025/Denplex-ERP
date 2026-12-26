@@ -175,7 +175,7 @@ export default function MobileMenu() {
                   <span className="text-[12px] font-semibold text-neutral-800 text-center leading-tight">{t.label}</span>
                   {tiles.tab?.key === t.key && !badges[t.to]?.count && <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-red-600" aria-label="In the bottom bar" />}
                   {badges[t.to]?.count > 0 && (
-                    <span className="absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[11px] font-bold leading-[18px] text-center tabular-nums"
+                    <span className="absolute top-2 right-2 min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[11px] font-bold leading-5 text-center tabular-nums ring-2 ring-white shadow-sm"
                       aria-label={badges[t.to].title}>
                       {badges[t.to].count > 99 ? "99+" : badges[t.to].count}
                     </span>
