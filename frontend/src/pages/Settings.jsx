@@ -15,6 +15,7 @@ import MarketplaceSettings from "@/components/erp/MarketplaceSettings";
 import MailDocsSettings from "@/components/erp/MailDocsSettings";
 import TenderSettings from "@/components/erp/TenderSettings";
 import PeopleSettings from "@/components/erp/PeopleSettings";
+import PdfLayoutSettings from "@/components/erp/PdfLayoutSettings";
 import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database, ListChecks } from "lucide-react";
 import { toast } from "sonner";
 import { CURRENCIES, money, getCurrency, setCurrency } from "@/lib/currency";
@@ -180,6 +181,7 @@ export default function Settings() {
           <TabsTrigger value="meta" className="rounded-sm" data-testid="tab-meta">Facebook & Instagram</TabsTrigger>
           <TabsTrigger value="social" className="rounded-sm" data-testid="tab-social">Social posting</TabsTrigger>
           <TabsTrigger value="template" className="rounded-sm" data-testid="tab-template">Invoice Template</TabsTrigger>
+          <TabsTrigger value="pdf-layouts" className="rounded-sm" data-testid="tab-pdf-layouts">PDF layouts</TabsTrigger>
           <TabsTrigger value="email" className="rounded-sm" data-testid="tab-email">Email Accounts</TabsTrigger>
           <TabsTrigger value="system-email" className="rounded-sm" data-testid="tab-system-email">System Email</TabsTrigger>
           <TabsTrigger value="vyapar" className="rounded-sm" data-testid="tab-vyapar">Vyapar Import</TabsTrigger>
@@ -387,6 +389,9 @@ export default function Settings() {
 
         <TabsContent value="template">
           <InvoiceTemplatePanel />
+        </TabsContent>
+        <TabsContent value="pdf-layouts">
+          <PdfLayoutSettings />
         </TabsContent>
 
         <TabsContent value="vyapar">
@@ -1109,7 +1114,7 @@ function InvoiceTemplatePanel() {
             <option value="compact">Compact — single-page minimal</option>
             <option value="modern">Modern — clean accents, more whitespace</option>
           </select>
-          <p className="text-xs text-slate-500 mt-1">Compact auto-hides tax summary, bank, signature, terms unless toggled on below.</p>
+          <p className="text-xs text-slate-500 mt-1">Compact auto-hides tax summary, bank, signature, terms unless toggled on below. Presets and widths apply to the Current layout. Other arrangements are in the PDF layouts tab.</p>
         </div>
         <div className="flex gap-2 mb-3">
           <Button size="sm" variant="outline" className="rounded-sm" onClick={livePreview} data-testid="preview-template"><Eye className="h-4 w-4 mr-1" /> Preview</Button>
