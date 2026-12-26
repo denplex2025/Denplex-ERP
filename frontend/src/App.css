@@ -155,18 +155,20 @@
 
 /* New-item badges (useNewItems.js): a small count beside Leads, POs & Payments and Tenders.
    White on the sidebar colour; on the current page (white row) it turns to the sidebar colour. */
-.rail-badge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9999px; display: inline-flex; align-items: center; justify-content: center;
-  font-size: 11px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: 0;
-  background: #fff; color: var(--erp-rail-bg-dark); flex-shrink: 0; }
-.rail-item.is-active .rail-badge { background: var(--erp-rail-bg); color: #fff; }
+.rail-badge { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 9999px; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11.5px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: 0;
+  background: #fff; color: var(--erp-rail-bg-dark); flex-shrink: 0; box-shadow: 0 1px 2px rgb(0 0 0 / 0.18); }
+.rail-item.is-active .rail-badge { background: var(--erp-rail-bg); color: #fff; box-shadow: none; }
 /* Icon-only sidebar: the count sits in the item's top-right corner, clear of the icon. */
-.rail-badge-dot { position: absolute; top: 0; right: 0; min-width: 15px; height: 15px; padding: 0 4px; font-size: 9.5px;
+.rail-badge-dot { position: absolute; top: 0; right: 0; min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px;
   box-shadow: 0 0 0 2px var(--erp-rail-bg); }
 .rail-item.is-active .rail-badge-dot { box-shadow: 0 0 0 2px var(--erp-rail-active-bg); }
 /* The phone menu button gets a dot while anything new waits. */
 .menu-new-dot { position: absolute; top: 6px; right: 4px; height: 8px; width: 8px; border-radius: 9999px; background: var(--erp-accent, #C8102E);
   box-shadow: 0 0 0 2px #fff; }
 @media (prefers-reduced-motion: no-preference) {
-  .rail-badge.is-fresh { animation: rail-badge-in 240ms ease-out; }
+  /* A count that appears pops in once and sends out one soft ring, then stays still. */
+  .rail-badge.is-fresh { animation: rail-badge-in 260ms ease-out, rail-badge-ring 1.4s ease-out 260ms 1; }
   @keyframes rail-badge-in { from { transform: scale(0.6); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  @keyframes rail-badge-ring { from { box-shadow: 0 0 0 0 rgb(255 255 255 / 0.55); } to { box-shadow: 0 0 0 7px rgb(255 255 255 / 0); } }
 }

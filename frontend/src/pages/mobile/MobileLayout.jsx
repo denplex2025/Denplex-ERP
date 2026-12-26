@@ -116,7 +116,7 @@ function Shell() {
                 <span className={`relative flex items-center justify-center h-7 w-12 rounded-full mb-0.5 transition-all duration-200 ${isActive ? "bg-red-50 scale-100" : "scale-90"}`}>
                   <t.icon className="h-5 w-5" strokeWidth={isActive ? 2.4 : 2} />
                   {newItems.badges[t.to]?.count > 0 && (
-                    <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-4 text-center tabular-nums"
+                    <span className="absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-[17px] text-center tabular-nums ring-2 ring-white"
                       aria-label={newItems.badges[t.to].title}>
                       {newItems.badges[t.to].count > 9 ? "9+" : newItems.badges[t.to].count}
                     </span>

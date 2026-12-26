@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
+import { showNewItems } from "@/components/erp/NewItemsToast";
 import api from "@/lib/api";
 
 // New-item alerts: how many leads, POs & payments and fitting tenders arrived since this person
@@ -22,13 +23,13 @@ export function describeNew(sec, item) {
   const parts = item?.parts || {};
   if (sec === "leads") {
     const bits = Object.entries(parts).filter(([, v]) => v).map(([k, v]) => `${v} ${PART_LABEL[k] || k}`);
-    return { title: plural(n, "new lead", "new leads"), detail: bits.length > 1 ? bits.join(", ") : (item.latest ? `Latest: ${item.latest}` : "") };
+    return { title: plural(n, "new lead", "new leads"), detail: [bits.length > 1 ? bits.join(", ") : "", item.latest].filter(Boolean).join(" · ") };
   }
   if (sec === "email_docs") {
     const bits = [];
     if (parts.pos) bits.push(plural(parts.pos, "PO", "POs"));
     if (parts.payments) bits.push(plural(parts.payments, "payment", "payments"));
-    return { title: `${bits.join(" and ") || plural(n, "item", "items")} from email`, detail: item.latest ? `Latest: ${item.latest}` : "" };
+    return { title: `${bits.join(" and ") || plural(n, "item", "items")} from email`, detail: item.latest ? `From ${item.latest}` : "" };
   }
   if (sec === "tenders") return { title: plural(n, "new tender that fits", "new tenders that fit"), detail: item.latest || "" };
   return { title: plural(n, "new item", "new items"), detail: "" };
@@ -48,14 +49,9 @@ export default function useNewItems(enabled = true) {
   const pathRef = useRef(pathname);
   pathRef.current = pathname;
 
-  const popup = useCallback((sec, item) => {
-    const { title, detail } = describeNew(sec, item);
-    toast(title, {
-      id: `new-${sec}`,
-      description: detail || undefined,
-      duration: 9000,
-      action: { label: "Open", onClick: () => nav(item.path) },
-    });
+  // One card for everything new at once, a row per page, so pop-ups never stack.
+  const popup = useCallback((list) => {
+    showNewItems(list.map(([sec, item]) => ({ sec, path: item.path, ...describeNew(sec, item) })), nav);
   }, [nav]);
 
   const load = useCallback(async () => {
@@ -66,11 +62,17 @@ export default function useNewItems(enabled = true) {
       const before = prev.current;
       let greeted = true;
       try { greeted = sessionStorage.getItem(GREETED) === "1"; } catch (e) {}
-      Object.entries(next).forEach(([sec, item]) => {
-        if (!item?.count || onPath(pathRef.current, item.path)) return;
+      const fresh = Object.entries(next).filter(([sec, item]) => {
+        if (!item?.count || onPath(pathRef.current, item.path)) return false;
         const was = before ? (before[sec]?.count || 0) : 0;
-        if ((before && item.count > was) || (!before && !greeted)) popup(sec, item);
+        return (before && item.count > was) || (!before && !greeted);
       });
+      if (fresh.length) {
+        // Show every page that has something new, the ones that just changed first.
+        const rest = Object.entries(next).filter(([sec, item]) => item?.count && !fresh.some(([f]) => f === sec)
+          && !onPath(pathRef.current, item.path));
+        popup([...fresh, ...rest]);
+      }
       if (!before) { try { sessionStorage.setItem(GREETED, "1"); } catch (e) {} }
       prev.current = next;
       setSections(next);
@@ -96,7 +98,7 @@ export default function useNewItems(enabled = true) {
       api.post("/notifications/seen", { section: sec }, { silent: true }).catch(() => {});
       setSections((s) => ({ ...s, [sec]: { ...s[sec], count: 0, parts: {} } }));
       if (prev.current?.[sec]) prev.current = { ...prev.current, [sec]: { ...prev.current[sec], count: 0 } };
-      toast.dismiss(`new-${sec}`);
+      toast.dismiss("new-items");
     }, SEEN_AFTER_MS);
     return () => clearTimeout(t);
   }, [pathname, sections]);
