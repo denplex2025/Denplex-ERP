@@ -49,6 +49,7 @@ from cryptography.fernet import Fernet, InvalidToken
 import pdf_layouts as _pl      # the layouts offered in Settings > PDF layouts
 import pdf_samples as _ps      # made-up documents for their previews
 import gst_docs as _gst        # the GST particulars each document has to carry
+import eway as _ew             # e-way bill rules: what is sent, what stops it, what an answer means
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
@@ -6500,49 +6501,46 @@ async def list_invoices(user=Depends(get_current_user)):
 
 def _eway_validity_days(distance_km: float, over_dimensional: bool = False) -> int:
     """E-way bill validity: 1 day per 200 km (normal cargo), 1 day per 20 km (over-dimensional). Min 1 day."""
-    import math
-    per = 20 if over_dimensional else 200
-    dist = float(distance_km or 0)
-    return max(1, math.ceil(dist / per)) if dist > 0 else 1
-
-def _eway_edit_locked(inv: Dict[str, Any]) -> bool:
-    """True when an invoice carries an e-way bill whose validity period has ended → editing is locked."""
-    vu = (inv or {}).get("eway_valid_until")
-    if (inv or {}).get("eway_bill_no") and vu:
-        try:
-            return datetime.strptime(str(vu)[:10], "%Y-%m-%d").date() < datetime.utcnow().date()
-        except Exception:
-            return False
-    return False
+    return _ew.validity_days(distance_km, over_dimensional)
 
 class EwayBillIn(BaseModel):
     eway_bill_no: Optional[str] = ""
     distance_km: float = 0
     generated_at: Optional[str] = ""           # ISO date; defaults to today
     over_dimensional: bool = False
-    details: dict = Field(default_factory=dict)   # full NIC form: dispatch/ship/transport/Part-B/value
+    details: dict = Field(default_factory=dict)   # the e-way bill form: dispatch/ship/transport
 
 @api.post("/invoices/{iid}/eway-bill")
 async def record_eway_bill(iid: str, body: EwayBillIn, user=Depends(require_roles("admin", "manager", "accountant", "ca", "trial"))):
-    """Record an e-way bill (and its full NIC form data) against an invoice + auto-compute validity.
-    NOTE: actually filing to the government NIC system needs a GSP API connection; until then this
-    captures the prepared payload and the number you generate on the NIC portal."""
-    from datetime import timedelta
+    """Save the e-way bill form, and the number of a bill that was made on the government portal.
+    Nothing is sent anywhere. A number the ERP got from the government itself can't be typed over."""
     inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
     if not inv:
         raise HTTPException(404, "Invoice not found")
-    gen = (body.generated_at or datetime.utcnow().date().isoformat())[:10]
-    try:
-        gen_d = datetime.strptime(gen, "%Y-%m-%d").date()
-    except Exception:
-        gen_d = datetime.utcnow().date(); gen = gen_d.isoformat()
-    days = _eway_validity_days(body.distance_km, body.over_dimensional)
-    valid_until = (gen_d + timedelta(days=days)).isoformat()
-    upd = {"eway_bill_no": (body.eway_bill_no or "").strip(), "eway_generated_at": gen,
-           "eway_distance_km": float(body.distance_km or 0), "eway_over_dimensional": bool(body.over_dimensional),
-           "eway_valid_until": valid_until, "eway_details": body.details or {}}
+    number = re.sub(r"\s", "", body.eway_bill_no or "")
+    if number and not number.isdigit():
+        raise HTTPException(400, "An e-way bill number has only digits.")
+    details = _ew.clean_details({**(body.details or {}), "distance_km": float(body.distance_km or 0)})
+    upd: Dict[str, Any] = {"eway_details": details}
+    if inv.get("eway_filed_via") and inv.get("eway_bill_no"):
+        if number != str(inv["eway_bill_no"]):
+            raise HTTPException(400, "This number came from the government system. Cancel that e-way bill to change it.")
+    else:
+        gen = str(body.generated_at or "")[:10]
+        try:
+            gen_d = datetime.strptime(gen, "%Y-%m-%d").date()
+        except ValueError:
+            gen_d = _ew.now_ist().date()
+        upd.update({"eway_bill_no": number, "eway_distance_km": float(body.distance_km or 0),
+                    "eway_over_dimensional": bool(body.over_dimensional),
+                    "eway_generated_at": gen_d.isoformat() if number else "",
+                    "eway_valid_until": _ew.valid_until(gen_d, body.distance_km, body.over_dimensional).isoformat() if number else ""})
+        if number:
+            upd["eway_filing"] = None      # typing the number in settles a bill whose answer was lost
     await db.invoices.update_one({"id": iid}, {"$set": upd})
-    return {"ok": True, "valid_days": days, **upd}
+    if number != str(inv.get("eway_bill_no") or ""):
+        await write_audit(user.get("name", ""), "eway_bill_typed", "invoice", iid, {"eway_bill_no": number, "before": inv.get("eway_bill_no") or ""})
+    return {"ok": True, "valid_days": _eway_validity_days(body.distance_km, body.over_dimensional), **upd}
 
 @api.get("/invoices/settled-summary")
 async def invoices_settled_summary(user=Depends(get_current_user)):
@@ -6587,32 +6585,49 @@ async def invoice_payments(iid: str, user=Depends(get_current_user)):
 # ---------------- E-way bill / e-Invoice — Adaequare GSP (Enriched APIs) ----------------
 # Adaequare Info Pvt Ltd is our chosen GSP (confirmed July 2026). Enriched APIs handle NIC/IRP
 # encryption+session management for us — we call Adaequare's own gateway with plain JSON.
-# SECRETS are read from Railway env vars (never stored in code/db):
-#   EWAY_GSP_CLIENT_ID      -> Adaequare "gspappid"      (from the App created on gsp.adaequare.com)
-#   EWAY_GSP_CLIENT_SECRET  -> Adaequare "gspappsecret"
-#   EWAY_GSP_USERNAME       -> the API username created on einvoice1.gst.gov.in / ewaybillgst.gov.in
-#                              (Registration -> For GSP -> select "Adaequare Info Private Limited")
-#   EWAY_GSP_PASSWORD       -> that API user's password
-#   EWAY_GSP_ENV            -> "staging" (default, sandbox) or "live" (production)
-#   COMPANY_GSTIN           -> falls back to Settings > company_gstin if unset
-# Non-secret overrides (rarely needed) may be tuned in db.settings id="eway_gsp".
+#
+# Two modes, chosen in Settings, E-way bills (db.settings "eway_gsp"):
+#   test   Adaequare's test system. Nothing is a real bill, and nothing is written on the invoice:
+#          each try is kept in db.eway_test_runs, so a test number can never print on an invoice.
+#   live   the government's system. Every filing is a real e-way bill.
+# It starts in test, and only an admin can switch it.
+#
+# Each mode has its own login. The one in Railway belongs to the mode EWAY_GSP_ENV names ("live", or
+# anything else for test):
+#   EWAY_GSP_CLIENT_ID / EWAY_GSP_CLIENT_SECRET   Adaequare "gspappid" / "gspappsecret"
+#   EWAY_GSP_USERNAME / EWAY_GSP_PASSWORD         the API user made on ewaybillgst.gov.in
+#                                                 (Registration, For GSP, "Adaequare Info Private Limited")
+#   COMPANY_GSTIN                                 falls back to Settings, Company
+# A login saved in Settings is encrypted like the mailbox passwords and wins over Railway's.
 ADQ_BASE_URL = "https://gsp.adaequare.com"
+_EWAY_MODES = ("test", "live")
 
-async def _eway_gsp_config() -> Dict[str, Any]:
+async def _eway_gsp_config(mode: Optional[str] = None) -> Dict[str, Any]:
     s = await get_setting("eway_gsp") or {}
     company = await get_setting("integrations") or {}
-    env = os.getenv("EWAY_GSP_ENV", s.get("env", "staging")).strip().lower()
-    return {
-        "base_url": os.getenv("EWAY_GSP_BASE_URL", s.get("base_url", ADQ_BASE_URL)).rstrip("/"),
-        "env": "live" if env == "live" else "staging",
-        "prefix": "/enriched" if env == "live" else "/test/enriched",
-        "client_id": os.getenv("EWAY_GSP_CLIENT_ID", s.get("client_id", "")),        # gspappid
-        "client_secret": os.getenv("EWAY_GSP_CLIENT_SECRET", s.get("client_secret", "")),  # gspappsecret
-        "username": os.getenv("EWAY_GSP_USERNAME", s.get("username", "")),           # API username on govt portal
-        "password": os.getenv("EWAY_GSP_PASSWORD", s.get("password", "")),
-        "gstin": os.getenv("COMPANY_GSTIN", company.get("company_gstin", "")),
-        "provider": "Adaequare",
+    mode = mode or ("live" if s.get("mode") == "live" else "test")
+    saved = s.get(mode) or {}
+    railway_mode = "live" if os.getenv("EWAY_GSP_ENV", "staging").strip().lower() == "live" else "test"
+    env = (lambda k: os.getenv(k, "").strip()) if railway_mode == mode else (lambda k: "")
+    own = _ew.gstin(company.get("company_gstin"))
+    use_saved = bool(saved.get("client_id"))
+    c = {
+        "mode": mode, "env": mode, "provider": "Adaequare",
+        "base_url": (os.getenv("EWAY_GSP_BASE_URL") or ADQ_BASE_URL).rstrip("/"),
+        "prefix": "/enriched" if mode == "live" else "/test/enriched",
+        "source": "settings" if use_saved else ("railway" if env("EWAY_GSP_CLIENT_ID") else ""),
+        "test_buyer": saved.get("buyer_gstin") or _ew.TEST_BUYER_GSTIN,
     }
+    if use_saved:
+        c.update(client_id=saved["client_id"], client_secret=_dec(saved.get("client_secret_encrypted", "")),
+                 username=saved.get("username", ""), password=_dec(saved.get("password_encrypted", "")),
+                 gstin=_ew.gstin(saved.get("gstin")) or (own if mode == "live" else ""))
+    else:
+        c.update(client_id=env("EWAY_GSP_CLIENT_ID"), client_secret=env("EWAY_GSP_CLIENT_SECRET"),
+                 username=env("EWAY_GSP_USERNAME"), password=env("EWAY_GSP_PASSWORD"),
+                 gstin=_ew.gstin(os.getenv("COMPANY_GSTIN", "")) or own)
+    c["company_gstin"] = own
+    return c
 
 def _gsp_ready(c: Dict[str, Any]) -> bool:
     return bool(c.get("base_url") and c.get("client_id") and c.get("client_secret")
@@ -6621,25 +6636,33 @@ def _gsp_ready(c: Dict[str, Any]) -> bool:
 @api.get("/eway/gsp-status")
 async def eway_gsp_status(user=Depends(get_current_user)):
     c = await _eway_gsp_config()
-    return {"configured": _gsp_ready(c), "provider": c.get("provider", ""), "gstin": c.get("gstin", ""), "env": c.get("env", "")}
+    return {"configured": _gsp_ready(c), "provider": c["provider"], "gstin": c["gstin"], "env": c["mode"], "mode": c["mode"]}
 
-async def _adq_token(c: Dict[str, Any]) -> str:
+async def _adq_token(c: Dict[str, Any], fresh: bool = False) -> str:
     """Get an Adaequare GSP access token, cached in db.settings until near expiry.
-    Per their docs the token is valid ~6h for Enriched API calls; we refresh 5 min early."""
-    cached = await get_setting("eway_gsp_token") or {}
-    if cached.get("token") and cached.get("expires_at", "") > now_iso():
-        return cached["token"]
+    Per their docs the token is valid ~6h for Enriched API calls; we refresh 5 min early. Kept apart
+    per mode and login, so a test token is never sent to the live system."""
+    who = hashlib.sha256(f"{c['mode']}|{c['base_url']}|{c['client_id']}|{c['client_secret']}".encode()).hexdigest()[:16]
+    key = f"eway_gsp_token_{c['mode']}"
+    cached = await get_setting(key) or {}
+    if not fresh and cached.get("token_encrypted") and cached.get("who") == who and cached.get("expires_at", "") > now_iso():
+        token = _dec(cached["token_encrypted"])
+        if token:
+            return token
     async with httpx.AsyncClient(timeout=30) as cl:
         r = await cl.post(f"{c['base_url']}/gsp/authenticate?action=GSP&grant_type=token",
                           headers={"gspappid": c["client_id"], "gspappsecret": c["client_secret"]})
-        r.raise_for_status()
+    try:
         j = r.json()
-    token = j.get("access_token", "")
+    except ValueError:
+        j = {}
+    token = j.get("access_token", "") if r.status_code < 400 else ""
     if not token:
-        raise HTTPException(502, f"Adaequare auth did not return a token: {str(j)[:300]}")
+        # The answer itself isn't shown: it can repeat what we sent.
+        raise HTTPException(502, f"Adaequare didn't accept the {c['mode']} app ID and secret (code {r.status_code}). Check them in Settings, E-way bills.")
     expires_in = int(j.get("expires_in") or 21600)  # default 6h
-    expires_at = (datetime.utcnow() + timedelta(seconds=max(expires_in - 300, 60))).isoformat()
-    await set_setting("eway_gsp_token", {"token": token, "expires_at": expires_at})
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=max(expires_in - 300, 60))).isoformat()
+    await set_setting(key, {"token_encrypted": _enc(token), "who": who, "expires_at": expires_at})
     return token
 
 def _adq_ewb_headers(c: Dict[str, Any], token: str) -> Dict[str, str]:
@@ -6655,130 +6678,359 @@ def _ddmmyyyy(s: str) -> str:
     try:
         return datetime.strptime(str(s)[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
     except Exception:
-        return datetime.utcnow().strftime("%d/%m/%Y")
+        return _ew.now_ist().strftime("%d/%m/%Y")
 
-def _gstin_state_code(gstin: str) -> int:
-    """First 2 digits of a GSTIN are the numeric state code (e.g. 24 = Gujarat)."""
-    g = (gstin or "").strip()
-    try:
-        return int(g[:2])
-    except Exception:
-        return 0
+async def _ewb_call(c: Dict[str, Any], action: str = "", payload: Optional[Dict[str, Any]] = None,
+                    get: str = "", params: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """One e-way bill call. Returns _ew.read_answer's verdict, plus 'unsent' when it never left us.
+    A POST is repeated only when the gateway refused our token, which means nothing was done."""
+    url = f"{c['base_url']}{c['prefix']}/ewb/ewayapi" + (f"/{get}" if get else "")
+    ans: Dict[str, Any] = {}
+    for attempt in (1, 2):
+        try:
+            token = await _adq_token(c, fresh=attempt == 2)
+        except httpx.HTTPError:
+            return {"outcome": "unsent", "message": "Adaequare can't be reached right now."}
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=15)) as cl:
+                if get:
+                    r = await cl.get(url, params=params, headers=_adq_ewb_headers(c, token))
+                else:
+                    r = await cl.post(url, params={"action": action}, headers=_adq_ewb_headers(c, token), json=payload)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return {"outcome": "unsent", "message": "Adaequare can't be reached right now."}
+        except httpx.HTTPError:
+            return {"outcome": "unknown", "message": ""}
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        ans = _ew.read_answer(r.status_code, body)
+        if ans["outcome"] != "login":
+            return ans
+    return ans
 
-def _build_nic_ewb_payload(inv: Dict[str, Any], d: Dict[str, Any], company: Dict[str, Any]) -> Dict[str, Any]:
-    """Adaequare enRiched EWB 'GENEWAYBILL' JSON — field names verified against their API doc sample."""
-    inter = bool(inv.get("is_interstate"))
-    from_gstin = company.get("company_gstin", "")
-    to_gstin = inv.get("customer_gstin", "") or d.get("ship_gstin", "")
-    from_state = _gstin_state_code(from_gstin)
-    to_state = _gstin_state_code(to_gstin) or from_state
-    items = [{
-        "productName": (l.get("description", "") or "")[:100], "productDesc": (l.get("description", "") or "")[:100],
-        "hsnCode": int(re.sub(r"\D", "", str(l.get("hsn", "") or "0")) or 0),
-        "quantity": float(l.get("qty", 0)), "qtyUnit": (l.get("unit", "NOS") or "NOS").upper()[:3],
-        "taxableAmount": round(float(l.get("qty", 0)) * float(l.get("rate", 0)), 2),
-        "sgstRate": (0 if inter else float(l.get("gst_rate", 0)) / 2),
-        "cgstRate": (0 if inter else float(l.get("gst_rate", 0)) / 2),
-        "igstRate": (float(l.get("gst_rate", 0)) if inter else 0),
-        "cessRate": 0, "cessAdvol": 0,
-    } for l in (inv.get("lines", []) or [])]
-    return {
-        "supplyType": "O", "subSupplyType": "1", "subSupplyDesc": "",
-        "docType": "INV", "docNo": inv.get("code", ""), "docDate": _ddmmyyyy(inv.get("date", "")),
-        "fromGstin": from_gstin, "fromTrdName": company.get("company_name", ""),
-        "fromAddr1": (d.get("dispatch_address", "") or company.get("company_address", ""))[:120], "fromAddr2": "",
-        "fromPlace": d.get("dispatch_place", "") or d.get("dispatch_state", ""),
-        "fromPincode": int(re.sub(r"\D", "", str(d.get("dispatch_pin", "") or "0")) or 0),
-        "actFromStateCode": from_state, "fromStateCode": from_state,
-        "toGstin": to_gstin, "toTrdName": inv.get("customer_name", ""),
-        "toAddr1": (d.get("ship_address", "") or "")[:120], "toAddr2": "",
-        "toPlace": d.get("ship_place", "") or d.get("ship_state", ""),
-        "toPincode": int(re.sub(r"\D", "", str(d.get("ship_pin", "") or "0")) or 0),
-        "actToStateCode": to_state, "toStateCode": to_state,
-        "totalValue": inv.get("subtotal", 0), "cgstValue": inv.get("cgst", 0), "sgstValue": inv.get("sgst", 0),
-        "igstValue": inv.get("igst", 0), "cessValue": 0, "totInvValue": inv.get("total", 0),
-        "transporterId": d.get("transporter_id", ""), "transporterName": d.get("transporter_name", ""),
-        "transMode": {"Road": "1", "Rail": "2", "Air": "3", "Ship": "4"}.get(d.get("mode", "Road"), "1"),
-        "transDistance": str(int(float(d.get("distance_km", 0) or 0))),
-        "vehicleNo": d.get("vehicle_no", ""),
-        "vehicleType": "O" if d.get("vehicle_type") == "Over Dimensional Cargo" else "R",
-        "transDocNo": d.get("trans_doc_no", ""),
-        "transDocDate": _ddmmyyyy(d.get("trans_doc_date", "")) if d.get("trans_doc_date") else "",
-        "itemList": items,
-    }
+# What the ERP got from the government. A PUT on the invoice never changes these.
+_EWAY_FILED = ("eway_bill_no", "eway_generated_at", "eway_distance_km", "eway_over_dimensional", "eway_valid_until")
+_IRN_FILED = ("irn", "ack_no", "ack_date", "signed_qr", "einvoice_status", "einvoice_details")
 
-@api.post("/invoices/{iid}/eway-bill/file")
-async def file_eway_to_nic(iid: str, user=Depends(require_roles("admin", "manager", "accountant", "ca"))):
-    """One-click file an e-way bill via Adaequare GSP (enRiched EWB API, action=GENEWAYBILL)."""
-    c = await _eway_gsp_config()
-    if not _gsp_ready(c):
-        raise HTTPException(400, "GSP not configured. Add Adaequare credentials (client id/secret + API "
-                                 "username/password + GSTIN) in Railway env vars, then retry.")
+def _filed_fields(inv: Optional[Dict[str, Any]]) -> tuple:
+    inv = inv or {}
+    out: tuple = ("eway_details",)          # belongs to the e-way bill page
+    if inv.get("eway_filed_via") and inv.get("eway_bill_no"):
+        out += _EWAY_FILED
+    if inv.get("irn"):
+        out += _IRN_FILED
+    return out
+
+async def _eway_context(iid: str) -> tuple:
     inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
     if not inv:
         raise HTTPException(404, "Invoice not found")
+    return inv, await get_setting("integrations") or {}, await _eway_gsp_config()
+
+def _eway_prepare(inv: Dict[str, Any], details: Dict[str, Any], company: Dict[str, Any], c: Dict[str, Any]) -> Dict[str, Any]:
+    out = _ew.prepare(inv, details, company, c["gstin"] or c["company_gstin"], test=c["mode"] == "test", test_buyer=c["test_buyer"])
+    if c["mode"] == "live" and c["gstin"] and c["company_gstin"] and c["gstin"] != c["company_gstin"]:
+        out["problems"].insert(0, "The GSTIN in Settings, Company isn't the one in the live e-way bill login.")
+    return out
+
+def _eway_public(inv: Dict[str, Any]) -> Dict[str, Any]:
+    f = inv.get("eway_filing") or {}
+    return {"eway_bill_no": inv.get("eway_bill_no") or "", "eway_generated_at": inv.get("eway_generated_at") or "",
+            "eway_generated_ts": inv.get("eway_generated_ts") or "", "eway_valid_until": inv.get("eway_valid_until") or "",
+            "eway_distance_km": inv.get("eway_distance_km") or 0, "eway_filed_via": inv.get("eway_filed_via") or "",
+            "eway_alert": inv.get("eway_alert") or "", "state": _ew.bill_state(inv),
+            "filing": {"status": f.get("status", ""), "started_at": f.get("started_at", ""), "by": f.get("by", "")} if f else None,
+            "history": inv.get("eway_history") or []}
+
+_EWAY_ROLES = ("admin", "manager", "accountant", "ca")
+
+@api.get("/invoices/{iid}/eway-bill")
+async def get_eway_page(iid: str, user=Depends(require_roles(*_EWAY_ROLES, "trial"))):
+    """Everything the e-way bill page shows. Dispatch and delivery details typed on earlier bills
+    are offered again, so they're typed once per plant and once per customer."""
+    inv, company, c = await _eway_context(iid)
+    async def last(query):
+        rows = await db.invoices.find({**query, "id": {"$ne": iid}, "eway_details.dispatch_pin": {"$nin": ["", None]}},
+                                      {"_id": 0, "eway_details": 1}).sort("date", -1).limit(1).to_list(1)
+        return _ew.clean_details((rows[0] if rows else {}).get("eway_details"))
+    ours, theirs = await last({"godown": inv.get("godown") or ""}), await last({"customer_id": inv.get("customer_id")})
+    cust = await db.customers.find_one({"id": inv.get("customer_id")}, {"_id": 0, "address": 1}) or {}
+    defaults = {"dispatch_gstin": c["company_gstin"], "dispatch_name": company.get("company_name", ""),
+                "dispatch_state": company.get("company_state") or "Gujarat",
+                "dispatch_address": inv.get("ship_from_address") or company.get("company_address", ""),
+                "ship_gstin": inv.get("ship_to_gstin") or inv.get("customer_gstin") or "",
+                "ship_name": inv.get("ship_to_name") or inv.get("customer_name") or "",
+                "ship_state": inv.get("place_of_supply") or "", "ship_address": inv.get("ship_to_address") or cust.get("address") or ""}
+    defaults.update({k: v for k, v in ours.items() if k.startswith("dispatch_") and v})
+    if not inv.get("ship_to_address"):
+        defaults.update({k: v for k, v in theirs.items() if k.startswith("ship_") and v})
+    vno = next((v for k, v in (inv.get("custom_fields") or {}).items() if k.strip().lower() in ("vehicle number", "vehicle no") and v), "")
+    tname = next((v for k, v in (inv.get("custom_fields") or {}).items() if k.strip().lower() in ("transport name", "transporter name") and v), "")
+    defaults.update({"vehicle_no": vno, "transporter_name": tname})
+    tests = await db.eway_test_runs.find({"invoice_id": iid}, {"_id": 0, "payload": 0, "response": 0}).sort("created_at", -1).limit(5).to_list(5)
+    return {"mode": c["mode"], "configured": _gsp_ready(c), "defaults": defaults, "details": _ew.clean_details(inv.get("eway_details")),
+            "can_file": user["role"] != "trial", "cancel_reasons": _ew.CANCEL_REASONS, "tests": tests, **_eway_public(inv)}
+
+class EwayFileIn(BaseModel):
+    details: dict = Field(default_factory=dict)
+    mode: str = ""             # what the screen said it was filing: "test" or "live"
+    confirm: bool = False
+
+@api.post("/invoices/{iid}/eway-bill/check")
+async def check_eway(iid: str, body: EwayFileIn, user=Depends(require_roles(*_EWAY_ROLES, "trial"))):
+    """What would be sent, and what is wrong with it. Sends nothing."""
+    inv, company, c = await _eway_context(iid)
+    out = _eway_prepare(inv, body.details, company, c)
+    return {"mode": c["mode"], "configured": _gsp_ready(c), "problems": out["problems"], "warnings": out["warnings"], "summary": out["summary"]}
+
+@api.post("/invoices/{iid}/eway-bill/file")
+async def file_eway_to_nic(iid: str, body: EwayFileIn, user=Depends(require_roles(*_EWAY_ROLES))):
+    """Save what is on the screen, then make the e-way bill from exactly that."""
+    inv, company, c = await _eway_context(iid)
+    if not _gsp_ready(c):
+        raise HTTPException(400, f"The {c['mode']} login isn't complete. Add it in Settings, E-way bills.")
+    if body.mode != c["mode"]:
+        raise HTTPException(409, f"E-way bills are in {c['mode']} mode now. Refresh this page and try again.")
+    if not body.confirm:
+        raise HTTPException(400, "Confirm the e-way bill first.")
+    details = _ew.clean_details(body.details)
+    out = _eway_prepare(inv, details, company, c)
+    if out["problems"]:
+        raise HTTPException(400, " ".join(out["problems"]))
+    if c["mode"] == "test":
+        await db.invoices.update_one({"id": iid}, {"$set": {"eway_details": details}})
+        return await _eway_test_file(inv, out, details, c, user)
+
     if inv.get("eway_bill_no"):
-        raise HTTPException(400, "This invoice already has an e-way bill number. Cancel it first to regenerate.")
-    company = await get_setting("integrations") or {}
-    details = inv.get("eway_details", {}) or {}
-    payload = _build_nic_ewb_payload(inv, details, company)
+        raise HTTPException(400, "This invoice already has an e-way bill number. Cancel that one first.")
+    # Claim the invoice in one step, so two people, or a double press, can't both send it.
+    claim = await db.invoices.update_one(
+        {"id": iid, "eway_bill_no": {"$in": ["", None]}, "eway_filing": None},
+        {"$set": {"eway_details": details, "eway_filing": {"status": "sending", "started_at": now_iso(),
+                                                           "doc_no": out["payload"]["docNo"], "by": user.get("name", "")}}})
+    if not claim.modified_count:
+        raise HTTPException(409, "This invoice was already sent for an e-way bill. Press Look it up to get its number.")
+    ans = {"outcome": "unknown", "message": ""}
     try:
-        token = await _adq_token(c)
-        async with httpx.AsyncClient(timeout=30) as cl:
-            gen = await cl.post(f"{c['base_url']}{c['prefix']}/ewb/ewayapi?action=GENEWAYBILL",
-                                headers=_adq_ewb_headers(c, token), json=payload)
-            gd = gen.json() if gen.content else {}
-            gen.raise_for_status()
+        ans = await _ewb_call(c, "GENEWAYBILL", out["payload"])
     except HTTPException:
+        ans = {"outcome": "unsent"}         # our login was refused, so nothing was sent
         raise
-    except Exception as e:
-        raise HTTPException(502, f"Adaequare EWB call failed: {e}. Response: {str(locals().get('gd', ''))[:300]}")
-    if not gd.get("success"):
-        raise HTTPException(502, f"Adaequare rejected the e-way bill: {gd.get('message') or gd}")
-    result = gd.get("result") or {}
-    ewb_no = str(result.get("ewayBillNo") or "")
-    valid_upto = str(result.get("validUpto") or "")
-    if not ewb_no:
-        raise HTTPException(502, f"GSP did not return an e-way bill number. Response: {str(gd)[:300]}")
-    upd = {"eway_bill_no": ewb_no, "eway_generated_at": datetime.utcnow().date().isoformat(),
-           "eway_valid_until": valid_upto[:10] if valid_upto else "", "eway_details": {**details, "gsp_response": gd}}
-    await db.invoices.update_one({"id": iid}, {"$set": upd})
-    await write_audit(user.get("name", ""), "eway_bill_filed", "invoice", iid, {"eway_bill_no": ewb_no, "via": "Adaequare"})
-    return {"ok": True, "eway_bill_no": ewb_no, "valid_upto": valid_upto, "filed_via": "Adaequare"}
+    finally:
+        # Whatever happens above, a claim is either released or left as "look it up".
+        if ans["outcome"] in ("unsent", "refused", "login"):
+            await db.invoices.update_one({"id": iid}, {"$set": {"eway_filing": None}})
+        elif ans["outcome"] == "unknown":
+            await db.invoices.update_one({"id": iid}, {"$set": {"eway_filing.status": "unknown"}})
+    if ans["outcome"] == "ok":
+        rec = _ew.record_from(ans["result"], details)
+        if rec:
+            return await _eway_record(inv, rec, details, ans["result"], user)
+        await db.invoices.update_one({"id": iid}, {"$set": {"eway_filing.status": "unknown"}})
+        ans["outcome"] = "unknown"
+    await write_audit(user.get("name", ""), "eway_bill_not_filed", "invoice", iid, {"outcome": ans["outcome"], "message": ans.get("message", "")})
+    if ans.get("duplicate"):
+        found = await _eway_find(c, out["payload"]["docNo"], None, inv.get("date"))
+        if found.get("row"):
+            return await _eway_record(inv, _ew.record_from(found["row"], details), details, found["row"], user)
+        raise HTTPException(409, "The government system already has an e-way bill for this invoice number. Find its number on the e-way bill portal and type it here.")
+    if ans["outcome"] == "unknown":
+        raise HTTPException(504, "No clear answer came back, so the e-way bill may or may not exist. Wait a minute, then press Look it up.")
+    if ans["outcome"] == "refused":
+        raise HTTPException(400, f"The government system refused it: {ans['message']}")
+    if ans["outcome"] == "login":
+        raise HTTPException(502, f"Adaequare didn't accept the live login. {ans['message']}".strip())
+    raise HTTPException(502, ans["message"] + " Nothing was sent.")
+
+async def _eway_record(inv, rec, details, raw, user):
+    upd = {**rec, "eway_details": details, "eway_over_dimensional": details.get("vehicle_type") == "Over Dimensional Cargo",
+           "eway_filed_via": "Adaequare", "eway_response": raw, "eway_filing": None}
+    await db.invoices.update_one({"id": inv["id"]}, {"$set": upd})
+    await write_audit(user.get("name", ""), "eway_bill_filed", "invoice", inv["id"], {"eway_bill_no": rec["eway_bill_no"], "via": "Adaequare"})
+    return {"ok": True, "mode": "live", **_eway_public({**inv, **upd})}
+
+async def _eway_find(c: Dict[str, Any], doc_no: str, started: Optional[datetime], doc_day: Any) -> Dict[str, Any]:
+    """Look one invoice number up in the bills made on the likely days. 'clear' is False when a day
+    couldn't be read, because then "not found" proves nothing."""
+    clear = True
+    for day in _ew.lookup_days(started, doc_day):
+        ans = await _ewb_call(c, get="GetEwayBillsByDate", params={"date": day})
+        if ans["outcome"] == "ok":
+            row = _ew.find_by_document(ans["result"], doc_no)
+            if row:
+                return {"row": row, "clear": True}
+        elif "no record found" not in ans.get("message", "").lower():
+            clear = False
+    return {"row": None, "clear": clear}
+
+@api.post("/invoices/{iid}/eway-bill/lookup")
+async def lookup_eway(iid: str, user=Depends(require_roles(*_EWAY_ROLES))):
+    """Settle a bill whose answer was lost: find its number, or free the invoice to be sent again."""
+    inv, _company, _c = await _eway_context(iid)
+    f = inv.get("eway_filing")
+    if inv.get("eway_bill_no") or not f:
+        return {"ok": True, "found": bool(inv.get("eway_bill_no")), **_eway_public(inv)}
+    try:
+        started = datetime.fromisoformat(f.get("started_at", ""))
+    except ValueError:
+        started = None
+    age = (datetime.now(timezone.utc) - started).total_seconds() if started else 9999
+    if f.get("status") == "sending" and age < 150:
+        raise HTTPException(409, "It is still being sent. Try again in two minutes.")
+    c = await _eway_gsp_config("live")      # only live bills are ever claimed
+    if not _gsp_ready(c):
+        raise HTTPException(400, "The live login isn't complete. Add it in Settings, E-way bills.")
+    found = await _eway_find(c, f.get("doc_no") or inv.get("code", ""), started, None)
+    if found["row"]:
+        rec = _ew.record_from(found["row"], inv.get("eway_details") or {})
+        if rec:
+            return {"found": True, **await _eway_record(inv, rec, inv.get("eway_details") or {}, found["row"], user)}
+    if not found["clear"]:
+        raise HTTPException(502, "The list of e-way bills couldn't be read. Try again in a few minutes, or check the e-way bill portal.")
+    if age < 300:
+        raise HTTPException(409, "It isn't in the government's list yet. Look again in five minutes before sending it again.")
+    await db.invoices.update_one({"id": iid}, {"$set": {"eway_filing": None}})
+    await write_audit(user.get("name", ""), "eway_bill_not_found", "invoice", iid, {})
+    return {"ok": True, "found": False, **_eway_public({**inv, "eway_filing": None})}
 
 class EwayCancelIn(BaseModel):
-    reason_code: str = "1"   # 1=Duplicate, 2=Data Entry Mistake, 3=Order Cancelled, 4=Other
+    reason_code: Literal["1", "2", "3", "4"]      # _ew.CANCEL_REASONS; not the e-invoice numbering
     reason_remark: str = ""
+    test_run_id: str = ""                         # set to cancel a test bill
 
 @api.post("/invoices/{iid}/eway-bill/cancel")
-async def cancel_eway_via_gsp(iid: str, body: EwayCancelIn, user=Depends(require_roles("admin", "manager", "accountant", "ca"))):
-    """Cancel an already-filed e-way bill via Adaequare GSP (action=CANEWB). NIC only allows
-    cancellation within 24 hours of generation and only if not yet verified in transit."""
-    c = await _eway_gsp_config()
-    if not _gsp_ready(c):
-        raise HTTPException(400, "GSP not configured.")
-    inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
-    if not inv or not inv.get("eway_bill_no"):
+async def cancel_eway_via_gsp(iid: str, body: EwayCancelIn, user=Depends(require_roles(*_EWAY_ROLES))):
+    """Cancel an e-way bill. The government allows it within 24 hours of making it."""
+    inv, _company, _c = await _eway_context(iid)
+    run = None
+    if body.test_run_id:
+        run = await db.eway_test_runs.find_one({"id": body.test_run_id, "invoice_id": iid}, {"_id": 0})
+        if not run or run.get("status") != "made":
+            raise HTTPException(404, "That test bill isn't there to cancel.")
+    number = str((run or inv).get("eway_bill_no") or "")
+    if not number.isdigit():
         raise HTTPException(404, "No e-way bill on file for this invoice.")
-    try:
-        token = await _adq_token(c)
-        async with httpx.AsyncClient(timeout=30) as cl:
-            r = await cl.post(f"{c['base_url']}{c['prefix']}/ewb/ewayapi?action=CANEWB",
-                              headers=_adq_ewb_headers(c, token),
-                              json={"ewbNo": int(inv["eway_bill_no"]), "cancelRsnCode": int(body.reason_code),
-                                    "cancelRmrk": body.reason_remark or "Cancelled via ERP"})
-            gd = r.json() if r.content else {}
-            r.raise_for_status()
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(502, f"Adaequare cancel call failed: {e}")
-    if not gd.get("success"):
-        raise HTTPException(502, f"Adaequare rejected the cancellation: {gd.get('message') or gd}")
-    await db.invoices.update_one({"id": iid}, {"$set": {"eway_bill_no": "", "eway_valid_until": "",
-                                                        "eway_details": {**(inv.get("eway_details") or {}), "cancel_response": gd}}})
-    await write_audit(user.get("name", ""), "eway_bill_cancelled", "invoice", iid, {"via": "Adaequare"})
-    return {"ok": True}
+    if not run and _ew.cancel_block(inv.get("eway_generated_ts")):
+        raise HTTPException(400, _ew.cancel_block(inv.get("eway_generated_ts")))
+    c = await _eway_gsp_config("test" if run else "live")
+    if not _gsp_ready(c):
+        raise HTTPException(400, f"The {c['mode']} login isn't complete. Add it in Settings, E-way bills.")
+    reason = _ew.CANCEL_REASONS[body.reason_code]
+    remark = re.sub(r"[^A-Za-z0-9 .,/()-]", " ", body.reason_remark).strip()[:50] or reason
+    ans = await _ewb_call(c, "CANEWB", {"ewbNo": int(number), "cancelRsnCode": int(body.reason_code), "cancelRmrk": remark})
+    if ans["outcome"] != "ok":
+        # An earlier cancel may have gone through without us hearing so. Ask before saying it failed.
+        see = await _ewb_call(c, get="GetEwayBill" if c["mode"] == "live" else "getewaybill", params={"ewbNo": number})
+        gone = see["outcome"] == "ok" and isinstance(see["result"], dict) and str(see["result"].get("status") or "").upper() == "CNL"
+        if not gone:
+            if ans["outcome"] == "unknown":
+                raise HTTPException(504, "No clear answer came back. Wait a minute, then press Cancel e-way bill again.")
+            raise HTTPException(400 if ans["outcome"] == "refused" else 502, f"It wasn't cancelled. {ans.get('message', '')}".strip())
+    done = {"eway_bill_no": number, "made_at": (run or inv).get("eway_generated_ts") or (run or inv).get("eway_generated_at") or "",
+            "cancelled_at": now_iso(), "cancelled_by": user.get("name", ""), "reason": reason, "remark": remark}
+    if run:
+        await db.eway_test_runs.update_one({"id": run["id"]}, {"$set": {"status": "cancelled", **done}})
+        return {"ok": True, "mode": "test"}
+    await db.invoices.update_one({"id": iid}, {
+        "$set": {"eway_bill_no": "", "eway_valid_until": "", "eway_generated_at": "", "eway_generated_ts": "", "eway_filed_via": "",
+                 "eway_alert": "", "eway_filing": None}, "$push": {"eway_history": done}})
+    await write_audit(user.get("name", ""), "eway_bill_cancelled", "invoice", iid, {"eway_bill_no": number, "reason": reason, "via": "Adaequare"})
+    return {"ok": True, "mode": "live"}
+
+async def _eway_test_file(inv, out, details, c, user):
+    """A try on Adaequare's test system. Kept in its own collection; the invoice isn't touched."""
+    ans = await _ewb_call(c, "GENEWAYBILL", out["payload"])
+    rec = _ew.record_from(ans.get("result") or {}, details) if ans["outcome"] == "ok" else {}
+    run = {"id": new_id(), "invoice_id": inv["id"], "invoice_code": inv.get("code", ""), "created_at": now_iso(), "by": user.get("name", ""),
+           "status": "made" if rec else ("no answer" if ans["outcome"] in ("ok", "unknown") else "refused"),
+           "message": ans.get("message", ""), **rec}
+    await db.eway_test_runs.insert_one({**run, "payload": out["payload"], "response": ans.get("result")})
+    if rec:
+        return {"ok": True, "mode": "test", "test": run}
+    if ans["outcome"] == "refused":
+        raise HTTPException(400, f"The test system refused it: {ans['message']}")
+    if ans["outcome"] == "login":
+        raise HTTPException(502, f"Adaequare didn't accept the test login. {ans['message']}".strip())
+    raise HTTPException(502, f"The test system gave no clear answer. {ans.get('message', '')}".strip())
+
+# ---- Settings, E-way bills ----
+class EwayLoginIn(BaseModel):
+    client_id: str = ""
+    client_secret: str = ""     # write-only; blank keeps the saved one
+    username: str = ""
+    password: str = ""          # write-only; blank keeps the saved one
+    gstin: str = ""
+    buyer_gstin: str = ""       # test only: the made-up customer
+
+class EwaySettingsIn(BaseModel):
+    mode: Optional[Literal["test", "live"]] = None
+    test: Optional[EwayLoginIn] = None
+    live: Optional[EwayLoginIn] = None
+    forget: Optional[Literal["test", "live"]] = None
+
+async def _eway_settings_public() -> Dict[str, Any]:
+    s = await get_setting("eway_gsp") or {}
+    out: Dict[str, Any] = {"mode": "live" if s.get("mode") == "live" else "test"}
+    for m in _EWAY_MODES:
+        c, saved = await _eway_gsp_config(m), s.get(m) or {}
+        out[m] = {"ready": _gsp_ready(c), "source": c["source"], "gstin": c["gstin"], "username": saved.get("username", ""),
+                  "client_id_hint": f"…{c['client_id'][-4:]}" if len(c["client_id"]) > 8 else ("saved" if c["client_id"] else ""),
+                  "buyer_gstin": c["test_buyer"] if m == "test" else "",
+                  "missing": [label for k, label in (("client_id", "app ID"), ("client_secret", "app secret"), ("username", "API user name"),
+                                                     ("password", "API password"), ("gstin", "GSTIN")) if not c.get(k)]}
+    return out
+
+@api.get("/settings/eway")
+async def get_eway_settings(user=Depends(require_roles("admin"))):
+    return await _eway_settings_public()
+
+@api.put("/settings/eway")
+async def put_eway_settings(body: EwaySettingsIn, user=Depends(require_roles("admin"))):
+    s = await get_setting("eway_gsp") or {}
+    for m in _EWAY_MODES:
+        login = getattr(body, m)
+        if not login:
+            continue
+        old = s.get(m) or {}
+        new = {"client_id": login.client_id.strip() or old.get("client_id", ""), "username": login.username.strip() or old.get("username", ""),
+               "gstin": _ew.gstin(login.gstin) or old.get("gstin", ""), "buyer_gstin": _ew.gstin(login.buyer_gstin) or old.get("buyer_gstin", ""),
+               "client_secret_encrypted": _enc(login.client_secret.strip()) if login.client_secret.strip() else old.get("client_secret_encrypted", ""),
+               "password_encrypted": _enc(login.password) if login.password else old.get("password_encrypted", "")}
+        for k, label in (("gstin", "GSTIN"), ("buyer_gstin", "test customer's GSTIN")):
+            if new[k] and not _ew.is_gstin(new[k]):
+                raise HTTPException(400, f"The {label} should be 15 letters and digits.")
+        if m == "test" and new["gstin"] and new["gstin"] == (new["buyer_gstin"] or _ew.TEST_BUYER_GSTIN):
+            raise HTTPException(400, "The test customer needs a different GSTIN from the test company.")
+        if not (new["client_id"] and new["client_secret_encrypted"] and new["username"] and new["password_encrypted"]):
+            raise HTTPException(400, "Fill in the app ID, the app secret, the API user name and the API password.")
+        s[m] = new
+        await write_audit(user["name"], "eway_login_saved", "settings", m, {})
+    if body.forget:
+        s.pop(body.forget, None)
+        await write_audit(user["name"], "eway_login_removed", "settings", body.forget, {})
+    await set_setting("eway_gsp", s)
+    if body.mode and body.mode != ("live" if s.get("mode") == "live" else "test"):
+        if body.mode == "live" and not _gsp_ready(await _eway_gsp_config("live")):
+            raise HTTPException(400, "Add the live login first.")
+        s["mode"] = body.mode
+        await set_setting("eway_gsp", s)
+        await write_audit(user["name"], "eway_mode_changed", "settings", body.mode, {})
+    return await _eway_settings_public()
+
+@api.post("/settings/eway/{mode}/check-login")
+async def check_eway_login(mode: str, user=Depends(require_roles("admin"))):
+    """Try a login without making anything: ask for a token, then read today's list of bills."""
+    if mode not in _EWAY_MODES:
+        raise HTTPException(404, "Unknown mode")
+    c = await _eway_gsp_config(mode)
+    if not _gsp_ready(c):
+        raise HTTPException(400, f"The {mode} login isn't complete.")
+    ans = await _ewb_call(c, get="GetEwayBillsByDate", params={"date": _ew.now_ist().strftime("%d/%m/%Y")})
+    if ans["outcome"] == "ok" or "no record found" in ans.get("message", "").lower():
+        return {"ok": True, "message": "The login works."}
+    return {"ok": False, "message": ans.get("message") or "The app ID and secret work, but the API user gave no clear answer."}
 
 # ---------------- e-Invoice (IRN + signed QR) ----------------
 def _gstin_state(gstin: str) -> str:
@@ -6860,6 +7112,9 @@ async def file_einvoice(iid: str, user=Depends(require_roles("admin", "manager",
     if inv.get("reverse_charge"):
         # The payload below always says RegRev "N". A wrong IRN can only be cancelled for 24 hours.
         raise HTTPException(400, "Reverse charge invoices can't be e-invoiced from the ERP yet. Make it on the e-invoice portal and record the IRN here.")
+    if c["mode"] != "live":
+        # A test IRN would be saved and printed on the real invoice.
+        raise HTTPException(400, "E-invoices can be made only in live mode. Settings, E-way bills is in test mode.")
     company = await get_setting("integrations") or {}
     payload = _build_irp_einvoice_payload(inv, company, inv.get("eway_details", {}) or {})
     try:
@@ -6886,6 +7141,9 @@ async def file_einvoice(iid: str, user=Depends(require_roles("admin", "manager",
     if result.get("EwbNo"):
         upd["eway_bill_no"] = str(result.get("EwbNo"))
         upd["eway_valid_until"] = str(result.get("EwbValidTill") or "")[:10]
+        upd["eway_generated_ts"] = (_ew.parse_when(result.get("EwbDt")) or _ew.now_ist()).isoformat()
+        upd["eway_generated_at"] = upd["eway_generated_ts"][:10]
+        upd["eway_filed_via"] = "Adaequare"
     await db.invoices.update_one({"id": iid}, {"$set": upd})
     await write_audit(user.get("name", ""), "einvoice_filed", "invoice", iid, {"irn": irn, "via": "Adaequare"})
     return {"ok": True, "irn": irn, "ack_no": upd["ack_no"], "ack_date": upd["ack_date"]}
@@ -6897,7 +7155,7 @@ class EInvoiceCancelIn(BaseModel):
 @api.post("/invoices/{iid}/e-invoice/cancel")
 async def cancel_einvoice_via_gsp(iid: str, body: EInvoiceCancelIn, user=Depends(require_roles("admin", "manager", "accountant", "ca"))):
     """Cancel an IRN via Adaequare GSP. NIC only allows cancellation within 24 hours of generation."""
-    c = await _eway_gsp_config()
+    c = await _eway_gsp_config("live")
     if not _gsp_ready(c):
         raise HTTPException(400, "GSP not configured.")
     inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
@@ -7840,10 +8098,13 @@ async def receive_webhook(source: str, token: str, request: Request, background_
 @api.put("/invoices/{iid}")
 async def update_invoice(iid: str, inv: Invoice, user=Depends(require_roles("admin", "accountant"))):
     existing = await db.invoices.find_one({"id": iid}, {"_id": 0})
-    if existing and _eway_edit_locked(existing):
-        raise HTTPException(423, "Invoice locked: its e-way bill validity period has ended, so it can no longer be edited.")
     data = inv.model_dump(); data.pop("id", None); data.pop("created_at", None)
+    # First, so an untaxed invoice's rates compare as they are stored, not as the form sends them.
     _gst.apply_totals(data, compute_invoice_totals)
+    if existing and _ew.edit_block(existing, data):
+        raise HTTPException(423, _ew.edit_block(existing, data))
+    for k in _filed_fields(existing):
+        data.pop(k, None)               # an old copy of the form must not blank or change a filed number
     await db.invoices.update_one({"id": iid}, {"$set": data})
     return {"ok": True}
 
@@ -7853,8 +8114,8 @@ async def del_invoice(iid: str, user=Depends(require_roles("admin", "accountant"
     # The edit lock applied to PUT but not here, so a locked invoice could still be deleted
     # outright — a bigger hole than editing it. Once the e-way validity has passed the
     # document is with the GST portal; it should be reversed by a credit note, not removed.
-    if doc and _eway_edit_locked(doc):
-        raise HTTPException(423, "Invoice locked: its e-way bill validity period has ended. Issue a credit note instead of deleting it.")
+    if doc and _ew.delete_block(doc):
+        raise HTTPException(423, _ew.delete_block(doc))
     await _recycle("invoices", "Invoice", doc, user)
     await db.invoices.delete_one({"id": iid})
     return {"ok": True}
