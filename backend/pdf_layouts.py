@@ -298,7 +298,8 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
         return default if v is None else bool(v)
 
     interstate = bool(meta.get("is_interstate") or record.get("is_interstate")) or bool((gst_breakup or {}).get("igst"))
-    taxable_doc = meta.get("invoice_type", "gst") == "gst"
+    taxable_doc = bool(meta.get("taxed", meta.get("invoice_type", "gst") == "gst"))
+    reverse = bool(meta.get("reverse_charge"))      # the tax is shown but the recipient pays it, so it's not in the total
     noun = _NOUN.get(title, title.split()[-1] if title.split() else title)
     D = SimpleNamespace(title=title, code=str(code or ""), noun=noun, interstate=interstate, taxable=taxable_doc,
                         copy=copy_label if (copy_label and show("print_original_duplicate")) else "")
@@ -348,6 +349,7 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
     pos = meta.get("place_of_supply") or record.get("place_of_supply")
     if show("show_place_of_supply") and pos:
         facts.append(("Place of Supply", str(pos)))
+    facts += [(str(a), str(b)) for a, b in meta.get("gst_facts") or []]
     if meta.get("eway_bill_no"):
         facts.append(("E-Way Bill No.", str(meta["eway_bill_no"])))
     for lab, key in (("Delivery Date", "delivery_date"), ("Expected Return", "expected_return_date")):
@@ -371,6 +373,7 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
     if show("show_payment_mode") and meta.get("payment_mode"):
         facts.append(("Payment Mode", str(meta["payment_mode"])))
     D.facts = facts
+    D.notices = [str(x) for x in meta.get("gst_notices") or []]
     D.irn = None
     if meta.get("irn"):
         D.irn = SimpleNamespace(irn=str(meta["irn"]), ack=str(meta.get("ack_no") or ""), ack_date=str(meta.get("ack_date") or ""),
@@ -378,13 +381,15 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
 
     # ---- items
     jobwork = title == "Job Work Out Challan"
+    D.rate_head = "Unit value" if jobwork else "Rate"
     rows = []
     gross_sum = disc_sum = gst_sum = amt_sum = qty_sum = 0.0
     inline_gst = bool(tpl.get("show_inline_gst_column"))
     buckets: Dict[tuple, Dict[str, float]] = {}
     for i, l in enumerate(lines, 1):
         qty = _f(l.get("qty") if l.get("qty") is not None else l.get("qty_sent"))
-        rate = _f(l.get("rate"))
+        # A job work challan prints the value of our material: that is what rule 55 asks for.
+        rate = _f(l.get("material_value") if jobwork else l.get("rate"))
         gross = qty * rate
         disc, pct = _f(l.get("discount_amount")), _f(l.get("discount_pct"))
         if disc == 0 and pct:
@@ -400,8 +405,8 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
         if jobwork:
             if l.get("process"):
                 extra.append(str(l["process"]))
-            if _f(l.get("material_value")):
-                extra.append(f"Material value {_rs(_f(l['material_value']))} each")
+            if _f(l.get("rate")):
+                extra.append(f"Labour {_rs(_f(l['rate']))} each")
             if l.get("remarks"):
                 extra.append(str(l["remarks"]))
         rows.append(SimpleNamespace(n=str(i), desc=str(l.get("description") or ""), extra=extra,
@@ -437,7 +442,7 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
         charges.append(("Additional charges", charges_total))
 
     net_sum = gross_sum - disc_sum
-    tax_total = (gst_sum + charge_gst) if taxable_doc else 0.0
+    tax_total = (gst_sum + charge_gst) if taxable_doc and not reverse else 0.0
 
     # ---- tax table
     D.tax = None
@@ -462,11 +467,7 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
     else:
         T.append(("Sub Total", _rs(net_sum)))
     T += [(n, _rs(a)) for n, a in charges]
-    if jobwork:
-        mv = sum(_f(l.get("qty_sent")) * _f(l.get("material_value")) for l in lines)
-        if mv:
-            T.insert(0, ("Declared material value", _rs(mv)))
-    if taxable_doc and not (jobwork and not tax_total):
+    if taxable_doc and not reverse and not jobwork:
         rates = {gr for (_h, gr), v in buckets.items() if v["tax"]}
         one = f"{next(iter(rates)):g}" if len(rates) == 1 else ""
         half = f"{next(iter(rates)) / 2:g}" if len(rates) == 1 else ""
@@ -483,7 +484,7 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
     if tcs:
         r = _f(totals.get("tcs_rate")); T.append((f"TCS ({r:g}%)" if r else "TCS", f"+ {_rs(tcs)}"))
     worked = net_sum + charges_total + tax_total - tds + tcs
-    raw_total = _f(totals.get("total")) or worked
+    raw_total = (0 if jobwork else _f(totals.get("total"))) or worked
     total = round(raw_total)
     # The stored total may already hold a round-off typed on the invoice. Show the whole step to the
     # printed total when it is one (under a rupee); a bigger gap is a document whose own total
@@ -492,7 +493,7 @@ def prepare(title: str, code: str, party_label: str, party_name: str, date_s: st
     if abs(ro) > 0.005:
         T.append(("Round Off", f"{'+' if ro > 0 else '-'} {_rs(abs(ro))}"))
     D.total = _rs(total)
-    D.total_label = "Total"
+    D.total_label = "Value of goods" if jobwork else "Total"
     D.totals = T if show("show_totals_sidebar") else []
     D.show_total = show("show_totals_sidebar")
     D.words = ""
@@ -543,7 +544,7 @@ def _items(D, K: Kit, width: float, *, size=8.0, look="hair", stack=(), sym_head
         if S.hsn and "hsn" not in under: spec.append(("HSN/SAC", "hsn", "LEFT"))
         spec.append(("Qty", "qty", "RIGHT"))
         if S.unit and "unit" not in under: spec.append(("Unit", "unit", "LEFT"))
-        spec.append(("Rate (₹)" if sym_head else "Rate", "rate", "RIGHT"))
+        spec.append((f"{D.rate_head} (₹)" if sym_head else D.rate_head, "rate", "RIGHT"))
         if S.disc: spec.append(("Discount (₹)", "disc", "RIGHT"))
         if S.gst: spec.append(("GST (₹)", "gst", "RIGHT"))
         spec.append(("Amount (₹)" if sym_head else "Amount", "amount", "RIGHT"))
@@ -728,6 +729,14 @@ def _irn(D, K: Kit, width: float, size=7.4) -> List[Flowable]:
     return left
 
 
+def _notes(D, K: Kit, width: float, size=7.4) -> List[Flowable]:
+    """What has to be read before the items: export or reverse charge wording, then the e-invoice."""
+    out: List[Flowable] = [K.p(x, size, bold=True, after=1.5) for x in D.notices]
+    if out and D.irn:
+        out.append(Spacer(1, 1.2 * mm))
+    return out + _irn(D, K, width, size)
+
+
 def _us_lines(D, K: Kit, size=7.4, align=0, name=True, name_size=12, units=True, skip=()) -> List[Flowable]:
     U = D.us
     out: List[Flowable] = [K.p(U.name, name_size, bold=True, align=align, color=K.head, after=1.5)] if name else []
@@ -888,8 +897,8 @@ def _t_ledger(D, K, logo, buf):
     grid = _tbl([cells[i:i + 2] for i in range(0, len(cells), 2)], [fw, fw], _pad(4, 2.4) + [("INNERGRID", (0, 0), (-1, -1), L, line)])
     parts = [D.to] + D.others
     story: List[Flowable] = [_tbl([[usb, grid]], [left_w, W - left_w], [("LINEAFTER", (0, 0), (0, 0), L, line), ("LINEBELOW", (0, 0), (-1, 0), L, line)])]
-    if D.irn:
-        story.append(_tbl([[_irn(D, K, W - 10)]], [W], _pad(5, 3) + [("LINEBELOW", (0, 0), (-1, -1), L, line)]))
+    if D.irn or D.notices:
+        story.append(_tbl([[_notes(D, K, W - 10)]], [W], _pad(5, 3) + [("LINEBELOW", (0, 0), (-1, -1), L, line)]))
     for i in range(0, len(parts), 2):
         pair = parts[i:i + 2]
         ws = [W / len(pair)] * len(pair)
@@ -945,10 +954,10 @@ def _t_letterhead(D, K, logo, buf):
     acc = D.accent or RED
     title = _tbl([[K.p(D.title.upper(), 15, bold=True, color=K.head), K.p(D.copy.upper(), 7.2, align=2)]], [W * 0.6, W * 0.4], [("VALIGN", (0, 0), (-1, -1), "BOTTOM")])
     story: List[Flowable] = [title, Spacer(1, 2.4 * mm)]
-    if D.irn:
-        story += _irn(D, K, W) + [Spacer(1, 2 * mm)]
+    if D.irn or D.notices:
+        story += _notes(D, K, W) + [Spacer(1, 2 * mm)]
     pw = 0.55 if len(D.facts) <= 7 else 0.5
-    facts = _tbl(_facts_rows(D, K, 8), [30 * mm, W * (1 - pw) - 30 * mm - 6], _pad(0, 1.5) + [("LINEBELOW", (0, 0), (-1, -2), 0.3, RULE)])
+    facts = _tbl(_facts_rows(D, K, 8), [30 * mm, W * (1 - pw) - 30 * mm - 6], _pad(0, 1.5 if len(D.facts) <= 9 else 0.7) + [("LINEBELOW", (0, 0), (-1, -2), 0.3, RULE)])
     story.append(_tbl([[_party(D.to, K, 8), facts]], [W * pw, W * (1 - pw)],
                       _pad(0, 0) + [("LEFTPADDING", (1, 0), (1, 0), 6), ("RIGHTPADDING", (0, 0), (0, 0), 6), ("LINEBEFORE", (1, 0), (1, 0), 1.2, acc)]))
     if D.others:
@@ -999,8 +1008,8 @@ def _t_clean(D, K, logo, buf):
     info = _tbl(_facts_rows(D, K, 8.2), [28 * mm, iw - 28 * mm], _pad(0, 1.9) + [("LINEBELOW", (0, 0), (-1, -1), 0.3, RULE)])
     story: List[Flowable] = [_tbl([[left, info]], [aw + 6 * mm, iw], [("RIGHTPADDING", (0, 0), (0, 0), 6 * mm)]), Spacer(1, 7 * mm)]
     story.append(_tbl([[K.p(f"{D.title} {D.code}".strip(), 15, bold=True, color=K.head), K.p(D.copy, 7.4, align=2, color=SOFT)]], [W * 0.66, W * 0.34], [("VALIGN", (0, 0), (-1, -1), "BOTTOM")]))
-    if D.irn:
-        story += [Spacer(1, 3 * mm)] + _irn(D, K, W)
+    if D.irn or D.notices:
+        story += [Spacer(1, 3 * mm)] + _notes(D, K, W)
     items, _w = _items(D, K, W, size=8.2, look="hair", vpad=3.8)
     story += [Spacer(1, 4 * mm), items, Spacer(1, 2 * mm)]
     tw = 70 * mm; lw = W - tw - 7 * mm
@@ -1087,8 +1096,8 @@ def _t_summary(D, K, logo, buf):
         flat += [""] * (-len(flat) % 6)
         if flat:
             story.append(_tbl([flat[i:i + 6] for i in range(0, len(flat), 6)], [25 * mm, W / 3 - 25 * mm] * 3, _pad(0, 1.4, 4)))
-    if D.irn:
-        story += [Spacer(1, 3 * mm)] + _irn(D, K, W)
+    if D.irn or D.notices:
+        story += [Spacer(1, 3 * mm)] + _notes(D, K, W)
     items, _w = _items(D, K, W, size=8.2, look="zebra", hfill=_tint(acc, 0.86), stack=("code",), vpad=3.6)
     story += [Spacer(1, 4 * mm), items, Spacer(1, 4 * mm)]
     rw = 74 * mm; gw = W - rw - 7 * mm
@@ -1148,8 +1157,8 @@ def _t_sidepanel(D, K, logo, buf):
             panel.append(b); used += h
     story: List[Flowable] = [K.p(D.title, 19, bold=True, color=K.head, lead=23)]
     story.append(_tbl([[K.raw("  &nbsp;·&nbsp;  ".join([K.B(D.code), _esc(D.facts[1][1])]), 9.4), K.p(D.copy, 6.8, align=2, color=SOFT)]], [W * 0.6, W * 0.4], [("VALIGN", (0, 0), (-1, -1), "BOTTOM")]))
-    if D.irn:
-        story += [Spacer(1, 3 * mm)] + _irn(D, K, W)
+    if D.irn or D.notices:
+        story += [Spacer(1, 3 * mm)] + _notes(D, K, W)
     items, _w = _items(D, K, W, size=8, look="hair", stack=("code", "hsn", "unit"), vpad=3.6, min_desc=38 * mm)
     story += [Spacer(1, 5 * mm), items, Spacer(1, 3 * mm)]
     tw = 74 * mm
@@ -1218,8 +1227,8 @@ def _t_compact(D, K, logo, buf):
     else:
         story.append(_tbl([[_party(D.to, K, 6.8, name_size=7.8), facts]], [W - fw, fw], [("RIGHTPADDING", (0, 0), (0, 0), 6)]))
         story.append(_tbl([[_party(p, K, 6.8, name_size=7.8) for p in D.others]], [W / len(D.others)] * len(D.others), [("RIGHTPADDING", (0, 0), (-1, -1), 6), ("TOPPADDING", (0, 0), (-1, -1), 3)]))
-    if D.irn:
-        story += [Spacer(1, 1.4 * mm)] + _irn(D, K, W, 6.6)
+    if D.irn or D.notices:
+        story += [Spacer(1, 1.4 * mm)] + _notes(D, K, W, 6.6)
     items, _w = _items(D, K, W, size=6.8, look="zebra", hfill=acc, vpad=1.15)
     story += [Spacer(1, 2 * mm), items, Spacer(1, 1.6 * mm)]
     rw = 62 * mm

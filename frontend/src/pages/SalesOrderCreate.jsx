@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Plus, Trash2, Save, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
+import { isInterstate, partyState } from "@/lib/gstState";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const DEFAULT_TC = "1) Order confirmation subject to advance/PO terms.\n2) Delivery schedule as mutually agreed.\n3) Prices firm unless material cost varies significantly.";
@@ -25,6 +26,7 @@ export default function SalesOrderCreate() {
     terms_text: DEFAULT_TC, round_off: 0, notes: "",
   });
   const [lines, setLines] = useState([blankLine()]);
+  const [company, setCompany] = useState({});
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
 
   useEffect(() => {
@@ -34,6 +36,7 @@ export default function SalesOrderCreate() {
         setCustomers(c.data || []); setItems(it.data || []);
       } catch (e) { /* ignore */ }
     })();
+    api.get("/settings/company-gst", { silent: true }).then(r => setCompany(r.data || {})).catch(() => {});
     api.get("/masters").then(r => {
       const t = r.data?.doc_terms?.["Sale Order"];
       if (t) setF(p => (p.terms_text === DEFAULT_TC || !p.terms_text ? { ...p, terms_text: t } : p));
@@ -42,7 +45,10 @@ export default function SalesOrderCreate() {
 
   const pickCustomer = (id) => {
     const c = customers.find(x => x.id === id);
-    setF(p => ({ ...p, customer_id: id, customer_name: c?.name || "", customer_gstin: c?.gstin || "", place_of_supply: c?.state || p.place_of_supply }));
+    const state = partyState(c);
+    const inter = isInterstate(company.state, state);
+    setF(p => ({ ...p, customer_id: id, customer_name: c?.name || "", customer_gstin: c?.gstin || "",
+      place_of_supply: state || p.place_of_supply, is_interstate: inter === null ? p.is_interstate : inter }));
   };
   const setLine = (i, k, v) => setLines(ls => ls.map((l, idx) => idx === i ? { ...l, [k]: v } : l));
   const pickItem = (i, name) => {

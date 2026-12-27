@@ -117,11 +117,11 @@ function Gstr1({ g }) {
   return (
     <>
       <h3 className="font-semibold text-slate-700 mb-2">B2B (registered parties) — {g.b2b.length}</h3>
-      <Table cols={[{ h: "Invoice" }, { h: "Date" }, { h: "Party" }, { h: "GSTIN" }, { h: "POS" }, { h: "Taxable", r: 1 }, { h: "CGST", r: 1 }, { h: "SGST", r: 1 }, { h: "IGST", r: 1 }, { h: "Total", r: 1 }]}
+      <Table cols={[{ h: "Invoice" }, { h: "Date" }, { h: "Party" }, { h: "GSTIN" }, { h: "POS" }, { h: "RC" }, { h: "Taxable", r: 1 }, { h: "CGST", r: 1 }, { h: "SGST", r: 1 }, { h: "IGST", r: 1 }, { h: "Total", r: 1 }]}
         rows={g.b2b} empty="No B2B invoices."
         render={(r) => (<>
           <td className="p-2 font-medium">{r.invoice_no}</td><td className="p-2 text-slate-500">{r.date}</td>
-          <td className="p-2">{r.party}</td><td className="p-2 text-slate-500">{r.gstin}</td><td className="p-2 text-slate-500">{r.place_of_supply}</td>
+          <td className="p-2">{r.party}</td><td className="p-2 text-slate-500">{r.gstin}</td><td className="p-2 text-slate-500">{r.place_of_supply}</td><td className="p-2 text-slate-500">{r.reverse_charge || "N"}</td>
           <td className="p-2 text-right"><Money v={r.taxable} /></td><td className="p-2 text-right"><Money v={r.cgst} /></td>
           <td className="p-2 text-right"><Money v={r.sgst} /></td><td className="p-2 text-right"><Money v={r.igst} /></td>
           <td className="p-2 text-right font-medium"><Money v={r.total} /></td>
@@ -165,11 +165,13 @@ function Gstr3b({ b }) {
         </tr></thead>
         <tbody>
           <Row label="3.1(a) Outward taxable" t={b.outward.taxable} c={b.outward.cgst} s={b.outward.sgst} i={b.outward.igst} />
-          <Row label="3.1(b) Zero-rated / Export" t={b.export_value} c={0} s={0} i={0} />
+          <Row label="3.1(b) Zero-rated / Export" t={b.export_value} c={0} s={0} i={b.export_igst || 0} />
+          <Row label="3.1(d) Purchases under reverse charge" t={b.reverse_charge?.taxable || 0} c={b.reverse_charge?.cgst || 0} s={b.reverse_charge?.sgst || 0} i={b.reverse_charge?.igst || 0} />
           <Row label="3.1(e) Nil / Non-GST" t={b.nongst_value} c={0} s={0} i={0} />
           <Row label="4(A) Inward ITC (purchases)" t={b.inward_itc.taxable} c={b.inward_itc.cgst} s={b.inward_itc.sgst} i={b.inward_itc.igst} />
           <Row label="Output Tax" t="" c="" s="" i={b.output_tax} />
           <Row label="Input Tax Credit" t="" c="" s="" i={b.input_tax_credit} />
+          {!!b.reverse_charge_tax && <Row label="Reverse charge tax: pay in cash, then claim it back" t="" c="" s="" i={b.reverse_charge_tax} />}
           <Row label="NET TAX PAYABLE" t="" c="" s="" i={b.net_payable} strong />
         </tbody>
       </table>
@@ -179,11 +181,11 @@ function Gstr3b({ b }) {
 
 function Gstr2({ rows }) {
   return (
-    <Table cols={[{ h: "Bill No" }, { h: "Date" }, { h: "Supplier" }, { h: "GSTIN" }, { h: "Taxable", r: 1 }, { h: "CGST", r: 1 }, { h: "SGST", r: 1 }, { h: "IGST", r: 1 }, { h: "Total", r: 1 }]}
+    <Table cols={[{ h: "Bill No" }, { h: "Date" }, { h: "Supplier" }, { h: "GSTIN" }, { h: "RC" }, { h: "Taxable", r: 1 }, { h: "CGST", r: 1 }, { h: "SGST", r: 1 }, { h: "IGST", r: 1 }, { h: "Total", r: 1 }]}
       rows={rows} empty="No purchase bills."
       render={(r) => (<>
         <td className="p-2 font-medium">{r.bill_no}</td><td className="p-2 text-slate-500">{r.date}</td>
-        <td className="p-2">{r.party}</td><td className="p-2 text-slate-500">{r.gstin}</td>
+        <td className="p-2">{r.party}</td><td className="p-2 text-slate-500">{r.gstin}</td><td className="p-2 text-slate-500">{r.reverse_charge || "N"}</td>
         <td className="p-2 text-right"><Money v={r.taxable} /></td><td className="p-2 text-right"><Money v={r.cgst} /></td>
         <td className="p-2 text-right"><Money v={r.sgst} /></td><td className="p-2 text-right"><Money v={r.igst} /></td>
         <td className="p-2 text-right font-medium"><Money v={r.total} /></td>

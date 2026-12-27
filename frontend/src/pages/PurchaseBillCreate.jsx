@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Plus, Trash2, Save, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 import { ChargesEditor } from "@/components/erp/DocumentForm";
+import { isInterstate, partyState } from "@/lib/gstState";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const blankLine = () => ({ item_code: "", description: "", hsn: "", qty: 1, unit: "Nos", rate: 0, discount_pct: 0, discount_amount: 0, gst_rate: 18 });
@@ -22,11 +23,12 @@ export default function PurchaseBillCreate() {
   const [saving, setSaving] = useState(false);
   const [f, setF] = useState({
     code: "", date: today, due_date: "", reference: "", po_id: "",
-    supplier_id: "", supplier_name: "", supplier_gstin: "", place_of_supply: "", is_interstate: false,
+    supplier_id: "", supplier_name: "", supplier_gstin: "", place_of_supply: "", is_interstate: false, reverse_charge: false,
     terms_text: "", round_off: 0, tds: 0, tds_rate: 0, tds_section: "", tcs: 0, tcs_rate: 0, extra_charges: [], notes: "",
   });
   const [lines, setLines] = useState([blankLine()]);
   const [tdsSections, setTdsSections] = useState([]);
+  const [company, setCompany] = useState({});
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
 
   useEffect(() => {
@@ -36,6 +38,7 @@ export default function PurchaseBillCreate() {
         setSuppliers(s.data || []); setItems(it.data || []); setPos((p.data || []).filter(po => po.status !== "cancelled"));
       } catch (e) { /* ignore */ }
     })();
+    api.get("/settings/company-gst", { silent: true }).then(r => setCompany(r.data || {})).catch(() => {});
     api.get("/masters").then(r => {
       setTdsSections(r.data?.tds_sections || []);
       const t = r.data?.doc_terms?.["Purchase Bill"];
@@ -45,7 +48,11 @@ export default function PurchaseBillCreate() {
 
   const pickSupplier = (id) => {
     const s = suppliers.find(x => x.id === id);
-    setF(p => ({ ...p, supplier_id: id, supplier_name: s?.name || "", supplier_gstin: s?.gstin || "", place_of_supply: s?.state || p.place_of_supply, po_id: "" }));
+    // Goods we buy are delivered to us, so the place of supply is our state, not the supplier's.
+    // It's the supplier's state being another one that makes the tax IGST.
+    const inter = isInterstate(company.state, partyState(s));
+    setF(p => ({ ...p, supplier_id: id, supplier_name: s?.name || "", supplier_gstin: s?.gstin || "", po_id: "",
+      place_of_supply: company.state || p.place_of_supply, is_interstate: inter === null ? p.is_interstate : inter }));
   };
 
   const supplierPos = useMemo(() => pos.filter(po => po.supplier_id === f.supplier_id), [pos, f.supplier_id]);
@@ -99,9 +106,10 @@ export default function PurchaseBillCreate() {
       chargesGst += (amt * Number(c.gst_rate || 0)) / 100;
     }
     gst += chargesGst;
-    const grand = subtotal + gst + chargesTotal + Number(f.round_off || 0) - Number(f.tds || 0) + Number(f.tcs || 0);
+    // Reverse charge: the supplier bills no GST and we pay it to the government ourselves.
+    const grand = subtotal + (f.reverse_charge ? 0 : gst) + chargesTotal + Number(f.round_off || 0) - Number(f.tds || 0) + Number(f.tcs || 0);
     return { subtotal, gst, chargesTotal, chargesGst, cgst: f.is_interstate ? 0 : gst / 2, sgst: f.is_interstate ? 0 : gst / 2, igst: f.is_interstate ? gst : 0, grand };
-  }, [lines, f.round_off, f.tds, f.tcs, f.extra_charges, f.is_interstate]);
+  }, [lines, f.round_off, f.tds, f.tcs, f.extra_charges, f.is_interstate, f.reverse_charge]);
 
   const save = async () => {
     if (!f.supplier_id) { toast.error("Select a supplier"); return; }
@@ -172,6 +180,11 @@ export default function PurchaseBillCreate() {
             <option value="intra">Intra-state (CGST+SGST)</option><option value="inter">Inter-state (IGST)</option>
           </select>
         </Fld>
+        <Fld label="Reverse Charge">
+          <select value={f.reverse_charge ? "yes" : "no"} onChange={e => set("reverse_charge", e.target.value === "yes")} data-testid="pb-reverse-charge" className="w-full h-9 text-sm border border-slate-200 rounded-sm px-2 bg-white">
+            <option value="no">No</option><option value="yes">Yes, we pay the GST</option>
+          </select>
+        </Fld>
       </div>
       {f.po_id && (
         <div className="text-xs text-slate-500 -mt-2 mb-4 px-1">
@@ -210,7 +223,9 @@ export default function PurchaseBillCreate() {
         <Fld label="Notes"><Textarea rows={6} value={f.terms_text} onChange={e => set("terms_text", e.target.value)} /></Fld>
         <div className="border border-slate-200 rounded-md p-4 space-y-2 text-sm h-fit">
           <div className="flex justify-between"><span className="text-slate-500">Subtotal</span><span className="font-mono-tech">{inr(totals.subtotal)}</span></div>
-          {f.is_interstate
+          {f.reverse_charge
+            ? <div className="flex justify-between"><span className="text-slate-500">GST, paid by us</span><span className="font-mono-tech text-slate-500">{inr(totals.gst)}</span></div>
+            : f.is_interstate
             ? <div className="flex justify-between"><span className="text-slate-500">IGST</span><span className="font-mono-tech">{inr(totals.igst)}</span></div>
             : <><div className="flex justify-between"><span className="text-slate-500">CGST</span><span className="font-mono-tech">{inr(totals.cgst)}</span></div><div className="flex justify-between"><span className="text-slate-500">SGST</span><span className="font-mono-tech">{inr(totals.sgst)}</span></div></>}
           {totals.chargesTotal ? (

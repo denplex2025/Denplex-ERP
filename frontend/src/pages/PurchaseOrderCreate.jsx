@@ -4,7 +4,7 @@ import api from "@/lib/api";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import DocumentForm, { PartyPicker, LineGrid, TotalsBlock, ChargesEditor, Fld, IdRow } from "@/components/erp/DocumentForm";
-import { isInterstate, stateName } from "@/lib/gstState";
+import { isInterstate, partyState, stateName } from "@/lib/gstState";
 
 const DEFAULT_TC = "1) Goods must conform to the agreed specification and drawing.\n2) Delivery to be completed on or before the delivery date.\n3) Material test certificates / inspection reports to accompany the supply where applicable.";
 const blankLine = () => ({ item_code: "", description: "", hsn: "", qty: 1, unit: "Nos", rate: 0, discount_pct: 0, discount_amount: 0, gst_rate: 18 });
@@ -36,15 +36,15 @@ export default function PurchaseOrderCreate() {
         setSuppliers(s.data || []); setItems(it.data || []);
       } catch (e) { /* ignore */ }
     })();
-    api.get("/settings/integrations").then(r => setCompanyState(r.data?.company_state || "")).catch(() => {});
+    api.get("/settings/company-gst", { silent: true }).then(r => setCompanyState(r.data?.state || "")).catch(() => {});
     api.get("/masters").then(r => {
       const t = r.data?.doc_terms?.["Purchase Order"];
       if (t) setF(p => (p.terms_text === DEFAULT_TC || !p.terms_text ? { ...p, terms_text: t } : p));
     }).catch(() => {});
   }, []);
 
-  // Picking a supplier also sets the place of supply, which decides CGST+SGST vs IGST. Only
-  // filled when the user hasn't already typed one, so a manual override is never clobbered.
+  // Picking a supplier also decides CGST+SGST vs IGST. What we order is delivered to us, so the
+  // place of supply is our own state; the supplier's state being another one makes it IGST.
   const pickSupplier = (s) => {
     if (!s) {
       setF(p => ({ ...p, supplier_id: "", supplier_name: "", supplier_gstin: "" }));
@@ -54,16 +54,17 @@ export default function PurchaseOrderCreate() {
     // Same state as us -> CGST+SGST, different -> IGST. isInterstate returns null when either
     // state is missing or unrecognised, and in that case the existing choice is left alone: a
     // guess here would put the wrong tax on a filed document.
-    const inter = isInterstate(companyState, s.state);
+    const theirs = partyState(s);
+    const inter = isInterstate(companyState, theirs);
     setF(p => ({
       ...p,
       supplier_id: s.id, supplier_name: s.name || "", supplier_gstin: s.gstin || "",
-      place_of_supply: s.state || p.place_of_supply || "",
+      place_of_supply: companyState || p.place_of_supply || "",
       is_interstate: inter === null ? p.is_interstate : inter,
     }));
     setGstAuto(inter === null
-      ? (s.state ? "" : "No state on this supplier — set GST type yourself")
-      : `${inter ? "IGST" : "CGST+SGST"} — ${stateName(s.state) || "supplier"} vs ${stateName(companyState) || "your state"}`);
+      ? (theirs ? "" : "No state on this supplier — set GST type yourself")
+      : `${inter ? "IGST" : "CGST+SGST"} — ${stateName(theirs) || "supplier"} vs ${stateName(companyState) || "your state"}`);
   };
 
   // Typing in the description column doubles as an item lookup: an exact match pulls the SKU,

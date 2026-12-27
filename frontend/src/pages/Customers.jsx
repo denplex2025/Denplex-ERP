@@ -6,6 +6,7 @@ const fields = [
   { name: "phone", label: "Phone" },
   { name: "email", label: "Email" },
   { name: "gstin", label: "GSTIN" },
+  { name: "state", label: "State (if no GSTIN)" },
   { name: "customer_type", label: "Type", type: "select", options: [
       {value:"one_time", label:"One-time"},{value:"repeat", label:"Repeat"}] },
   { name: "address", label: "Address", type: "textarea", full: true },

@@ -58,3 +58,45 @@ export function isInterstate(companyState, partyState) {
 /** Display name without the code: "24-Gujarat" -> "Gujarat". */
 export const stateName = (state) =>
   String(state || "").trim().replace(/^\d+\s*[-–—]\s*/, "");
+
+const NAME_BY_CODE = Object.entries(CODE_BY_NAME).reduce((m, [n, c]) => (m[c] ? m : { ...m, [c]: n }), {});
+const titled = (s) => s.replace(/\b(?!and\b)[a-z]/g, (x) => x.toUpperCase());
+
+/** The state a GSTIN is registered in, "24-Gujarat". Empty when it isn't a full GSTIN. */
+export function gstinState(gstin) {
+  const g = String(gstin || "").trim().toUpperCase();
+  const name = /^\d{2}[A-Z0-9]{13}$/.test(g) && NAME_BY_CODE[g.slice(0, 2)];
+  return name ? `${g.slice(0, 2)}-${titled(name)}` : "";
+}
+
+/** A party's state: from its GSTIN when it has one, else the state typed on the party. */
+export const partyState = (p) => gstinState(p?.gstin) || p?.state || "";
+
+/**
+ * What a GST invoice still lacks, in plain words (CGST rule 46). Shown under the totals while
+ * typing; it never blocks saving, because an invoice is often prepared before every detail is in.
+ */
+export function invoiceGaps(f, lines, party) {
+  if (f.invoice_type === "non_gst") return [];
+  const out = [];
+  const used = lines.filter(l => (l.description || "").trim());
+  const noHsn = used.filter(l => !String(l.hsn || "").trim()).length;
+  if (noHsn) out.push(`HSN code on ${noHsn} ${noHsn === 1 ? "line" : "lines"}`);
+  const abroad = f.invoice_type === "export" && f.export_to !== "sez";
+  if (party && !String(party.address || "").trim()) out.push("customer address");
+  if (abroad) {
+    if (!String(f.export_country || "").trim()) out.push("country of destination");
+  } else if (f.customer_id && !String(f.place_of_supply || "").trim()) out.push("state of supply");
+  const code = String(f.code || "").trim();
+  if (code && !/^[A-Za-z0-9/-]{1,16}$/.test(code)) out.push("an invoice number of 16 characters or fewer, using only letters, digits, - and /");
+  return out;
+}
+
+/** Per-unit rate after line discounts, for return lines, which hold no discount of their own. */
+export function netRate(l) {
+  const qty = Number(l.qty || 0), rate = Number(l.rate || 0);
+  if (!qty) return rate;
+  const gross = qty * rate;
+  const off = gross * Number(l.discount_pct || 0) / 100 + Number(l.discount_amount || 0);
+  return Math.round(Math.max(gross - off, 0) / qty * 100) / 100;
+}

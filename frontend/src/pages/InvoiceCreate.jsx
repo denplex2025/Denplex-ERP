@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Plus, Trash2, Save, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 import { ChargesEditor } from "@/components/erp/DocumentForm";
+import { invoiceGaps, isInterstate, partyState } from "@/lib/gstState";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const TERMS = [["", "Custom"], ["0", "Due on receipt"], ["15", "Net 15"], ["30", "Net 30"], ["45", "Net 45"], ["60", "Net 60"]];
@@ -27,7 +28,7 @@ export default function InvoiceCreate() {
   const [locations, setLocations] = useState([]);
   const [saving, setSaving] = useState(false);
   const [f, setF] = useState({
-    invoice_type: "gst",
+    invoice_type: "gst", reverse_charge: false, export_tax: "lut", export_to: "overseas", export_country: "", lut_no: "",
     payment_mode: "Credit", godown: "", code: "", date: today, payment_terms: "30", due_date: addDays(today, 30),
     customer_id: "", customer_name: "", customer_gstin: "", place_of_supply: "", is_interstate: false,
     purchaser_name: "", purchaser_phone: "", po_number: "", po_date: "", eway_bill_no: "", eway_distance_km: 0,
@@ -36,6 +37,7 @@ export default function InvoiceCreate() {
   const [lines, setLines] = useState([blankLine()]);
   const [tdsSections, setTdsSections] = useState([]);
   const [customFields, setCustomFields] = useState([]);
+  const [company, setCompany] = useState({});
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
 
   useEffect(() => {
@@ -48,6 +50,7 @@ export default function InvoiceCreate() {
         setCustomers(c.data || []); setItems(it.data || []); setLocations(lo.data?.locations || []);
       } catch (e) { /* ignore */ }
     })();
+    api.get("/settings/company-gst", { silent: true }).then(r => setCompany(r.data || {})).catch(() => {});
     api.get("/masters").then(r => {
       setTdsSections(r.data?.tds_sections || []);
       setCustomFields(r.data?.doc_custom_fields || []);
@@ -72,7 +75,15 @@ export default function InvoiceCreate() {
 
   const pickCustomer = (id) => {
     const c = customers.find(x => x.id === id);
-    setF(p => ({ ...p, customer_id: id, customer_name: c?.name || "", customer_gstin: c?.gstin || "", place_of_supply: c?.state || p.place_of_supply }));
+    const state = partyState(c);
+    // Same state as us -> CGST+SGST, another -> IGST. Left alone when either state isn't known.
+    const inter = isInterstate(company.state, state);
+    setF(p => ({ ...p, customer_id: id, customer_name: c?.name || "", customer_gstin: c?.gstin || "",
+      place_of_supply: state || p.place_of_supply, is_interstate: inter === null ? p.is_interstate : inter }));
+  };
+  const setSupplyState = (v) => {
+    const inter = isInterstate(company.state, v);
+    setF(p => ({ ...p, place_of_supply: v, is_interstate: inter === null ? p.is_interstate : inter }));
   };
   const setTerms = (t) => setF(p => ({ ...p, payment_terms: t, due_date: t === "" ? p.due_date : addDays(p.date, t) }));
   const setDate = (d) => setF(p => ({ ...p, date: d, due_date: p.payment_terms === "" ? p.due_date : addDays(d, p.payment_terms) }));
@@ -99,7 +110,10 @@ export default function InvoiceCreate() {
     amt -= Number(l.discount_amount || 0);
     return amt < 0 ? 0 : amt;
   };
-  const taxable = f.invoice_type === "gst";
+  const isExport = f.invoice_type === "export";
+  const taxable = f.invoice_type === "gst" || (isExport && f.export_tax === "igst");
+  const reverse = f.invoice_type === "gst" && !!f.reverse_charge;
+  const interstate = isExport || f.is_interstate;      // a supply abroad or to an SEZ is always inter-state
   const totals = useMemo(() => {
     let subtotal = 0, gst = 0;
     for (const l of lines) { const a = lineAmount(l); subtotal += a; if (taxable) gst += a * Number(l.gst_rate || 0) / 100; }
@@ -113,9 +127,12 @@ export default function InvoiceCreate() {
       if (taxable) chargesGst += (amt * Number(c.gst_rate || 0)) / 100;
     }
     gst += chargesGst;
-    const grand = subtotal + gst + chargesTotal + Number(f.round_off || 0) - Number(f.tds || 0) + Number(f.tcs || 0);
-    return { subtotal, gst, chargesTotal, chargesGst, cgst: f.is_interstate ? 0 : gst / 2, sgst: f.is_interstate ? 0 : gst / 2, igst: f.is_interstate ? gst : 0, grand };
-  }, [lines, f.round_off, f.tds, f.tcs, f.extra_charges, f.is_interstate, taxable]);
+    // Under reverse charge the customer pays this tax to the government, so it isn't in our total.
+    const charged = reverse ? 0 : gst;
+    const grand = subtotal + charged + chargesTotal + Number(f.round_off || 0) - Number(f.tds || 0) + Number(f.tcs || 0);
+    return { subtotal, gst, chargesTotal, chargesGst, cgst: interstate ? 0 : gst / 2, sgst: interstate ? 0 : gst / 2, igst: interstate ? gst : 0, grand };
+  }, [lines, f.round_off, f.tds, f.tcs, f.extra_charges, interstate, reverse, taxable]);
+  const gaps = invoiceGaps(f, lines, customers.find(c => c.id === f.customer_id));
 
   const save = async (goEway) => {
     if (!f.customer_id) { toast.error("Select a customer"); return; }
@@ -124,6 +141,7 @@ export default function InvoiceCreate() {
     try {
       const payload = {
         ...f,
+        reverse_charge: reverse, is_interstate: interstate,
         round_off: Number(f.round_off || 0), tds: Number(f.tds || 0), tds_rate: Number(f.tds_rate || 0), tds_section: f.tds_section || "",
         tcs: Number(f.tcs || 0), tcs_rate: Number(f.tcs_rate || 0),
         // pct and gst_rate MUST be carried through. Mapping to {name, amount} alone silently
@@ -200,16 +218,37 @@ export default function InvoiceCreate() {
           </select>
         </Fld>
         <Fld label="Due Date"><Input type="date" value={f.due_date} onChange={e => set("due_date", e.target.value)} /></Fld>
-        <Fld label="State of Supply"><Input value={f.place_of_supply} onChange={e => set("place_of_supply", e.target.value)} placeholder="e.g. Gujarat" /></Fld>
-        {taxable ? (
+        <Fld label="State of Supply"><Input value={f.place_of_supply} onChange={e => setSupplyState(e.target.value)} placeholder="e.g. Gujarat" /></Fld>
+        {f.invoice_type === "gst" ? (
           <Fld label="GST Type">
             <select value={f.is_interstate ? "inter" : "intra"} onChange={e => set("is_interstate", e.target.value === "inter")} className="w-full h-9 text-sm border border-slate-200 rounded-sm px-2 bg-white">
               <option value="intra">Intra-state (CGST+SGST)</option><option value="inter">Inter-state (IGST)</option>
             </select>
           </Fld>
         ) : (
-          <Fld label="Invoice Type"><Input value={f.invoice_type === "export" ? "Export (no GST)" : "Non-GST"} disabled /></Fld>
+          <Fld label="Invoice Type"><Input value={isExport ? "Export" : "Non-GST"} disabled /></Fld>
         )}
+        {f.invoice_type === "gst" && (
+          <Fld label="Reverse Charge">
+            <select value={f.reverse_charge ? "yes" : "no"} onChange={e => set("reverse_charge", e.target.value === "yes")} data-testid="inv-reverse-charge" className="w-full h-9 text-sm border border-slate-200 rounded-sm px-2 bg-white">
+              <option value="no">No</option><option value="yes">Yes, customer pays the GST</option>
+            </select>
+          </Fld>
+        )}
+        {isExport && (<>
+          <Fld label="Export To">
+            <select value={f.export_to} onChange={e => set("export_to", e.target.value)} className="w-full h-9 text-sm border border-slate-200 rounded-sm px-2 bg-white">
+              <option value="overseas">Another country</option><option value="sez">SEZ unit in India</option>
+            </select>
+          </Fld>
+          {f.export_to !== "sez" && <Fld label="Country of Destination"><Input value={f.export_country} onChange={e => set("export_country", e.target.value)} placeholder="e.g. Germany" /></Fld>}
+          <Fld label="Tax on Export">
+            <select value={f.export_tax} onChange={e => set("export_tax", e.target.value)} data-testid="inv-export-tax" className="w-full h-9 text-sm border border-slate-200 rounded-sm px-2 bg-white">
+              <option value="lut">No tax, under LUT or bond</option><option value="igst">IGST paid, claimed back later</option>
+            </select>
+          </Fld>
+          {f.export_tax !== "igst" && <Fld label="LUT No"><Input value={f.lut_no} onChange={e => set("lut_no", e.target.value)} placeholder={company.lut_no || "from Settings"} /></Fld>}
+        </>)}
 
         <Fld label="PO No"><Input value={f.po_number} onChange={e => set("po_number", e.target.value)} /></Fld>
         <Fld label="PO Date"><Input type="date" value={f.po_date} onChange={e => set("po_date", e.target.value)} /></Fld>
@@ -265,7 +304,9 @@ export default function InvoiceCreate() {
         <Fld label="Terms & Conditions"><Textarea rows={6} value={f.terms_text} onChange={e => set("terms_text", e.target.value)} /></Fld>
         <div className="border border-slate-200 rounded-md p-4 space-y-2 text-sm h-fit">
           <div className="flex justify-between"><span className="text-slate-500">Subtotal</span><span className="font-mono-tech">{inr(totals.subtotal)}</span></div>
-          {!taxable ? null : f.is_interstate
+          {!taxable ? null : reverse
+            ? <div className="flex justify-between"><span className="text-slate-500">GST, paid by customer</span><span className="font-mono-tech text-slate-500">{inr(totals.gst)}</span></div>
+            : interstate
             ? <div className="flex justify-between"><span className="text-slate-500">IGST</span><span className="font-mono-tech">{inr(totals.igst)}</span></div>
             : <><div className="flex justify-between"><span className="text-slate-500">CGST</span><span className="font-mono-tech">{inr(totals.cgst)}</span></div><div className="flex justify-between"><span className="text-slate-500">SGST</span><span className="font-mono-tech">{inr(totals.sgst)}</span></div></>}
           {totals.chargesTotal ? (
@@ -290,6 +331,7 @@ export default function InvoiceCreate() {
             <Input type="number" value={f.tcs} onChange={e => set("tcs", e.target.value)} className="h-8 w-24 text-right" />
           </div>
           <div className="flex justify-between border-t border-slate-200 pt-2 text-base font-bold"><span>Total</span><span className="font-mono-tech text-red-600">{inr(totals.grand)}</span></div>
+          {f.customer_id && gaps.length > 0 && <p className="text-xs text-amber-700" data-testid="inv-gst-gaps">Still needed for GST: {gaps.join(", ")}.</p>}
         </div>
       </div>
 
