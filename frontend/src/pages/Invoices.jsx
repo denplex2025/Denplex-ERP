@@ -15,7 +15,7 @@ import { useColumnWidths, ColResizeHandle } from "@/components/erp/ColumnResize"
 import FYFilter from "@/components/erp/FYFilter";
 import { currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
-import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Download as DLIcon, Printer, FileSpreadsheet, MapPin } from "lucide-react";
+import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Download as DLIcon, Printer, FileSpreadsheet, MapPin, Truck } from "lucide-react";
 import { toast } from "sonner";
 import PdfFrame from "@/components/erp/PdfFrame";
 
@@ -112,7 +112,7 @@ export default function Invoices() {
   const del = async (row) => {
     if (!window.confirm("Delete?")) return;
     try { await api.delete(`/invoices/${row.id}`); toast.success("Deleted"); load(); }
-    catch { toast.error("Failed"); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Could not delete it"); }
   };
   const downloadPdf = async (row) => {
     try {
@@ -301,6 +301,7 @@ export default function Invoices() {
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => navigate(`/app/invoices/${row.id}/edit`)} title="Edit"><Edit className="h-4 w-4" /></Button>
+                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => navigate(`/app/invoices/${row.id}/eway`)} title={row.eway_bill_no ? `E-way bill ${row.eway_bill_no}` : row.eway_filing ? "E-way bill: look it up" : "E-way bill"} data-testid="inv-eway"><Truck className={`h-4 w-4 ${row.eway_filing ? "text-red-600" : row.eway_bill_no ? "text-emerald-600" : "text-slate-500"}`} /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(row)} title="Delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
                       </Td>
                     </tr>

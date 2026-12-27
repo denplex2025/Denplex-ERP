@@ -213,7 +213,7 @@ export default function InvoiceCreate() {
 
         <Fld label="PO No"><Input value={f.po_number} onChange={e => set("po_number", e.target.value)} /></Fld>
         <Fld label="PO Date"><Input type="date" value={f.po_date} onChange={e => set("po_date", e.target.value)} /></Fld>
-        <Fld label="E-Way Bill No"><Input value={f.eway_bill_no} onChange={e => set("eway_bill_no", e.target.value)} /></Fld>
+        <Fld label="E-Way Bill No"><Input value={f.eway_bill_no} onChange={e => set("eway_bill_no", e.target.value)} disabled={!!f.eway_filed_via && !!f.eway_bill_no} /></Fld>
         <Fld label="E-Way Distance (km)"><Input type="number" value={f.eway_distance_km} onChange={e => set("eway_distance_km", e.target.value)} placeholder="auto-sets validity" /></Fld>
         <Fld label="Customer GSTIN"><Input value={f.customer_gstin} onChange={e => set("customer_gstin", e.target.value)} /></Fld>
       </div>
@@ -297,7 +297,7 @@ export default function InvoiceCreate() {
       <div className="fixed bottom-0 right-0 left-0 bg-white border-t border-slate-200 px-3 sm:px-6 py-2.5 sm:py-3 flex flex-wrap items-center justify-end gap-2 sm:gap-3 z-20 erp-safe-bottom erp-savebar shadow-[0_-2px_8px_rgba(15,23,42,0.06)]" style={{ left: "var(--erp-rail-w, 0px)" }}>
         <span className="mr-auto text-sm text-slate-500">Total: <strong className="text-slate-900">{inr(totals.grand)}</strong></span>
         <Button variant="outline" className="rounded-sm" onClick={() => navg("/app/invoices")}>Cancel</Button>
-        <Button variant="outline" className="rounded-sm" onClick={() => save(true)} disabled={saving}>Save & Generate E-Way Bill</Button>
+        <Button variant="outline" className="rounded-sm" onClick={() => save(true)} disabled={saving}>Save & go to E-Way Bill</Button>
         <Button onClick={() => save(false)} disabled={saving} className="rounded-sm bg-red-600 hover:bg-red-700"><Save className="h-4 w-4 mr-1" /> {saving ? "Saving…" : (isEdit ? "Update Invoice" : "Save Invoice")}</Button>
       </div>
     </div>

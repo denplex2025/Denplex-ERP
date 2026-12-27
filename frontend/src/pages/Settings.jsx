@@ -14,6 +14,7 @@ import SocialSettings from "@/components/erp/SocialSettings";
 import MarketplaceSettings from "@/components/erp/MarketplaceSettings";
 import MailDocsSettings from "@/components/erp/MailDocsSettings";
 import TenderSettings from "@/components/erp/TenderSettings";
+import EwaySettings from "@/components/erp/EwaySettings";
 import PeopleSettings from "@/components/erp/PeopleSettings";
 import PdfLayoutSettings from "@/components/erp/PdfLayoutSettings";
 import { Save, Copy, ShieldCheck, ShieldOff, Plus, Trash2, RefreshCw, Star, ExternalLink, Inbox, Upload, FileText, Eye, FileSpreadsheet, Database, ListChecks } from "lucide-react";
@@ -190,6 +191,7 @@ export default function Settings() {
           <TabsTrigger value="mail-docs" className="rounded-sm" data-testid="tab-mail-docs">POs & Payments from Email</TabsTrigger>
           <TabsTrigger value="tenders" className="rounded-sm" data-testid="tab-tenders">Tenders</TabsTrigger>
           <TabsTrigger value="people" className="rounded-sm" data-testid="tab-people">People data</TabsTrigger>
+          <TabsTrigger value="eway" className="rounded-sm" data-testid="tab-eway">E-way bills</TabsTrigger>
           <TabsTrigger value="2fa" className="rounded-sm" data-testid="tab-2fa">Security & 2FA</TabsTrigger>
         </TabsList>
 
@@ -442,6 +444,9 @@ export default function Settings() {
           </Card>
         </TabsContent>
 
+        <TabsContent value="eway">
+          <EwaySettings />
+        </TabsContent>
         <TabsContent value="tenders">
           <TenderSettings />
         </TabsContent>
