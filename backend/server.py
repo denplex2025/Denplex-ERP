@@ -43,7 +43,11 @@ import ssl
 import hashlib
 from bson import ObjectId
 from io import BytesIO
+import contextvars
+import threading
 from cryptography.fernet import Fernet, InvalidToken
+import pdf_layouts as _pl      # the layouts offered in Settings > PDF layouts
+import pdf_samples as _ps      # made-up documents for their previews
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
@@ -2227,6 +2231,9 @@ def build_qc_excel(inspection: dict) -> bytes:
     wb.save(buffer)
     return buffer.getvalue()
 
+async def _qc_pdf_bytes(doc: dict) -> bytes:
+    return await _report_pdf("qc_report", lambda company: _pl.qc_model(doc), lambda: build_qc_pdf(doc))
+
 @api.get("/qc-inspections/{qid}/pdf")
 async def export_qc_pdf(qid: str, claims: dict = Depends(get_current_user)):
     """Export QC inspection as PDF (Denplex template format)."""
@@ -2234,7 +2241,7 @@ async def export_qc_pdf(qid: str, claims: dict = Depends(get_current_user)):
     if not doc:
         raise HTTPException(status_code=404, detail="QC inspection not found")
 
-    pdf_bytes = build_qc_pdf(doc)
+    pdf_bytes = await _qc_pdf_bytes(doc)
     return StreamingResponse(
         BytesIO(pdf_bytes),
         media_type="application/pdf",
@@ -10029,27 +10036,18 @@ def _iso_record_pdf(title, code, doc_no, sections):
 async def ncr_pdf(nid: str, user=Depends(get_current_user)):
     n = await db.ncrs.find_one({"id": nid}, {"_id": 0})
     if not n: raise HTTPException(404, "NCR not found")
-    sections = [("", [("Date", (n.get("date") or "")[:10]), ("Source", (n.get("source") or "").replace("_", " ").title()),
-        ("Process", n.get("process_name")), ("Product / Part", f"{n.get('product','')}  {n.get('part_number','')}"),
-        ("Qty", n.get("qty")), ("Customer / Supplier", n.get("customer_name") or n.get("supplier_name"))]),
-        ("Non-Conformity", [("Description", n.get("description")), ("Root Cause", n.get("root_cause")),
-        ("Correction", n.get("correction")), ("Disposition", (n.get("disposition") or "").replace("_", " ").title()),
-        ("Linked CAPA", n.get("capa_code")), ("Status", (n.get("status") or "").title()), ("Remarks", n.get("remarks"))])]
-    pdf = _iso_record_pdf("Non-Conformance Report", n.get("code"), "F/PRD/03", sections)
+    sections = _ncr_sections(n)
+    args = ("Non-Conformance Report", n.get("code"), "F/PRD/03", sections)
+    pdf = await _report_pdf("ncr", lambda company: _pl.record_model(*args), lambda: _iso_record_pdf(*args))
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{n.get("code","NCR")}.pdf"'})
 
 @api.get("/capas/{cid}/pdf")
 async def capa_pdf(cid: str, user=Depends(get_current_user)):
     c = await db.capas.find_one({"id": cid}, {"_id": 0})
     if not c: raise HTTPException(404, "CAPA not found")
-    sections = [("", [("Date", (c.get("date") or "")[:10]), ("Source", (c.get("source") or "").replace("_", " ").title()),
-        ("Linked NCR", c.get("ncr_code")), ("ISO Clause", c.get("iso_clause"))]),
-        ("Analysis & Action", [("Non-Conformity", c.get("nonconformity")), ("Root Cause", c.get("root_cause")),
-        ("Corrective Action", c.get("corrective_action")), ("Preventive Action", c.get("preventive_action")),
-        ("Responsibility", c.get("responsibility")), ("Target Date", (c.get("target_date") or "")[:10]),
-        ("Risk Assessment", c.get("risk_assessment")), ("Effectiveness Verification", c.get("effectiveness")),
-        ("Status", (c.get("status") or "").replace("_", " ").title())])]
-    pdf = _iso_record_pdf("Corrective & Preventive Action", c.get("code"), "F/QMS/10", sections)
+    sections = _capa_sections(c)
+    args = ("Corrective & Preventive Action", c.get("code"), "F/QMS/10", sections)
+    pdf = await _report_pdf("capa", lambda company: _pl.record_model(*args), lambda: _iso_record_pdf(*args))
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{c.get("code","CAPA")}.pdf"'})
 
 
@@ -10421,7 +10419,8 @@ async def iso_document_docx(did: str, user=Depends(get_current_user)):
 async def iso_document_pdf(did: str, user=Depends(get_current_user)):
     d = await db.iso_documents.find_one({"id": did}, {"_id": 0})
     if not d: raise HTTPException(404, "Document not found")
-    data = build_iso_doc_pdf(d)
+    data = await _report_pdf("iso_document", lambda company: _pl.iso_model(d, _iso_blocks(d.get("html_content", "")), _iso_inline_to_rl),
+                             lambda: build_iso_doc_pdf(d))
     fn = (d.get("code") or d.get("title") or "document").replace("/", "-")
     return Response(content=data, media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{fn}.pdf"'})
@@ -10656,15 +10655,12 @@ async def register_export_xlsx(tid: str, location: str = "", date_from: str = ""
     return Response(content=buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{fn}.xlsx"'})
 
-@api.get("/registers/{tid}/export/pdf")
-async def register_export_pdf(tid: str, location: str = "", date_from: str = "", date_to: str = "", q: str = "", extra: str = "", user=Depends(get_current_user)):
+def _register_pdf_classic(t: dict, cols: list, entries: list) -> bytes:
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.units import mm
     from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    t, cols, entries = await _register_rows(tid)
-    entries = _filter_register_entries(cols, entries, location, date_from, date_to, q, extra)  # was previously never applied — PDF export ignored all on-screen filters
     buf = BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=landscape(A4), topMargin=27*mm, bottomMargin=18*mm, leftMargin=10*mm, rightMargin=10*mm, title=t.get("name", "Register"))
     styles = getSampleStyleSheet()
@@ -10690,8 +10686,15 @@ async def register_export_pdf(tid: str, location: str = "", date_from: str = "",
         ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F7F7F7")])]))
     story.append(tbl)
     doc.build(story, onFirstPage=_qc_header_footer, onLaterPages=_qc_header_footer)
+    return buf.getvalue()
+
+@api.get("/registers/{tid}/export/pdf")
+async def register_export_pdf(tid: str, location: str = "", date_from: str = "", date_to: str = "", q: str = "", extra: str = "", user=Depends(get_current_user)):
+    t, cols, entries = await _register_rows(tid)
+    entries = _filter_register_entries(cols, entries, location, date_from, date_to, q, extra)  # was previously never applied — PDF export ignored all on-screen filters
+    data = await _report_pdf("register", lambda company: _pl.register_model(t, cols, entries), lambda: _register_pdf_classic(t, cols, entries))
     fn = (t.get("code") or t.get("name") or "register").replace("/", "-")
-    return Response(content=buf.getvalue(), media_type="application/pdf",
+    return Response(content=data, media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{fn}.pdf"'})
 
 
@@ -10755,13 +10758,31 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
                    doc_meta: Optional[Dict[str, Any]] = None,
                    copy_label: str = "ORIGINAL FOR RECIPIENT",
                    bill_from: Optional[Dict[str, Any]] = None,
-                   ship_from: Optional[Dict[str, Any]] = None) -> bytes:
+                   ship_from: Optional[Dict[str, Any]] = None,
+                   record: Optional[Dict[str, Any]] = None) -> bytes:
     """Tax-invoice/quotation/PO PDF — Denplex Red+Black branded.
     `tpl` overrides which sections are visible (defaults to all-on).
     `party_extra` carries gstin/phone/state/address for the Bill-To party.
     `ship_to` is an optional shipping address dict.
     `doc_meta` may contain {due_date, place_of_supply, payment_mode, time}.
+    `record` is the stored document. Only the layouts in pdf_layouts.py read it, for fields this
+    original layout doesn't print.
     """
+    # Another layout chosen in Settings > PDF layouts draws the document instead. "classic" (and no
+    # choice at all) carries on below, exactly as before.
+    _layout = (tpl or {}).get("pdf_layout") or _pl.CLASSIC
+    if _layout != _pl.CLASSIC:
+        try:
+            _d = _pl.prepare(title, code, party_label, party_name, date_s, lines, totals, gst_breakup=gst_breakup,
+                             company=company, notes=notes, tpl=tpl, party_extra=party_extra, ship_to=ship_to,
+                             doc_meta=doc_meta, copy_label=copy_label, bill_from=bill_from, ship_from=ship_from,
+                             record=record, words=_amount_in_words, upi_qr=_upi_qr_png, data_qr=_plain_qr_png)
+            return _pl.render_trade(_layout, _d, _font_for_invoice((company or {}).get("font_family")), str(ROOT_DIR / "logo.png"))
+        except Exception:
+            # A document must always print: a layout that can't draw this one gives way to the original.
+            if _layout_override.get():
+                raise
+            logging.exception("PDF layout %s failed for %s %s; printed the original layout", _layout, title, code)
     from reportlab.platypus import Image as RLImage
     tpl = tpl or {}
     # Compact preset turns off heavy blocks by default; user toggles still win.
@@ -11548,7 +11569,211 @@ async def _tpl_for(doc_type: str) -> Dict[str, Any]:
     s = await get_setting("invoice_template") or {}
     defaults = InvoiceTemplateIn().model_dump()
     base = {**defaults, **(s.get("default") or {})}
-    return {**base, **((s.get(doc_type) or {}))}
+    return {**base, **((s.get(doc_type) or {})), "pdf_layout": await _layout_for(doc_type)}
+
+# ---------- PDF layouts (Settings > PDF layouts) ----------
+# db.settings "pdf_layouts": {"choices": {doc_type: layout}}. A document type with no entry prints
+# the original layout. The layouts themselves live in pdf_layouts.py, the preview's made-up
+# documents in pdf_samples.py.
+_layout_override: contextvars.ContextVar = contextvars.ContextVar("pdf_layout_override", default=None)
+_preview_lock = threading.Lock()      # pdfium is not thread-safe, and previews can wait their turn
+
+async def _layout_for(doc_type: str) -> str:
+    forced = _layout_override.get()     # set only while a preview of a real document is being made
+    if forced:
+        return _pl.valid_layout(doc_type, forced)
+    s = await get_setting("pdf_layouts")
+    return _pl.valid_layout(doc_type, (s.get("choices") or {}).get(doc_type))
+
+def _draw_report(layout: str, model: Dict[str, Any], company: Dict[str, Any]) -> bytes:
+    company = company or {}
+    return _pl.render_report(layout, model, company, _font_for_invoice(company.get("font_family")), str(ROOT_DIR / "logo.png"))
+
+async def _report_pdf(doc_type: str, model, classic) -> bytes:
+    """One report in its chosen layout. `model` takes the company settings and returns the report's
+    contents; `classic` builds today's PDF, and is also what prints if a layout fails."""
+    layout = await _layout_for(doc_type)
+    if layout != _pl.CLASSIC:
+        try:
+            company = await get_setting("integrations")
+            return _draw_report(layout, model(company), company)
+        except Exception:
+            if _layout_override.get():
+                raise
+            logging.exception("PDF layout %s failed for %s; printed the original layout", layout, doc_type)
+    return classic()
+
+def _plain_qr_png(data: str) -> Optional[bytes]:
+    try:
+        import qrcode
+        out = io.BytesIO(); qrcode.make(data).save(out, format="PNG")
+        return out.getvalue()
+    except Exception:
+        return None
+
+def _ncr_sections(n: Dict[str, Any]):
+    return [("", [("Date", (n.get("date") or "")[:10]), ("Source", (n.get("source") or "").replace("_", " ").title()),
+        ("Process", n.get("process_name")), ("Product / Part", f"{n.get('product','')}  {n.get('part_number','')}"),
+        ("Qty", n.get("qty")), ("Customer / Supplier", n.get("customer_name") or n.get("supplier_name"))]),
+        ("Non-Conformity", [("Description", n.get("description")), ("Root Cause", n.get("root_cause")),
+        ("Correction", n.get("correction")), ("Disposition", (n.get("disposition") or "").replace("_", " ").title()),
+        ("Linked CAPA", n.get("capa_code")), ("Status", (n.get("status") or "").title()), ("Remarks", n.get("remarks"))])]
+
+def _capa_sections(c: Dict[str, Any]):
+    return [("", [("Date", (c.get("date") or "")[:10]), ("Source", (c.get("source") or "").replace("_", " ").title()),
+        ("Linked NCR", c.get("ncr_code")), ("ISO Clause", c.get("iso_clause"))]),
+        ("Analysis & Action", [("Non-Conformity", c.get("nonconformity")), ("Root Cause", c.get("root_cause")),
+        ("Corrective Action", c.get("corrective_action")), ("Preventive Action", c.get("preventive_action")),
+        ("Responsibility", c.get("responsibility")), ("Target Date", (c.get("target_date") or "")[:10]),
+        ("Risk Assessment", c.get("risk_assessment")), ("Effectiveness Verification", c.get("effectiveness")),
+        ("Status", (c.get("status") or "").replace("_", " ").title())])]
+
+def _sample_pdf(doc_type: str, layout: str, scenario: str, company: Dict[str, Any], tpl: Dict[str, Any]) -> bytes:
+    """A made-up document in one layout, with the real company details and template switches."""
+    if doc_type in _pl.TRADE_KEYS:
+        kw = _ps.sample_trade(doc_type, scenario, company, compute_invoice_totals)
+        kw["tpl"] = {**tpl, "pdf_layout": layout}
+        return _build_doc_pdf(**kw)
+    old = layout == _pl.CLASSIC
+    if doc_type == "party_statement":
+        d = _ps.sample_statement(scenario)
+        return _party_stmt_pdf(d, company, "2026-04-01", "2026-12-26") if old else _draw_report(layout, _pl.statement_model(d, company, "2026-04-01", "2026-12-26"), company)
+    if doc_type in ("pnl", "balance_sheet"):
+        if doc_type == "pnl":
+            title, rows, sub = "Profit & Loss Statement", _pnl_rows(_ps.sample_pnl(scenario)), "Period: 2026-04-01 to 2026-12-26"
+        else:
+            title, rows, sub = "Balance Sheet", _bs_rows(_ps.sample_balance_sheet(scenario)), "As of 2026-12-26"
+        return _stmt_pdf(title, rows, sub) if old else _draw_report(layout, _pl.money_model(title, rows, sub), company)
+    if doc_type == "qc_report":
+        d = _ps.sample_qc(scenario)
+        return build_qc_pdf(d) if old else _draw_report(layout, _pl.qc_model(d), company)
+    if doc_type in ("ncr", "capa"):
+        if doc_type == "ncr":
+            d = _ps.sample_ncr(scenario); a = ("Non-Conformance Report", d["code"], "F/PRD/03", _ncr_sections(d))
+        else:
+            d = _ps.sample_capa(scenario); a = ("Corrective & Preventive Action", d["code"], "F/QMS/10", _capa_sections(d))
+        return _iso_record_pdf(*a) if old else _draw_report(layout, _pl.record_model(*a), company)
+    if doc_type == "iso_document":
+        d = _ps.sample_iso(scenario)
+        return build_iso_doc_pdf(d) if old else _draw_report(layout, _pl.iso_model(d, _iso_blocks(d["html_content"]), _iso_inline_to_rl), company)
+    if doc_type == "register":
+        d = _ps.sample_register(scenario)
+        return _register_pdf_classic(d["t"], d["cols"], d["entries"]) if old else _draw_report(layout, _pl.register_model(d["t"], d["cols"], d["entries"]), company)
+    d = _ps.sample_fixture(scenario)
+    return _fixture_brief_classic(d) if old else _draw_report(layout, _pl.fixture_model(d), company)
+
+async def _latest_pdf(doc_type: str, layout: str, user) -> Optional[bytes]:
+    """The newest real document of this type, drawn in `layout` through its own PDF route. None when
+    there isn't one. Reads only; the saved choice is not touched."""
+    async def newest(coll):
+        return await coll.find_one({}, {"_id": 0, "id": 1, "customer_id": 1}, sort=[("created_at", -1)])
+    routes = {"invoice": (db.invoices, invoice_pdf), "quotation": (db.quotations, quote_pdf), "proforma": (db.proforma_invoices, proforma_pdf),
+              "sale_order": (db.sale_orders, sale_order_pdf), "delivery_challan": (db.delivery_challans, delivery_challan_pdf),
+              "credit_note": (db.credit_notes, credit_note_pdf), "purchase_order": (db.purchase_orders, po_pdf),
+              "vendor_bill": (db.vendor_bills, vendor_bill_pdf), "job_work_out": (db.job_work_out, job_work_out_pdf),
+              "ncr": (db.ncrs, ncr_pdf), "capa": (db.capas, capa_pdf), "register": (db.register_templates, register_export_pdf)}
+    token = _layout_override.set(layout)
+    try:
+        if doc_type in routes:
+            coll, route = routes[doc_type]
+            d = await newest(coll)
+            return (await route(d["id"], user=user)).body if d and d.get("id") else None
+        if doc_type == "iso_document":
+            d = await db.iso_documents.find_one({"doc_type": "text"}, {"_id": 0, "id": 1}, sort=[("updated_at", -1)])
+            return (await iso_document_pdf(d["id"], user=user)).body if d else None
+        if doc_type == "qc_report":
+            d = await db.qc_inspections.find_one({}, sort=[("_id", -1)])
+            return await _qc_pdf_bytes(d) if d else None
+        if doc_type == "party_statement":
+            d = await newest(db.invoices)
+            return (await party_statement_pdf(d["customer_id"], "", "", "customer", user=user)).body if d and d.get("customer_id") else None
+        if doc_type == "pnl":
+            return (await pnl_export("", "", "pdf", user=user)).body
+        if doc_type == "balance_sheet":
+            return (await bs_export("", "pdf", user=user)).body
+        return None
+    finally:
+        _layout_override.reset(token)
+
+def _pdf_page_images(pdf: bytes, width: int, max_pages: int) -> Tuple[List[str], int]:
+    """Pages as small PNGs. An embedded PDF doesn't show on a phone, a picture always does."""
+    import pypdfium2 as pdfium      # comes with pdfplumber
+    doc = pdfium.PdfDocument(pdf)
+    try:
+        out = []
+        for i in range(min(len(doc), max_pages)):
+            page = doc[i]
+            im = page.render(scale=width / page.get_width()).to_pil().convert("RGB").quantize(96)
+            b = io.BytesIO(); im.save(b, format="PNG", optimize=True)
+            out.append("data:image/png;base64," + base64.b64encode(b.getvalue()).decode())
+        return out, len(doc)
+    finally:
+        doc.close()
+
+class PdfLayoutPreviewIn(BaseModel):
+    doc_type: str
+    layout: str
+    source: Literal["typical", "long", "interstate", "latest"] = "typical"
+    width: int = Field(default=1100, ge=200, le=1600)
+    pages: int = Field(default=8, ge=1, le=12)
+    as_pdf: bool = False
+
+class PdfLayoutChoiceIn(BaseModel):
+    doc_types: List[str]
+    layout: str
+
+def _check_layout(doc_type: str, layout: str):
+    if doc_type not in _pl._BY_KEY:
+        raise HTTPException(400, "Unknown document type")
+    if layout not in _pl._BY_KEY[doc_type]["layouts"]:
+        raise HTTPException(400, f"{_pl._BY_KEY[doc_type]['label']} doesn't have that layout")
+
+@api.get("/settings/pdf-layouts")
+async def get_pdf_layouts(user=Depends(require_roles("admin"))):
+    s = await get_setting("pdf_layouts")
+    saved = s.get("choices") or {}
+    return {"layouts": _pl.LAYOUTS, "doc_types": _pl.DOC_TYPES, "scenarios": _ps.SCENARIOS,
+            "choices": {d["key"]: _pl.valid_layout(d["key"], saved.get(d["key"])) for d in _pl.DOC_TYPES}}
+
+@api.put("/settings/pdf-layouts")
+async def update_pdf_layouts(body: PdfLayoutChoiceIn, user=Depends(require_roles("admin"))):
+    if not body.doc_types:
+        raise HTTPException(400, "Pick a document")
+    for dt in body.doc_types:
+        _check_layout(dt, body.layout)
+    s = await get_setting("pdf_layouts")
+    before = s.get("choices") or {}
+    choices = {**before, **{dt: body.layout for dt in body.doc_types}}
+    await set_setting("pdf_layouts", {"choices": choices})
+    await write_audit(user.get("name", ""), "pdf_layout_changed", "settings", "pdf_layouts",
+                      {dt: f"{before.get(dt, _pl.CLASSIC)} -> {body.layout}" for dt in body.doc_types})
+    return {"choices": {d["key"]: _pl.valid_layout(d["key"], choices.get(d["key"])) for d in _pl.DOC_TYPES}}
+
+@api.post("/settings/pdf-layouts/preview")
+async def preview_pdf_layout(body: PdfLayoutPreviewIn, user=Depends(require_roles("admin"))):
+    """Draws one document type in one layout. Saves nothing."""
+    _check_layout(body.doc_type, body.layout)
+    if body.source == "latest":
+        pdf = await _latest_pdf(body.doc_type, body.layout, user)
+        if not pdf:
+            raise HTTPException(404, f"There is no {_pl._BY_KEY[body.doc_type]['label'].lower()} in the ERP yet to show")
+    else:
+        company = await get_setting("integrations")
+        tpl = await _tpl_for(body.doc_type) if body.doc_type in _pl.TRADE_KEYS else {}
+
+        def draw():
+            _layout_override.set(body.layout)     # this thread's copy of the context only: a fault shows here
+            with _preview_lock:
+                return _sample_pdf(body.doc_type, body.layout, body.source, company, tpl)
+        pdf = await asyncio.to_thread(draw)
+    if body.as_pdf:
+        return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="preview.pdf"'})
+
+    def shoot():
+        with _preview_lock:
+            return _pdf_page_images(pdf, body.width, body.pages)
+    images, count = await asyncio.to_thread(shoot)
+    return {"pages": images, "count": count}
 
 @api.get("/invoices/{iid}/pdf")
 async def invoice_pdf(iid: str, copy: Optional[str] = "ORIGINAL FOR RECIPIENT", user=Depends(get_current_user)):
@@ -11604,7 +11829,7 @@ async def invoice_pdf(iid: str, copy: Optional[str] = "ORIGINAL FOR RECIPIENT", 
                          company=company, notes=(inv.get("terms_text") or inv.get("notes", "")), tpl=tpl,
                          party_extra=party_extra, ship_to=ship_to, doc_meta=doc_meta,
                          copy_label=copy or "ORIGINAL FOR RECIPIENT",
-                         bill_from=bill_from, ship_from=ship_from)
+                         bill_from=bill_from, ship_from=ship_from, record=inv)
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{inv.get("code","invoice")}.pdf"'})
 
@@ -11622,7 +11847,7 @@ async def quote_pdf(qid: str, user=Depends(get_current_user)):
                          q.get("lines", []), {"subtotal": q.get("subtotal", 0), "gst_total": q.get("gst_total", 0), "total": q.get("total", 0),
                           "charges_total": q.get("charges_total", 0), "extra_charges": q.get("extra_charges", []), },
                          company=company, notes=q.get("notes", ""), tpl=tpl, party_extra=party_extra,
-                         copy_label="")
+                         copy_label="", record=q)
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{q.get("code","quote")}.pdf"'})
 
@@ -11640,7 +11865,7 @@ async def po_pdf(pid: str, user=Depends(get_current_user)):
                          p.get("lines", []), {"subtotal": p.get("subtotal", 0), "gst_total": p.get("gst_total", 0), "total": p.get("total", 0),
                           "charges_total": p.get("charges_total", 0), "extra_charges": p.get("extra_charges", []), },
                          company=company, notes=p.get("notes", ""), tpl=tpl, party_extra=party_extra,
-                         copy_label="")
+                         copy_label="", record=p)
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{p.get("code","po")}.pdf"'})
 
@@ -11659,6 +11884,13 @@ async def _generic_doc_pdf(coll, did: str, title: str, party_label: str, party_f
     party_extra = _party_extra_from(await party_coll.find_one({"id": d.get(party_id_key)}, {"_id": 0}) if d.get(party_id_key) else {})
     totals = {"subtotal": d.get("subtotal", 0), "gst_total": d.get("gst_total", 0), "total": d.get("total", 0),
               "charges_total": d.get("charges_total", 0), "extra_charges": d.get("extra_charges", []), }
+    record = d
+    if doc_type == "credit_note" and d.get("source_doc_type") == "sale_return":
+        # The invoice being credited is on the sale return, not on the note itself.
+        sr = await db.sale_returns.find_one({"id": d.get("source_doc_id")}, {"_id": 0, "original_invoice_id": 1, "original_invoice_code": 1}) or {}
+        oi = await db.invoices.find_one({"id": sr["original_invoice_id"]}, {"_id": 0, "code": 1, "date": 1}) if sr.get("original_invoice_id") else None
+        record = {**d, "original_invoice_code": (oi or {}).get("code") or sr.get("original_invoice_code") or "",
+                  "original_invoice_date": str((oi or {}).get("date") or "")[:10]}
     pdf = _build_doc_pdf(title, d.get("code",""), party_label, d.get(party_name_key,""), str(d.get("date",""))[:10],
                          d.get("lines", []), totals,
                          gst_breakup={"cgst": d.get("cgst",0), "sgst": d.get("sgst",0), "igst": d.get("igst",0)},
@@ -11668,7 +11900,7 @@ async def _generic_doc_pdf(coll, did: str, title: str, party_label: str, party_f
                                    "place_of_supply": d.get("place_of_supply",""),
                                    "payment_mode": d.get("payment_mode",""),
                                    "is_interstate": bool(d.get("is_interstate"))},
-                         copy_label=copy_label)
+                         copy_label=copy_label, record=record)
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{d.get("code",doc_type)}.pdf"'})
 
@@ -17470,8 +17702,7 @@ async def fixture_concept(inp: FixtureConceptIn, user=Depends(require_roles("adm
     return {"concept": concept, "dims": dims, "views": cad_views,
             "fixture_cad_views": fixture_cad_views, "raw": text if not concept else ""}
 
-@api.post("/fixture/concept/pdf")
-async def fixture_concept_pdf(body: dict, user=Depends(require_roles("admin", "manager", "production", "design", "trial"))):
+def _fixture_brief_classic(body: dict) -> bytes:
     from reportlab.lib.pagesizes import A4
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, ListFlowable, ListItem
     from reportlab.lib import colors
@@ -17584,8 +17815,14 @@ async def fixture_concept_pdf(body: dict, user=Depends(require_roles("admin", "m
     if c.get("assumptions"):
         el += [Paragraph("Assumptions", h), Paragraph(str(c["assumptions"]), ss["Italic"])]
     el += [Spacer(1, 6 * mm), Paragraph("AI-generated concept — engineer review required before design release.", ss["Italic"])]
-    doc.build(el); buf.seek(0)
-    return Response(content=buf.getvalue(), media_type="application/pdf",
+    doc.build(el)
+    return buf.getvalue()
+
+@api.post("/fixture/concept/pdf")
+async def fixture_concept_pdf(body: dict, user=Depends(require_roles("admin", "manager", "production", "design", "trial"))):
+    meta = (body or {}).get("meta") or {}
+    data = await _report_pdf("fixture_brief", lambda company: _pl.fixture_model(body), lambda: _fixture_brief_classic(body))
+    return Response(content=data, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="FixtureConcept_{meta.get("part_name","part")}.pdf"'})
 
 class CadGlbIn(BaseModel):
@@ -19519,7 +19756,8 @@ async def pnl_export(date_from: str = "", date_to: str = "", fmt: str = "xlsx", 
     rows = _pnl_rows(d); sub = f"Period: {date_from} to {date_to}"
     fname = f"P&L_{date_from}_to_{date_to}"
     if fmt == "pdf":
-        return Response(content=_stmt_pdf("Profit & Loss Statement", rows, sub), media_type="application/pdf",
+        data = await _report_pdf("pnl", lambda company: _pl.money_model("Profit & Loss Statement", rows, sub), lambda: _stmt_pdf("Profit & Loss Statement", rows, sub))
+        return Response(content=data, media_type="application/pdf",
                         headers={"Content-Disposition": f'attachment; filename="{fname}.pdf"'})
     return Response(content=_stmt_xlsx("Profit & Loss", rows, sub),
                     media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -19531,7 +19769,8 @@ async def bs_export(as_of: str = "", fmt: str = "xlsx", user=Depends(get_current
     rows = _bs_rows(d); sub = f"As of {d['as_of']}"
     fname = f"BalanceSheet_{d['as_of']}"
     if fmt == "pdf":
-        return Response(content=_stmt_pdf("Balance Sheet", rows, sub), media_type="application/pdf",
+        data = await _report_pdf("balance_sheet", lambda company: _pl.money_model("Balance Sheet", rows, sub), lambda: _stmt_pdf("Balance Sheet", rows, sub))
+        return Response(content=data, media_type="application/pdf",
                         headers={"Content-Disposition": f'attachment; filename="{fname}.pdf"'})
     return Response(content=_stmt_xlsx("Balance Sheet", rows, sub),
                     media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -19972,7 +20211,7 @@ async def proforma_pdf(pid: str, user=Depends(get_current_user)):
                          gst_breakup={"cgst": pf.get("cgst", 0), "sgst": pf.get("sgst", 0), "igst": pf.get("igst", 0)},
                          company=company, notes=pf.get("notes", ""), tpl=tpl,
                          party_extra=party_extra, doc_meta=doc_meta,
-                         copy_label="PROFORMA INVOICE")
+                         copy_label="PROFORMA INVOICE", record=pf)
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{pf.get("code","proforma")}.pdf"'})
 
@@ -21159,7 +21398,9 @@ def _stmt_filename(stmt: dict, ext: str) -> str:
 async def party_statement_pdf(pid: str, date_from: str = "", date_to: str = "", kind: str = "",
                               user=Depends(get_current_user)):
     sliced = _filter_party_statement(await _party_statement_full(pid, kind or None), date_from, date_to)
-    pdf_bytes = _party_stmt_pdf(sliced, await _stmt_company(), date_from, date_to)
+    company = await _stmt_company()
+    pdf_bytes = await _report_pdf("party_statement", lambda c: _pl.statement_model(sliced, c, date_from, date_to),
+                                  lambda: _party_stmt_pdf(sliced, company, date_from, date_to))
     return Response(content=pdf_bytes, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{_stmt_filename(sliced, "pdf")}"'})
 
