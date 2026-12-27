@@ -178,6 +178,8 @@ def prepare(inv: Dict[str, Any], details: Dict[str, Any], company: Dict[str, Any
 
     if (inv.get("invoice_type") or "gst") != "gst":
         problems.append("Only GST sale invoices can be filed from here. Make this one on the e-way bill portal.")
+    if inv.get("reverse_charge"):
+        problems.append("Reverse charge invoices can't be filed from here yet. Make this one on the e-way bill portal.")
     if inv.get("status") == "draft":
         problems.append("This invoice is still a draft.")
 

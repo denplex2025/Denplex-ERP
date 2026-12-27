@@ -170,3 +170,8 @@ def test_cancel_window():
 
 def test_details_keep_only_form_fields():
     assert E.clean_details({"ship_pin": "1", "irn": "", "gsp_response": {}, "total_value": 5}) == {"ship_pin": "1"}
+
+
+def test_reverse_charge_and_export_are_left_to_the_portal():
+    assert any("Reverse charge" in x for x in prep(invoice(reverse_charge=True))["problems"])
+    assert any("Only GST sale" in x for x in prep(invoice(invoice_type="export"))["problems"])
