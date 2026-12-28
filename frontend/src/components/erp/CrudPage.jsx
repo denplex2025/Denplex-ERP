@@ -12,6 +12,7 @@ import { waPhone } from "@/lib/whatsapp";
 import SharedStatusBadge from "@/components/erp/StatusBadge";
 import { Plus, Edit, Trash2, Upload, Sparkles, MessageCircle } from "lucide-react";
 import { toast } from "sonner";
+import { ListBar, ListFoot, SortTh, useListTools } from "@/components/erp/ListTools";
 
 /** Generic record dialog form */
 function FieldEditor({ field, value, onChange, allItems }) {
@@ -47,6 +48,7 @@ export function CrudPage({
   emptyLabel,
   whatsappField,    // field name to enable click-to-WhatsApp
   onAfterChange,    // optional callback
+  list: listCfg,    // optional: status/date/quick/csv for the search bar, see ListTools.jsx
 }) {
   const [items, setItems] = useState([]);
   const [open, setOpen] = useState(false);
@@ -84,6 +86,14 @@ export function CrudPage({
     catch (e) { toast.error(e?.response?.data?.detail || "Delete failed"); }
   };
 
+  const list = useListTools(testid.replace(/-page$/, ""), items, {
+    text: (r) => [r.code, r.work_order_code, ...fields.map((f) => r[f.name])].filter(Boolean).join(" "),
+    status: fields.some((f) => f.name === "status") ? (r) => r.status : undefined,
+    sorts: Object.fromEntries(columns.map((c) => [c.key, c.sort || ((r) => r[c.key])])),
+    csv: [{ label: "Code", value: (r) => r.code || "" }, ...fields.map((f) => ({ label: f.label, value: (r) => r[f.name] ?? "" }))].filter((c) => c.label !== "Code" || items.some((r) => r.code)),
+    ...listCfg,
+  });
+
   return (
     <div data-testid={testid}>
       <PageHeader
@@ -101,21 +111,22 @@ export function CrudPage({
       />
 
       {aboveTable}
+      {items.length > 0 && <ListBar list={list} />}
       <Card>
-        {items.length === 0 ? (
-          <Empty label={emptyLabel || "No records yet."} />
+        {list.found.length === 0 ? (
+          <Empty label={items.length ? "Nothing matches. Clear the search or pick another status." : emptyLabel || "No records yet."} />
         ) : (
           <div className="overflow-x-auto">
             {/* erp-stack: one card per record on a phone (Fiori's responsive table "pop-in"). */}
             <table className="w-full erp-stack">
               <thead>
                 <tr>
-                  {columns.map(c => <Th key={c.key}>{c.label}</Th>)}
+                  {columns.map(c => <SortTh key={c.key} list={list} by={c.key}>{c.label}</SortTh>)}
                   <Th className="text-right">Actions</Th>
                 </tr>
               </thead>
               <tbody>
-                {items.map(row => (
+                {list.page.map(row => (
                   <tr key={row.id} className="hover:bg-slate-50">
                     {columns.map(c => <Td key={c.key}>{c.render ? c.render(row) : (row[c.key] ?? "—")}</Td>)}
                     <Td className="text-right whitespace-nowrap erp-actions">
@@ -140,6 +151,7 @@ export function CrudPage({
             </table>
           </div>
         )}
+        <ListFoot list={list} />
       </Card>
 
       <Dialog open={open} onOpenChange={setOpen}>

@@ -32,6 +32,7 @@ let webpackConfig = {
       },
     },
   },
+  jest: { configure: { moduleNameMapper: { "^@/(.*)$": "<rootDir>/src/$1" } } },   // the same "@" as the build
   webpack: {
     alias: {
       '@': path.resolve(__dirname, 'src'),

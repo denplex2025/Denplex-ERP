@@ -4,19 +4,20 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { PageHeader, Card, Th, Td, Empty, fmtDate, inr } from "@/components/erp/Primitives";
-import ExportMenu from "@/components/erp/ExportMenu";
+import { PartyPicker } from "@/components/erp/DocumentForm";
+import { ListBar, ListFoot, SortTh, useListTools } from "@/components/erp/ListTools";
 import { Plus, FileText, ArrowRightCircle, Download, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 export default function ProformaInvoices() {
   const [rows, setRows] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ date: new Date().toISOString().slice(0, 10), lines: [{ description: "", hsn: "", qty: 1, rate: 0, gst_rate: 18, unit: "Nos" }] });
+  const [form, setForm] = useState({ date: todayISO(), lines: [{ description: "", hsn: "", qty: 1, rate: 0, gst_rate: 18, unit: "Nos" }] });
 
   const load = async () => {
     try {
@@ -52,7 +53,7 @@ export default function ProformaInvoices() {
       if (!payload.customer_id || !payload.lines.length) { toast.error("Customer + at least one line required"); return; }
       await api.post("/proforma-invoices", payload);
       toast.success("Proforma created"); setOpen(false);
-      setForm({ date: new Date().toISOString().slice(0, 10), lines: [{ description: "", hsn: "", qty: 1, rate: 0, gst_rate: 18, unit: "Nos" }] });
+      setForm({ date: todayISO(), lines: [{ description: "", hsn: "", qty: 1, rate: 0, gst_rate: 18, unit: "Nos" }] });
       load();
     } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
@@ -77,7 +78,15 @@ export default function ProformaInvoices() {
     catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
 
-  const total = rows.reduce((s, r) => s + Number(r.total || 0), 0);
+  const list = useListTools("proforma", rows, {
+    text: (r) => `${r.code} ${r.customer_name} ${r.po_number || ""} ${(r.lines || []).map((l) => l.description).join(" ")}`,
+    status: (r) => r.status, date: (r) => r.date, total: (r) => r.total, sort: "-date",
+    sorts: { date: (r) => `${(r.date || "").slice(0, 10)} ${r.code || ""}`, code: (r) => r.code, customer: (r) => r.customer_name, total: (r) => Number(r.total) || 0 },
+    csv: [
+      { label: "Date", value: (r) => (r.date || "").slice(0, 10) }, { label: "Code", value: (r) => r.code }, { label: "Customer", value: (r) => r.customer_name },
+      { label: "Total", value: (r) => Number(r.total) || 0 }, { label: "Status", value: (r) => r.status },
+    ],
+  });
 
   return (
     <div data-testid="proforma-invoices-page">
@@ -85,23 +94,16 @@ export default function ProformaInvoices() {
         overline="Sales"
         title="Proforma Invoices"
         subtitle="Formal pre-invoices with terms. Convert to a Sale Invoice once the customer confirms."
-        actions={<div className="flex items-center gap-2"><ExportMenu collection="proforma-invoices" /><Button onClick={() => setOpen(true)} className="rounded-sm bg-red-600 hover:bg-red-700"><Plus className="h-4 w-4 mr-1" /> New Proforma</Button></div>}
+        actions={<div className="flex items-center gap-2"><Button onClick={() => setOpen(true)} className="rounded-sm bg-red-600 hover:bg-red-700"><Plus className="h-4 w-4 mr-1" /> New Proforma</Button></div>}
       />
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-        <Card className="p-5">
-          <div className="text-xs uppercase tracking-wider text-slate-500 font-semibold">Total Quotations</div>
-          <div className="font-display text-2xl font-bold mt-1">{inr(total)}</div>
-          <div className="text-xs text-slate-500 mt-1">{rows.length} proforma(s)</div>
-        </Card>
-      </div>
-
+      <ListBar list={list} placeholder="Search number, customer or item…" />
       <Card>
-        {rows.length === 0 ? <Empty label="No proforma invoices yet." /> : (
+        {list.found.length === 0 ? <Empty label={rows.length ? "Nothing matches. Clear the search or pick another status." : "No proforma invoices yet."} /> : (
           <table className="erp-stack w-full">
-            <thead><tr><Th>Date</Th><Th>Code</Th><Th>Customer</Th><Th>Total</Th><Th>Status</Th><Th></Th></tr></thead>
+            <thead><tr><SortTh list={list} by="date">Date</SortTh><SortTh list={list} by="code">Code</SortTh><SortTh list={list} by="customer">Customer</SortTh><SortTh list={list} by="total">Total</SortTh><Th>Status</Th><Th></Th></tr></thead>
             <tbody>
-              {rows.map(r => (
+              {list.page.map(r => (
                 <tr key={r.id} className="hover:bg-slate-50">
                   <Td>{fmtDate(r.date)}</Td>
                   <Td className="font-mono-tech text-xs">{r.code}</Td>
@@ -126,18 +128,14 @@ export default function ProformaInvoices() {
             </tbody>
           </table>
         )}
+        <ListFoot list={list} />
       </Card>
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="rounded-sm max-w-2xl max-h-[85vh] overflow-y-auto">
           <DialogHeader><DialogTitle className="font-display flex items-center gap-2"><FileText className="h-4 w-4 text-red-600" /> New Proforma Invoice</DialogTitle></DialogHeader>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <Field label="Customer *">
-              <Select value={form.customer_id || ""} onValueChange={v => setForm(p => ({ ...p, customer_id: v }))}>
-                <SelectTrigger className="rounded-sm"><SelectValue placeholder="Select customer" /></SelectTrigger>
-                <SelectContent>{customers.map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>
-              </Select>
-            </Field>
+            <PartyPicker label="Customer" required options={customers} valueId={form.customer_id} onPick={c => setForm(p => ({ ...p, customer_id: c?.id || "" }))} placeholder="Search customer by name, GSTIN or phone…" />
             <Field label="Date *"><Input type="date" value={form.date || ""} onChange={e => setForm(p => ({ ...p, date: e.target.value }))} className="rounded-sm" /></Field>
             <Field label="Valid Until"><Input type="date" value={form.valid_until || ""} onChange={e => setForm(p => ({ ...p, valid_until: e.target.value }))} className="rounded-sm" /></Field>
             <Field label="Place of Supply"><Input value={form.place_of_supply || ""} onChange={e => setForm(p => ({ ...p, place_of_supply: e.target.value }))} className="rounded-sm" placeholder="24-Gujarat" /></Field>

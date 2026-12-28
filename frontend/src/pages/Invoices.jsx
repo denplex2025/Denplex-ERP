@@ -13,10 +13,12 @@ import {
 } from "@/components/erp/TableFilters";
 import { useColumnWidths, ColResizeHandle } from "@/components/erp/ColumnResize";
 import FYFilter from "@/components/erp/FYFilter";
-import { currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
+import { useUrlSearch } from "@/lib/useUrlSearch";
+import { ALL_DATA, currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
 import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Download as DLIcon, Printer, FileSpreadsheet, MapPin, Truck } from "lucide-react";
 import { toast } from "sonner";
+import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
 
 const GODOWNS = ["All", "Vatva", "Santej"];
@@ -39,6 +41,7 @@ export default function Invoices() {
   const [parties, setParties] = useState([]);
   const [settled, setSettled] = useState({});
   const [company, setCompany] = useState({});
+  const { emailDoc, emailDialog } = useEmailDialog();
   const [loading, setLoading] = useState(true);
   // Default to the current Financial Year (not all-time since 2023) — Vyapar-imported history
   // otherwise dominates the totals. Users can still pick a different FY, "All Data", or edit the
@@ -48,6 +51,8 @@ export default function Invoices() {
   const [dateTo, setDateTo] = useState(currentFYRange().to);
   const [godown, setGodown] = useState("All");
   const [search, setSearch] = useState("");
+  // A record opened from the top search can be from any year.
+  useUrlSearch(({ q }) => { setSearch(q); setFilters(EMPTY_FILTERS); setFy(ALL_DATA); setDateFrom(""); setDateTo(""); });
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -140,27 +145,7 @@ export default function Invoices() {
   };
   // The "WhatsApp via Twilio" button that used to sit here is gone: /whatsapp/send lost its
   // provider when Twilio was dropped, so it failed on every press.
-  const emailDoc = async (row) => {
-    const p = partyOf(row);
-    if (!p) { toast.error(`"${row.customer_name || "This customer"}" isn't in the Customer list yet — add them first`); return; }
-    if (!p.email) { toast.error(`No email on file for ${p.name}`); return; }
-    try {
-      const r = await api.get(`/invoices/${row.id}/pdf`, { responseType: "blob" });
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const b64 = String(reader.result).split(",")[1];
-        try {
-          const res = await api.post("/email/send", {
-            to: [p.email], subject: `Sale Invoice ${row.code}`,
-            html: `<p>Hi ${p.name},</p><p>Please find Sale Invoice <strong>${row.code}</strong> attached. Total: ₹${row.total}.</p><p>— Denplex Engineering Company</p>`,
-            attachment_base64: b64, attachment_filename: `${row.code}.pdf`,
-          });
-          toast.success(`Sent to ${p.email} from ${res.data?.from || "your mailbox"}`);
-        } catch (e) { toast.error(e?.response?.data?.detail || "Email failed. Open Settings → Email Accounts."); }
-      };
-      reader.readAsDataURL(r.data);
-    } catch { toast.error("PDF failed"); }
-  };
+  const emailRow = (row) => emailDoc({ party: partyOf(row), partyLabel: "Customer", partyName: row.customer_name, docLabel: "Sale Invoice", row, pdf: `/invoices/${row.id}/pdf`, companyName: company.company_name });
 
   const exportExcel = async () => {
     try {
@@ -233,7 +218,7 @@ export default function Invoices() {
           <Empty label="No transactions found." />
         ) : (
           <div className="overflow-x-auto">
-            <table style={{ tableLayout: "fixed", width: "100%" }}>
+            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%" }}>
               <colgroup>
                 {Object.entries(colWidths).map(([k, w]) => <col key={k} style={{ width: w }} />)}
                 <col style={{ width: 260 }} />
@@ -298,7 +283,7 @@ export default function Invoices() {
                       <Td className="text-right whitespace-nowrap">
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => previewPdf(row)} title="Preview PDF"><Eye className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => downloadPdf(row)} title="Download PDF"><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailRow(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => navigate(`/app/invoices/${row.id}/edit`)} title="Edit"><Edit className="h-4 w-4" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => navigate(`/app/invoices/${row.id}/eway`)} title={row.eway_bill_no ? `E-way bill ${row.eway_bill_no}` : row.eway_filing ? "E-way bill: look it up" : "E-way bill"} data-testid="inv-eway"><Truck className={`h-4 w-4 ${row.eway_filing ? "text-red-600" : row.eway_bill_no ? "text-emerald-600" : "text-slate-500"}`} /></Button>
@@ -320,7 +305,7 @@ export default function Invoices() {
               <span>{previewRow?.code} — PDF preview</span>
               <span className="flex gap-2">
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && downloadPdf(previewRow)}><DLIcon className="h-4 w-4 mr-1" /> Download</Button>
-                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailDoc(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
+                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailRow(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
               </span>
             </DialogTitle>
           </DialogHeader>
@@ -331,6 +316,7 @@ export default function Invoices() {
           </div>
         </DialogContent>
       </Dialog>
+      {emailDialog}
     </div>
   );
 }

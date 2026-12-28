@@ -10,6 +10,7 @@ import { PageHeader, Card, Th, Td, Empty, fmtDate, inr } from "@/components/erp/
 import { StatusBadge } from "@/components/erp/CrudPage";
 import { Plus, Trash2, Edit } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 export default function HR() {
   const [tab, setTab] = useState("emp");
@@ -19,7 +20,7 @@ export default function HR() {
   const [editing, setEditing] = useState(null);
   const [empForm, setEmpForm] = useState({ department: "production", status: "active" });
   const [attOpen, setAttOpen] = useState(false);
-  const [attForm, setAttForm] = useState({ status: "present", hours: 8, date: new Date().toISOString().slice(0,10) });
+  const [attForm, setAttForm] = useState({ status: "present", hours: 8, date: todayISO() });
 
   const load = async () => {
     const [a, b] = await Promise.all([api.get("/employees"), api.get("/attendance")]);
@@ -39,7 +40,7 @@ export default function HR() {
   const saveAtt = async () => {
     try {
       await api.post("/attendance", { ...attForm, hours: Number(attForm.hours)||0 });
-      toast.success("Marked"); setAttOpen(false); setAttForm({ status: "present", hours: 8, date: new Date().toISOString().slice(0,10) }); load();
+      toast.success("Marked"); setAttOpen(false); setAttForm({ status: "present", hours: 8, date: todayISO() }); load();
     } catch (e) { toast.error("Failed"); }
   };
   const delAtt = async (r) => { if (!window.confirm("Delete?")) return; await api.delete(`/attendance/${r.id}`); load(); };

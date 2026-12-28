@@ -8,6 +8,7 @@ import FYFilter from "@/components/erp/FYFilter";
 import { ALL_DATA, currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
 import { FileText, Search, FileDown, FileSpreadsheet, FileType } from "lucide-react";
 import { toast } from "sonner";
+import { useUrlSearch } from "@/lib/useUrlSearch";
 
 export default function PartyStatement() {
   const [customers, setCustomers] = useState([]);
@@ -29,6 +30,8 @@ export default function PartyStatement() {
     api.get("/customers").then(r => setCustomers(r.data || [])).catch(()=>{});
     api.get("/suppliers").then(r => setSuppliers(r.data || [])).catch(()=>{});
   }, []);
+
+  useUrlSearch(({ party }) => { if (party) { setPartyId(party); load(party); } });
 
   const load = async (id, from = dateFrom, to = dateTo) => {
     if (!id) return;

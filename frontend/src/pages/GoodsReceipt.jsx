@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { PageHeader, Card, Th, Td, Empty, inr, fmtDate } from "@/components/erp/Primitives";
 import { Plus, Trash2, Eye, PackageCheck, ArrowRightLeft } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 const QUALITY_STYLE = {
   accepted: "bg-emerald-50 text-emerald-700 border-emerald-200",
@@ -41,7 +42,7 @@ export default function GoodsReceipt() {
   const [selectedPoId, setSelectedPoId] = useState("");
   const [poDetail, setPoDetail] = useState(null);
   const [poLoading, setPoLoading] = useState(false);
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(todayISO());
   const [notes, setNotes] = useState("");
   const [lines, setLines] = useState([]);
   const [saving, setSaving] = useState(false);
@@ -70,7 +71,7 @@ export default function GoodsReceipt() {
 
   const openCreate = () => {
     setSelectedPoId(""); setPoDetail(null); setLines([]);
-    setDate(new Date().toISOString().slice(0, 10)); setNotes("");
+    setDate(todayISO()); setNotes("");
     setOpen(true);
   };
 

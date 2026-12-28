@@ -391,7 +391,7 @@ function PartySheet({ p, txns, money, onClose, onOpenTxn }) {
       footer={p && (
         <div className="grid grid-cols-2 gap-2">
           <button
-            onClick={() => { onClose(); nav("/app/statements"); }}
+            onClick={() => { onClose(); nav(`/app/statements?party=${encodeURIComponent(p.id)}`); }}
             className="flex items-center justify-center gap-1.5 rounded-lg bg-[#171717] text-white py-2.5 text-sm font-semibold active:opacity-80"
           >
             <FileText className="h-4 w-4" /> Statement

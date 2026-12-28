@@ -13,6 +13,8 @@ import QRView from "@/components/erp/QRView";
 import MaterialStates from "@/components/erp/MaterialStates";
 import { ItemLedgerPanel } from "@/components/erp/ItemLedgerPanel";
 import { toast } from "sonner";
+import { useUrlSearch } from "@/lib/useUrlSearch";
+import { matchesSearch } from "@/lib/listTools";
 
 export default function Inventory() {
   const [tab, setTab] = useState("items");
@@ -36,6 +38,8 @@ export default function Inventory() {
   const [scanLoading, setScanLoading] = useState(false);
   const [scanResult, setScanResult] = useState(null);
   const [itemSearch, setItemSearch] = useState("");
+  const [lowOnly, setLowOnly] = useState(false);
+  useUrlSearch(({ q, show }) => { setItemSearch(q); setLowOnly(show === "low"); setLocFilter("All"); });
   const [selectedItemId, setSelectedItemId] = useState(null);
   const [itemRefresh, setItemRefresh] = useState(0);
 
@@ -84,8 +88,9 @@ export default function Inventory() {
   };
   const locTotal = (loc) => items.reduce((s, it) => s + Number((it.qty_by_location || {})[loc] || 0), 0);
   const visibleItems = locFilter === "All" ? items : items.filter(it => Number((it.qty_by_location || {})[locFilter] || 0) !== 0);
-  const q = itemSearch.trim().toLowerCase();
-  const searchedItems = q ? visibleItems.filter(it => (it.name || "").toLowerCase().includes(q) || (it.sku || "").toLowerCase().includes(q)) : visibleItems;
+  const isLow = (it) => Number(it.reorder_level) > 0 && Number(it.qty_on_hand) <= Number(it.reorder_level);   // same rule as the dashboard
+  const lowCount = visibleItems.filter(isLow).length;
+  const searchedItems = visibleItems.filter(it => (!lowOnly || isLow(it)) && matchesSearch(`${it.name} ${it.sku} ${it.hsn || ""}`, itemSearch));
 
   const setF = (k, v) => setForm(p => ({ ...p, [k]: v }));
   const openEdit = (it) => { setEditing(it); setForm(it); setOpen(true); };
@@ -207,6 +212,10 @@ export default function Inventory() {
                     data-testid="items-search"
                   />
                 </div>
+                <label className="mt-2 flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                  <input type="checkbox" checked={lowOnly} onChange={(e) => setLowOnly(e.target.checked)} data-testid="items-low" />
+                  Low stock only <span className="text-slate-500 tabular-nums">({lowCount})</span>
+                </label>
               </div>
               <div className="max-h-[70vh] overflow-y-auto">
                 {searchedItems.length === 0 ? (
@@ -224,7 +233,7 @@ export default function Inventory() {
                           <div className="text-sm font-medium text-slate-900 truncate">{it.name}</div>
                           <div className="text-xs text-slate-500 font-mono-tech truncate">{it.sku}</div>
                         </div>
-                        <span className={`font-mono-tech text-xs shrink-0 ${it.qty_on_hand <= it.reorder_level ? "text-red-700 font-semibold" : "text-slate-600"}`}>{it.qty_on_hand} {it.uom}</span>
+                        <span className={`font-mono-tech text-xs shrink-0 ${isLow(it) ? "text-red-700 font-semibold" : "text-slate-600"}`}>{it.qty_on_hand} {it.uom}</span>
                       </div>
                     </div>
                   ))

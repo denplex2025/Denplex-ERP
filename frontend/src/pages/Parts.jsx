@@ -13,6 +13,7 @@ import ExportMenu from "@/components/erp/ExportMenu";
 import QRView from "@/components/erp/QRView";
 import { Plus, FileText, Download, History, Search, Cog, Layers, Trash2, AlertTriangle, QrCode } from "lucide-react";
 import { toast } from "sonner";
+import { useUrlSearch } from "@/lib/useUrlSearch";
 
 const PROCESS_OPTIONS = ["Turning", "Milling", "Grinding", "Drilling", "Tapping", "Boring", "Heat Treatment", "Plating", "Wire EDM", "Surface Treatment", "Assembly", "Welding", "Other"];
 
@@ -37,14 +38,15 @@ export default function Parts() {
   const [newRev, setNewRev] = useState({ revision: "", change_reason: "", customer_revision: "", customer_change_ref: "" });
   const [form, setForm] = useState({ process: [], tools_required: [], is_active: true, sourcing: "manufactured" });
 
-  const load = async () => {
+  const load = async (find = search) => {
     try {
-      const params = search ? `?search=${encodeURIComponent(search)}` : "";
+      const params = find ? `?search=${encodeURIComponent(find)}` : "";
       const r = await api.get(`/parts${params}`); setRows(r.data || []);
       const c = await api.get("/customers"); setCustomers(c.data || []);
     } catch (e) { toast.error("Failed to load parts"); }
   };
   useEffect(() => { load(); }, []);
+  useUrlSearch(({ q }) => { setSearch(q); load(q); });
 
   const openNew = () => {
     setEditingId(null);
@@ -68,8 +70,10 @@ export default function Parts() {
   const save = async () => {
     try {
       const cust = customers.find(c => c.id === form.customer_id);
+      const { tools_text, ...rest } = form;   // split only on save: splitting while typing ate every comma
       const payload = {
-        ...form,
+        ...rest,
+        tools_required: tools_text === undefined ? form.tools_required || [] : tools_text.split(",").map(s => s.trim()).filter(Boolean),
         customer_name: cust?.name || form.customer_name || "",
         cycle_time_minutes: Number(form.cycle_time_minutes || 0),
         weight_kg: Number(form.weight_kg || 0),
@@ -161,7 +165,7 @@ export default function Parts() {
             placeholder="Search by part number, customer part number, or name…"
             className="rounded-sm border-0 focus-visible:ring-0"
           />
-          <Button variant="outline" size="sm" className="rounded-sm" onClick={load}>Search</Button>
+          <Button variant="outline" size="sm" className="rounded-sm" onClick={() => load()}>Search</Button>
         </div>
       </Card>
 
@@ -260,7 +264,7 @@ export default function Parts() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2">
             <Field label="Inspection Plan"><Textarea rows={3} value={form.inspection_plan || ""} onChange={e => setForm(p => ({ ...p, inspection_plan: e.target.value }))} className="rounded-sm" placeholder="Critical dimensions, gauges, tolerances…" /></Field>
             <Field label="Tools Required (comma-separated)">
-              <Textarea rows={3} value={(form.tools_required || []).join(", ")} onChange={e => setForm(p => ({ ...p, tools_required: e.target.value.split(",").map(s => s.trim()).filter(Boolean) }))} className="rounded-sm" placeholder="CNMG 120408, Snap gauge G1, Fixture FX-08…" />
+              <Textarea rows={3} value={form.tools_text ?? (form.tools_required || []).join(", ")} onChange={e => setForm(p => ({ ...p, tools_text: e.target.value }))} className="rounded-sm" placeholder="CNMG 120408, Snap gauge G1, Fixture FX-08…" />
             </Field>
           </div>
 

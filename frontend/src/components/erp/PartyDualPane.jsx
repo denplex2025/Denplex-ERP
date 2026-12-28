@@ -10,20 +10,13 @@ import { PageHeader, Card, Empty } from "@/components/erp/Primitives";
 import { PartyLedgerPanel } from "@/components/erp/PartyLedgerSheet";
 import { Plus, Edit, Trash2, Search } from "lucide-react";
 import { toast } from "sonner";
+import { useUrlSearch } from "@/lib/useUrlSearch";
 
 function FieldEditor({ field, value, onChange }) {
   const id = `f-${field.name}`;
   const common = { id, value: value ?? "", onChange: (e) => onChange(field.name, e.target.value), className: "rounded-sm border-slate-300" };
   if (field.type === "select") {
-    // Stacked layout (phone/tablet, incl. Koshix portrait): bring the picked party into view.
-  const pick = (id) => {
-    setSelectedId(id);
-    if (!window.matchMedia("(min-width: 1024px)").matches) {
-      setTimeout(() => document.querySelector('[data-testid="party-detail-pane"]')?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
-    }
-  };
-
-  return (
+    return (
       <Select value={value ?? ""} onValueChange={(v) => onChange(field.name, v)}>
         <SelectTrigger className="rounded-sm border-slate-300"><SelectValue placeholder={field.label} /></SelectTrigger>
         <SelectContent>
@@ -58,6 +51,15 @@ export function PartyDualPane({ testid, overline, title, subtitle, endpoint, kin
   };
 
   useEffect(() => { load(); }, []);
+
+  // Stacked layout (phone/tablet, incl. Koshix portrait): bring the picked party into view.
+  const pick = (id) => {
+    setSelectedId(id);
+    if (!window.matchMedia("(min-width: 1024px)").matches) {
+      setTimeout(() => document.querySelector('[data-testid="party-detail-pane"]')?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+    }
+  };
+  useUrlSearch(({ q, party }) => { setSearch(q); if (party) pick(party); });
 
   const openCreate = () => { setEditing(null); setForm(defaults); setOpen(true); };
   const openEdit = (row) => { setEditing(row); setForm({ ...defaults, ...row }); setOpen(true); };

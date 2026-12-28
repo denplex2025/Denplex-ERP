@@ -23,7 +23,7 @@ export default function JobCards() {
     { key: "operation", label: "Operation" },
     { key: "machine", label: "Machine" },
     { key: "operator", label: "Operator" },
-    { key: "progress", label: "Progress", render: (r) => `${r.qty_done || 0} / ${r.qty_planned || 0}` },
+    { key: "progress", label: "Progress", sort: (r) => (Number(r.qty_done) || 0) / (Number(r.qty_planned) || 1), render: (r) => `${r.qty_done || 0} / ${r.qty_planned || 0}` },
     { key: "status", label: "Status", render: (r) => <StatusBadge status={r.status} /> },
   ];
 
@@ -37,6 +37,7 @@ export default function JobCards() {
       fields={fields}
       columns={cols}
       defaults={{ status: "pending" }}
+      list={{ date: (r) => r.created_at }}
     />
   );
 }

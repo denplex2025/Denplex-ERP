@@ -9,6 +9,7 @@ import {
 import { toast } from "sonner";
 import FYFilter from "@/components/erp/FYFilter";
 import { currentFYLabel, ALL_DATA } from "@/lib/fiscalYear";
+import { todayISO } from "@/lib/dates";
 
 const fmtMonth = (m) => {
   if (!m) return m;
@@ -56,7 +57,7 @@ export default function SpendAnalytics() {
           <span className="text-xs uppercase tracking-wider text-slate-500 font-semibold">Range:</span>
           <FYFilter value={fy} onChange={({ value, from, to }) => {
             setFy(value);
-            if (value === ALL_DATA) { setDateFrom("2000-04-01"); setDateTo(new Date().toISOString().slice(0, 10)); }
+            if (value === ALL_DATA) { setDateFrom("2000-04-01"); setDateTo(todayISO()); }
             else { setDateFrom(from || ""); setDateTo(to || ""); }
           }} />
           <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="rounded-sm h-8 w-36 text-xs" />

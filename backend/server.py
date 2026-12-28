@@ -387,6 +387,7 @@ MODULE_PATHS = [
     ("/api/reports/balance-sheet", "accounts"),
     ("/api/reports/gst", "accounts"),
     ("/api/reports/overdue", "accounts"),
+    ("/api/payment-reminders", "accounts"),
     # production
     ("/api/part-library", "production"),
     ("/api/fixture", "production"),
@@ -838,7 +839,8 @@ class Lead(BaseModel):
     email: Optional[str] = ""
     source: Optional[str] = "manual"  # manual, b2b, website
     requirement: Optional[str] = ""
-    status: Literal["new", "contacted", "qualified", "converted", "lost"] = "new"
+    # to_check: set by the mailbox reader for a mail that may or may not be an enquiry
+    status: Literal["new", "to_check", "contacted", "qualified", "converted", "lost"] = "new"
     notes: Optional[str] = ""
     # Filled for enquiries pulled from IndiaMART / TradeIndia (marketplace_leads.py); editable too.
     product: Optional[str] = None
@@ -2711,6 +2713,22 @@ def serialize(d: Dict[str, Any]) -> Dict[str, Any]:
     d.pop("_id", None)
     return d
 
+def ist_today():
+    """Today in India. The server's own clock is UTC, which is still yesterday until 5:30 AM."""
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+
+def is_low_stock(item) -> bool:
+    """At or below its reorder level. An item with no reorder level set is never 'low'."""
+    level = float(item.get("reorder_level") or 0)
+    return level > 0 and float(item.get("qty_on_hand") or 0) <= level
+
+async def _delete_to_bin(coll: str, label: str, did: str, user):
+    """Delete one record, keeping a copy in the Recycle Bin. Returns the record, or None."""
+    doc = await db[coll].find_one({"id": did}, {"_id": 0})
+    await _recycle(coll, label, doc, user)
+    await db[coll].delete_one({"id": did})
+    return doc
+
 async def list_collection(coll, query: Dict = None, sort_key: str = "created_at", limit: int = 5000):
     cursor = coll.find(query or {}, {"_id": 0}).sort(sort_key, -1)
     return await cursor.to_list(limit)
@@ -2762,6 +2780,7 @@ async def restore_recycled(rid: str, user=Depends(require_roles("admin", "manage
         raise HTTPException(400, "A live record with this id already exists")
     entries_backup = doc.pop("_entries_backup", None)
     await db[coll].insert_one(doc)
+    await _refresh_paid_from(coll, doc)   # a payment coming back settles its invoices again
     if entries_backup:   # registers carry their rows along with the template
         clean = [{k: v for k, v in e.items() if k != "_id"} for e in entries_backup]
         if clean:
@@ -2807,7 +2826,7 @@ async def update_lead(lid: str, l: Lead, user=Depends(require_roles("admin", "ma
 
 @api.delete("/leads/{lid}")
 async def del_lead(lid: str, user=Depends(require_roles("admin", "manager", "sales"))):
-    await db.leads.delete_one({"id": lid})
+    await _delete_to_bin("leads", "Lead", lid, user)
     return {"ok": True}
 
 # ---------------- Suppliers ----------------
@@ -5441,7 +5460,7 @@ async def update_bom(bid: str, b: BOM, user=Depends(require_roles("admin", "mana
 
 @api.delete("/bom/{bid}")
 async def del_bom(bid: str, user=Depends(require_roles("admin", "manager", "production", "design"))):
-    await db.boms.delete_one({"id": bid})
+    await _delete_to_bin("boms", "BOM", bid, user)
     return {"ok": True}
 
 # ---------------- Work Orders ----------------
@@ -5494,9 +5513,13 @@ async def _wo_status_hook(wid, prev, data, user):
 @api.put("/work-orders/{wid}")
 async def update_wo(wid: str, w: WorkOrder, user=Depends(require_roles("admin", "manager", "production"))):
     prev = await db.work_orders.find_one({"id": wid}, {"_id": 0})
-    data = w.model_dump(); data.pop("id", None); data.pop("created_at", None)
+    # exclude_unset: only what the screen sent. The form has no BOM, start date, PO or progress, and
+    # writing their defaults back blanked them on every edit.
+    data = w.model_dump(exclude_unset=True); data.pop("id", None); data.pop("created_at", None)
+    if not data.get("code"):
+        data.pop("code", None)
     await db.work_orders.update_one({"id": wid}, {"$set": data})
-    await _wo_status_hook(wid, prev, data, user)
+    await _wo_status_hook(wid, prev, {**(prev or {}), **data}, user)
     return {"ok": True}
 
 @api.delete("/work-orders/{wid}")
@@ -5529,7 +5552,7 @@ async def update_jc(jid: str, j: JobCard, user=Depends(require_roles("admin", "m
 
 @api.delete("/job-cards/{jid}")
 async def del_jc(jid: str, user=Depends(require_roles("admin", "manager", "production"))):
-    await db.job_cards.delete_one({"id": jid})
+    await _delete_to_bin("job_cards", "Job Card", jid, user)
     return {"ok": True}
 
 # ---------------- Machines (master) ----------------
@@ -6289,7 +6312,7 @@ async def get_po(pid: str, user=Depends(get_current_user)):
 @api.put("/purchase-orders/{pid}")
 async def update_po(pid: str, p: PurchaseOrder, user=Depends(require_roles("admin", "manager", "accountant"))):
     data = p.model_dump(); data.pop("id", None); data.pop("created_at", None)
-    t = compute_totals(data["lines"], 0, data.get("extra_charges")); data.update(t)
+    t = compute_totals(data["lines"], data.get("round_off", 0), data.get("extra_charges")); data.update(t)
     await db.purchase_orders.update_one({"id": pid}, {"$set": data})
     return {"ok": True}
 
@@ -8118,7 +8141,7 @@ async def list_qc(user=Depends(get_current_user)):
 
 @api.delete("/qc-reports/{qid}")
 async def del_qc(qid: str, user=Depends(require_roles("admin", "manager", "qc"))):
-    await db.qc_reports.delete_one({"id": qid})
+    await _delete_to_bin("qc_reports", "QC Report", qid, user)
     return {"ok": True}
 
 # ---------------- Documents ----------------
@@ -8193,7 +8216,7 @@ async def dashboard_stats(user=Depends(get_current_user)):
         db.customers.count_documents({"customer_type": "repeat"}),
         db.work_orders.find({}, {"_id": 0}).sort("created_at", -1).to_list(8),
     )
-    low_stock = [i for i in items if i.get("qty_on_hand", 0) <= i.get("reorder_level", 0)]
+    low_stock = [i for i in items if is_low_stock(i)]
     revenue = float(rev_doc[0]["total"]) if rev_doc else 0.0
     return {
         "open_wo": open_wo,
@@ -8290,7 +8313,7 @@ async def upd_emp(eid: str, e: Employee, user=Depends(require_roles("admin", "ma
 
 @api.delete("/employees/{eid}")
 async def del_emp(eid: str, user=Depends(require_roles("admin"))):
-    await db.employees.delete_one({"id": eid})
+    await _delete_to_bin("employees", "Employee", eid, user)
     return {"ok": True}
 
 @api.post("/attendance")
@@ -19459,13 +19482,15 @@ async def list_payments_in(user=Depends(get_current_user)):
 async def update_payment_in(pid: str, p: PaymentIn, user=Depends(require_roles("admin", "accountant"))):
     data = p.model_dump(); data.pop("id", None); data.pop("created_at", None)
     _recalc_payment_status(data)
+    prev = await db.payments_in.find_one({"id": pid}, {"_id": 0})
     await db.payments_in.update_one({"id": pid}, {"$set": data})
-    await _refresh_invoice_paid_status([a.get("document_id") for a in (data.get("allocations") or []) if a.get("document_type") == "invoice"])
+    await _refresh_paid_from("payments_in", prev, data)   # invoices it used to settle, and those it settles now
     return {"ok": True}
 
 @api.delete("/payments-in/{pid}")
 async def del_payment_in(pid: str, user=Depends(require_roles("admin", "accountant"))):
-    await db.payments_in.delete_one({"id": pid})
+    doc = await _delete_to_bin("payments_in", "Payment-In", pid, user)
+    await _refresh_paid_from("payments_in", doc)          # the invoices it settled are open again
     return {"ok": True}
 
 async def _settled_per_bill(bill_ids=None):
@@ -19493,6 +19518,16 @@ async def _refresh_bill_paid_status(bill_ids):
         else:
             await db.vendor_bills.update_one({"id": bid, "status": "paid"}, {"$set": {"status": "unpaid"}})
 
+async def _refresh_paid_from(coll: str, *payments):
+    """Set paid / unpaid again on every invoice or bill these payment records point to."""
+    kind = {"payments_in": "invoice", "payments_out": "vendor_bill"}.get(coll)
+    ids = list({a.get("document_id") for p in payments for a in ((p or {}).get("allocations") or [])
+                if a.get("document_type") == kind}) if kind else []
+    if kind == "invoice":
+        await _refresh_invoice_paid_status(ids)
+    elif kind == "vendor_bill":
+        await _refresh_bill_paid_status(ids)
+
 @api.get("/payments-out/open-bills/{party_id}")
 async def open_bills_for_party(party_id: str, user=Depends(get_current_user)):
     """A supplier's purchase bills with a remaining balance — for allocating a payment (with optional TDS adjustment)."""
@@ -19515,7 +19550,7 @@ async def create_payment_out(p: PaymentOut, user=Depends(require_roles("admin", 
     await db.payments_out.insert_one(doc)
     await _refresh_bill_paid_status([a.get("document_id") for a in (doc.get("allocations") or []) if a.get("document_type") == "vendor_bill"])
     await write_audit(user.get("name", ""), "payment_out_created", "payment_out", doc["id"], {"amount": doc["amount"], "party": doc["party_name"]})
-    return doc
+    return serialize(doc)   # insert_one adds a database id that cannot be sent back: the save worked but the screen said it failed
 
 @api.get("/payments-out")
 async def list_payments_out(user=Depends(get_current_user)):
@@ -19525,13 +19560,15 @@ async def list_payments_out(user=Depends(get_current_user)):
 async def update_payment_out(pid: str, p: PaymentOut, user=Depends(require_roles("admin", "accountant"))):
     data = p.model_dump(); data.pop("id", None); data.pop("created_at", None)
     _recalc_payment_status(data)
+    prev = await db.payments_out.find_one({"id": pid}, {"_id": 0})
     await db.payments_out.update_one({"id": pid}, {"$set": data})
-    await _refresh_bill_paid_status([a.get("document_id") for a in (data.get("allocations") or []) if a.get("document_type") == "vendor_bill"])
+    await _refresh_paid_from("payments_out", prev, data)
     return {"ok": True}
 
 @api.delete("/payments-out/{pid}")
 async def del_payment_out(pid: str, user=Depends(require_roles("admin", "accountant"))):
-    await db.payments_out.delete_one({"id": pid})
+    doc = await _delete_to_bin("payments_out", "Payment-Out", pid, user)
+    await _refresh_paid_from("payments_out", doc)
     return {"ok": True}
 
 # Expense categories
@@ -19541,7 +19578,7 @@ async def create_expense_category(c: ExpenseCategory, user=Depends(require_roles
     if await db.expense_categories.find_one({"name": doc["name"]}):
         raise HTTPException(400, "Category already exists")
     await db.expense_categories.insert_one(doc)
-    return doc
+    return serialize(doc)
 
 @api.get("/expense-categories")
 async def list_expense_categories(user=Depends(get_current_user)):
@@ -19677,39 +19714,58 @@ async def dashboard_receivable_payable(user=Depends(get_current_user)):
 
 @api.get("/reports/overdue")
 async def overdue_invoices(user=Depends(get_current_user)):
-    """Open invoices past their due date, with days overdue and outstanding amount — for payment follow-ups."""
-    today = datetime.utcnow().date()
-    invs = await db.invoices.find({"status": {"$ne": "paid"}}, {"_id": 0}).to_list(10000)
-    payments_in = await db.payments_in.find({}, {"_id": 0, "allocations": 1}).to_list(10000)
-    alloc: Dict[str, float] = {}
-    for p in payments_in:
-        for a in (p.get("allocations") or []):
-            if a.get("document_type") == "invoice":
-                alloc[a["document_id"]] = alloc.get(a["document_id"], 0) + float(a.get("amount") or 0) + float(a.get("tds_amount") or 0)
-    rows = []
-    total = 0.0
+    """Open invoices past their due date, with the customer's phone and email and the last reminder,
+    for payment follow-ups. Drafts are left out: the customer has not been sent them."""
+    today = ist_today()
+    invs, settled, customers, logs = await asyncio.gather(
+        db.invoices.find({"status": {"$nin": ["paid", "draft"]}}, {"_id": 0, "lines": 0}).to_list(10000),
+        _settled_per_invoice(),
+        db.customers.find({}, {"_id": 0, "id": 1, "name": 1, "phone": 1, "email": 1}).to_list(10000),
+        db.payment_reminders.find({}, {"_id": 0}).sort("created_at", 1).to_list(20000),
+    )
+    by_id = {c["id"]: c for c in customers if c.get("id")}
+    by_name = {str(c.get("name") or "").strip().lower(): c for c in customers}
+    last = {r["customer_key"]: r for r in logs}          # oldest first, so the newest one stays
+    rows, total = [], 0.0
     for inv in invs:
-        outstanding = float(inv.get("total", 0)) - alloc.get(inv.get("id", ""), 0)
-        if outstanding <= 0.01:
-            continue
-        due = str(inv.get("due_date", "") or "")[:10]
-        days = None
+        outstanding = float(inv.get("total") or 0) - settled.get(inv.get("id", ""), 0)
+        if inv.get("outstanding") is not None:           # Vyapar's own balance: never ask for more than either says
+            outstanding = min(outstanding, float(inv["outstanding"] or 0))
+        due = str(inv.get("due_date") or "")[:10]
         try:
-            if due:
-                days = (today - datetime.strptime(due, "%Y-%m-%d").date()).days
-        except Exception:
-            days = None
-        if days is None or days <= 0:
-            continue   # not overdue yet
+            days = (today - datetime.strptime(due, "%Y-%m-%d").date()).days
+        except ValueError:
+            continue
+        if outstanding <= 0.01 or days <= 0:
+            continue
+        name = inv.get("customer_name") or ""
+        cust = by_id.get(inv.get("customer_id")) or by_name.get(name.strip().lower()) or {}
+        key = cust.get("id") or name.strip().lower()
         rows.append({
-            "id": inv.get("id"), "code": inv.get("code"), "customer_name": inv.get("customer_name"),
-            "customer_id": inv.get("customer_id"), "total": round(float(inv.get("total", 0)), 2),
-            "outstanding": round(outstanding, 2), "due_date": due, "days_overdue": days,
-            "phone": inv.get("customer_phone", "") or inv.get("phone", ""),
+            "id": inv.get("id"), "code": inv.get("code"), "date": str(inv.get("date") or "")[:10],
+            "customer_name": cust.get("name") or name, "customer_id": cust.get("id") or "", "customer_key": key,
+            "total": round(float(inv.get("total") or 0), 2), "outstanding": round(outstanding, 2),
+            "due_date": due, "days_overdue": days,
+            "phone": cust.get("phone") or "", "email": cust.get("email") or "",
+            "last_reminder": {k: last[key].get(k) for k in ("created_at", "channel", "by")} if key in last else None,
         })
         total += outstanding
     rows.sort(key=lambda r: r["days_overdue"], reverse=True)
     return {"overdue": rows, "total_overdue": round(total, 2), "count": len(rows)}
+
+class PaymentReminderIn(BaseModel):
+    customer_key: str
+    customer_name: str = ""
+    channel: Literal["whatsapp", "email", "phone"]
+    invoices: List[str] = []
+    amount: float = 0
+
+@api.post("/payment-reminders")
+async def log_payment_reminder(p: PaymentReminderIn, user=Depends(require_roles("admin", "manager", "accountant", "sales"))):
+    """Note that a customer was reminded, so nobody chases the same customer twice. Sends nothing."""
+    doc = {"id": new_id(), **p.model_dump(), "by": user.get("name", ""), "created_at": now_iso()}
+    await db.payment_reminders.insert_one(doc)
+    return serialize(doc)
 
 # ---------------------------------------------------------------------------
 # AI Assistant (read-only) — answers questions from a live data snapshot.
@@ -20200,8 +20256,7 @@ async def dashboard_shopfloor(user=Depends(get_current_user)):
     """M.6 — factory-floor live picture. Workflow stage counts, delayed jobs,
     today dispatches, material shortages. Built from existing WO status data;
     will become more granular once M.5 operation routing lands."""
-    from datetime import date as _date
-    today_iso = _date.today().isoformat()
+    today_iso = ist_today().isoformat()
 
     active_wo = await db.work_orders.count_documents({"status": {"$in": ["planned", "in_progress", "qc"]}})
     qc_pending = await db.work_orders.count_documents({"status": "qc"})
@@ -20233,9 +20288,10 @@ async def dashboard_shopfloor(user=Depends(get_current_user)):
     dispatches_today = challans_today + invoices_today
 
     items = await db.items.find(
-        {}, {"_id": 0, "id": 1, "name": 1, "stock": 1, "reorder_level": 1, "uom": 1, "sku": 1, "code": 1}
+        {}, {"_id": 0, "id": 1, "name": 1, "qty_on_hand": 1, "reorder_level": 1, "uom": 1, "sku": 1}
     ).to_list(5000)
-    low_stock = [i for i in items if float(i.get("stock", 0) or 0) <= float(i.get("reorder_level", 0) or 0)]
+    low_stock = sorted((i for i in items if is_low_stock(i)),
+                       key=lambda i: float(i.get("qty_on_hand") or 0) / float(i["reorder_level"]))
 
     delayed_list = await db.work_orders.find(
         {"status": {"$nin": ["completed", "cancelled"]}, "due_date": {"$lt": today_iso, "$ne": ""}},
@@ -20426,7 +20482,7 @@ async def update_proforma(pid: str, p: ProformaInvoice, user=Depends(require_rol
 
 @api.delete("/proforma-invoices/{pid}")
 async def del_proforma(pid: str, user=Depends(require_roles("admin", "manager", "accountant", "ca", "sales"))):
-    await db.proforma_invoices.delete_one({"id": pid})
+    await _delete_to_bin("proforma_invoices", "Proforma Invoice", pid, user)
     return {"ok": True}
 
 @api.post("/proforma-invoices/{pid}/convert")
@@ -20585,9 +20641,9 @@ EXPORT_COLLECTIONS = {
     "delivery-challans": ("delivery_challans", ["code", "date", "customer_name", "total", "status"]),
     "customers": ("customers", ["code", "name", "gstin", "phone", "email", "address"]),
     "suppliers": ("suppliers", ["code", "name", "gstin", "phone", "email", "address"]),
-    "items": ("items", ["code", "name", "hsn", "rate", "stock", "reorder_level"]),
+    "items": ("items", ["sku", "name", "category", "hsn", "gst_rate", "uom", "qty_on_hand", "reorder_level", "unit_cost", "sale_price"]),
     "parts": ("parts", ["part_number", "customer_part_number", "name", "customer_name", "material", "sourcing", "current_revision", "cycle_time_minutes", "weight_kg", "is_active"]),
-    "bom": ("bom", ["code", "parent_part_number", "product_name", "bom_type", "revision", "is_active"]),
+    "bom": ("boms", ["code", "parent_part_number", "product_name", "bom_type", "revision", "is_active"]),
     "payments-in": ("payments_in", ["code", "date", "party_name", "amount", "payment_type", "status"]),
     "payments-out": ("payments_out", ["code", "date", "party_name", "amount", "payment_type", "status"]),
     "expenses": ("expenses", ["code", "date", "category_name", "party_name", "amount", "paid_amount", "status"]),
@@ -20664,9 +20720,14 @@ SEARCH_TARGETS = [
     ("suppliers", "Supplier", "/app/suppliers", ["name", "gstin", "phone", "email"], "name", "gstin"),
     ("invoices", "Invoice", "/app/invoices", ["code", "customer_name", "po_number"], "code", "customer_name"),
     ("quotations", "Quotation", "/app/quotations", ["code", "customer_name"], "code", "customer_name"),
-    ("work_orders", "Work Order", "/app/work-orders", ["code", "part_name", "part_number", "customer_name"], "code", "part_name"),
+    ("work_orders", "Work Order", "/app/work-orders", ["code", "product", "part_number", "customer_name"], "code", "product"),
     ("purchase_orders", "Purchase Order", "/app/purchase-orders", ["code", "supplier_name"], "code", "supplier_name"),
-    ("vendor_bills", "Purchase Bill", "/app/docs/vendor-bills", ["code", "supplier_name"], "code", "supplier_name"),
+    ("vendor_bills", "Purchase Bill", "/app/purchase-bills", ["code", "supplier_name"], "code", "supplier_name"),
+    ("sale_orders", "Sale Order", "/app/docs/sale-orders", ["code", "customer_name"], "code", "customer_name"),
+    ("delivery_challans", "Challan", "/app/docs/delivery-challans", ["code", "customer_name"], "code", "customer_name"),
+    ("proforma_invoices", "Proforma", "/app/proforma", ["code", "customer_name"], "code", "customer_name"),
+    ("job_cards", "Job Card", "/app/job-cards", ["code", "work_order_code", "operator", "machine"], "code", "operation"),
+    ("leads", "Lead", "/app/leads", ["name", "company", "phone", "product"], "name", "company"),
 ]
 
 @api.get("/search")

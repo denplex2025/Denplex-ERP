@@ -40,7 +40,12 @@ function GlobalSearch() {
     document.addEventListener("mousedown", h);
     return () => document.removeEventListener("mousedown", h);
   }, []);
-  const go = (r) => { setOpen(false); setQ(""); setResults([]); nav(r.route); };
+  // Land on the record itself: a party opens its ledger, any other list opens showing just that record.
+  const go = (r) => {
+    setOpen(false); setQ(""); setResults([]);
+    const party = r.type === "Customer" || r.type === "Supplier";
+    nav(`${r.route}?${party ? "party" : "q"}=${encodeURIComponent(party ? r.id : r.label)}`);
+  };
   return (
     <div ref={boxRef} className="relative w-full max-w-md">
       <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -48,7 +53,7 @@ function GlobalSearch() {
         value={q}
         onChange={(e) => setQ(e.target.value)}
         onFocus={() => results.length && setOpen(true)}
-        placeholder="Search parts, items, customers, invoices…"
+        placeholder="Search anything: customer, invoice, WO, lead…"
         className="w-full h-9 pl-9 pr-3 rounded-sm border border-slate-200 bg-slate-50 text-sm focus:bg-white focus:border-red-300 focus:outline-none"
       />
       {open && q.trim().length >= 2 && (

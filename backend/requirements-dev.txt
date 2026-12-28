@@ -1,0 +1,3 @@
+# Only for running the tests, never on the server: pip install -r requirements-dev.txt
+pytest
+mongomock_motor

@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { PageHeader, Card, Th, Td, Empty, fmtDate, inr } from "@/components/erp/Primitives";
 import ExportMenu from "@/components/erp/ExportMenu";
 import AttachmentsPopover from "@/components/erp/AttachmentsPopover";
+import { PartyPicker } from "@/components/erp/DocumentForm";
 import {
   TEXT_CATEGORIES, DATE_CATEGORIES, NUM_CATEGORIES,
   matchesText, matchesDate, matchesNum,
@@ -18,14 +19,15 @@ import {
 import { useColumnWidths, ColResizeHandle } from "@/components/erp/ColumnResize";
 import FYFilter from "@/components/erp/FYFilter";
 import { currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
-import { Plus, ArrowDownToLine, Search, Printer } from "lucide-react";
+import { Plus, ArrowDownToLine, Search, Printer, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 const PAYMENT_TYPES = ["Cash", "Bank Transfer", "UPI", "Cheque", "Card", "Other"];
 const STATUSES = ["Unused", "Partially Used", "Used"];
 const n = (v) => Number(v || 0);
 
-const DEFAULT_COL_WIDTHS = { date: 110, code: 120, party: 220, amount: 120, receivedVia: 170, status: 130, attach: 60 };
+const DEFAULT_COL_WIDTHS = { date: 110, code: 120, party: 220, amount: 120, receivedVia: 170, status: 130, attach: 90 };
 const EMPTY_FILTERS = {
   code: { category: "contains", value: "" },
   party: { category: "contains", value: "" },
@@ -39,7 +41,7 @@ export default function PaymentIn() {
   const [rows, setRows] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ payment_type: "Cash", date: new Date().toISOString().slice(0, 10) });
+  const [form, setForm] = useState({ payment_type: "Cash", date: todayISO() });
   const [openInvoices, setOpenInvoices] = useState([]);
   const [allocs, setAllocs] = useState({});   // invoiceId -> { amount, tds }
   const [advance, setAdvance] = useState("");
@@ -52,7 +54,7 @@ export default function PaymentIn() {
   const [dateTo, setDateTo] = useState(currentFYRange().to);
   const [search, setSearch] = useState("");
   const [filters, setFilters] = useState(EMPTY_FILTERS);
-  const [colWidths, startResize] = useColumnWidths("colw:payments-in", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:payments-in:2", DEFAULT_COL_WIDTHS);
 
   const load = async () => {
     try {
@@ -65,6 +67,7 @@ export default function PaymentIn() {
   const pickParty = async (party_id) => {
     setForm(p => ({ ...p, party_id }));
     setAllocs({}); setOpenInvoices([]); setAdvance("");
+    if (!party_id) return;
     try { const r = await api.get(`/payments-in/open-invoices/${party_id}`); setOpenInvoices(r.data || []); }
     catch (e) { /* party may have no invoices */ }
   };
@@ -76,7 +79,7 @@ export default function PaymentIn() {
   const allocTds = Object.values(allocs).reduce((s, a) => s + n(a.tds), 0);
   const totalReceived = allocAmount + n(advance);
 
-  const resetForm = () => { setForm({ payment_type: "Cash", date: new Date().toISOString().slice(0, 10) }); setAllocs({}); setOpenInvoices([]); setAdvance(""); };
+  const resetForm = () => { setForm({ payment_type: "Cash", date: todayISO() }); setAllocs({}); setOpenInvoices([]); setAdvance(""); };
 
   const save = async () => {
     const cust = customers.find(c => c.id === form.party_id);
@@ -84,7 +87,7 @@ export default function PaymentIn() {
     const allocations = openInvoices
       .filter(inv => n(allocs[inv.id]?.amount) > 0 || n(allocs[inv.id]?.tds) > 0)
       .map(inv => ({ document_id: inv.id, document_code: inv.code, document_type: "invoice", amount: n(allocs[inv.id]?.amount), tds_amount: n(allocs[inv.id]?.tds) }));
-    const amount = allocations.length ? totalReceived : n(form.amount);
+    const amount = totalReceived;   // what is set against each invoice, plus any advance
     if (!amount && !allocTds) { toast.error("Enter an amount or allocate to an invoice"); return; }
     // guard: don't let a row's amount+tds exceed its outstanding
     for (const inv of openInvoices) {
@@ -97,6 +100,13 @@ export default function PaymentIn() {
       toast.success("Payment received");
       setOpen(false); resetForm(); load();
     } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
+  };
+
+  const del = async (r) => {
+    const codes = (r.allocations || []).map((a) => a.document_code).filter(Boolean).join(", ");
+    if (!window.confirm(`Delete ${r.code} (${inr(r.amount)}, ${r.party_name})?${codes ? ` It will be taken off ${codes}.` : ""} You can restore it from the Recycle Bin.`)) return;
+    try { await api.delete(`/payments-in/${r.id}`); toast.success(`${r.code} moved to the Recycle Bin`); load(); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Could not delete"); }
   };
 
   // Date-range slice first (drives the summary cards + is independent of the free-text/column
@@ -182,7 +192,7 @@ export default function PaymentIn() {
       <Card>
         {filteredRows.length === 0 ? <Empty label={rows.length === 0 ? "No payments received yet." : "No payments match the current filters."} /> : (
           <div className="overflow-x-auto">
-            <table style={{ tableLayout: "fixed", width: "100%" }}>
+            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%" }}>
               <colgroup>{Object.entries(colWidths).map(([k, w]) => <col key={k} style={{ width: w }} />)}</colgroup>
               <thead>
                 <tr>
@@ -222,7 +232,7 @@ export default function PaymentIn() {
                         onApply={(v) => setFilters((f) => ({ ...f, statuses: v }))} onClear={() => setFilters((f) => ({ ...f, statuses: [] }))} close={close} />
                     )} />
                   </div><ColResizeHandle onMouseDown={startResize("status")} /></Th>
-                  <Th className="text-center">Attach</Th>
+                  <Th className="text-right">Actions</Th>
                 </tr>
               </thead>
               <tbody>
@@ -238,8 +248,9 @@ export default function PaymentIn() {
                         {r.status}
                       </Badge>
                     </Td>
-                    <Td className="text-center">
+                    <Td className="text-right whitespace-nowrap erp-actions">
                       <AttachmentsPopover linkedTo={r.id} linkedType="payment_in" category="payment" label="Receipt / Proof" />
+                      <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(r)} title="Delete" data-testid={`payment-delete-${r.id}`}><Trash2 className="h-4 w-4 text-red-600" /></Button>
                     </Td>
                   </tr>
                 ))}
@@ -253,12 +264,7 @@ export default function PaymentIn() {
         <DialogContent className="rounded-sm max-w-2xl">
           <DialogHeader><DialogTitle className="font-display flex items-center gap-2"><ArrowDownToLine className="h-4 w-4 text-emerald-600" /> Add Payment-In</DialogTitle></DialogHeader>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <Field label="Party *">
-              <Select value={form.party_id || ""} onValueChange={pickParty}>
-                <SelectTrigger className="rounded-sm"><SelectValue placeholder="Select customer" /></SelectTrigger>
-                <SelectContent>{customers.map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>
-              </Select>
-            </Field>
+            <PartyPicker label="Customer" required testid="payment-party" options={customers} valueId={form.party_id} onPick={o => pickParty(o?.id || "")} placeholder="Search customer by name, GSTIN or phone…" />
             <Field label="Date *"><Input type="date" value={form.date || ""} onChange={e => setForm(p => ({ ...p, date: e.target.value }))} className="rounded-sm" /></Field>
             <Field label="Payment Type">
               <Select value={form.payment_type} onValueChange={v => setForm(p => ({ ...p, payment_type: v }))}>
@@ -306,7 +312,7 @@ export default function PaymentIn() {
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
-            <Field label="Advance / Unallocated (₹)"><Input type="number" value={advance} onChange={e => setAdvance(e.target.value)} className="rounded-sm font-mono-tech" placeholder="0" /></Field>
+            <Field label="Advance / Unallocated (₹)"><Input type="number" data-testid="payment-advance" value={advance} onChange={e => setAdvance(e.target.value)} className="rounded-sm font-mono-tech" placeholder="0" /></Field>
             <Field label="Bank Name"><Input value={form.bank_name || ""} onChange={e => setForm(p => ({ ...p, bank_name: e.target.value }))} className="rounded-sm" /></Field>
             <div className="flex flex-col justify-end">
               <div className="text-xs text-slate-500">Amount received <strong className="text-slate-900 font-mono-tech">{inr(totalReceived)}</strong></div>
