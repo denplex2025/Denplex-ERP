@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Plus, Trash2, Save, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 import { ChargesEditor } from "@/components/erp/DocumentForm";
+import { todayISO } from "@/lib/dates";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const TERMS = [["", "Custom"], ["0", "Due on receipt"], ["15", "Net 15"], ["30", "Net 30"], ["45", "Net 45"], ["60", "Net 60"]];
@@ -21,7 +22,7 @@ export default function InvoiceCreate() {
   const navg = useNavigate();
   const { id } = useParams();
   const isEdit = !!id;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayISO();
   const [customers, setCustomers] = useState([]);
   const [items, setItems] = useState([]);
   const [locations, setLocations] = useState([]);

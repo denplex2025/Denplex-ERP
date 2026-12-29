@@ -8,11 +8,15 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { PageHeader, Card, Th, Td, Empty, inr, fmtDate } from "@/components/erp/Primitives";
-import { openWhatsAppForDoc } from "@/lib/whatsapp";
+import { findParty, openWhatsAppForDoc } from "@/lib/whatsapp";
+import { PartyPicker } from "@/components/erp/DocumentForm";
+import { useEmailDialog } from "@/components/erp/EmailDialog";
+import { ListBar, ListFoot, SortTh, useListTools } from "@/components/erp/ListTools";
 import { StatusBadge } from "@/components/erp/CrudPage";
 import { Plus, Edit, Trash2, X, MessageCircle, FileDown, Mail, Eye, Download as DLIcon, Sparkles, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import PdfFrame from "@/components/erp/PdfFrame";
+import { todayISO } from "@/lib/dates";
 
 /**
  * Generic document with line-items page (used for Quotations, POs, Invoices)
@@ -46,10 +50,12 @@ export default function LineItemDoc({
   const aiPhotoRef = useRef(null);
 
   const [company, setCompany] = useState({});
+  const { emailDoc, emailDialog } = useEmailDialog();
 
   const load = async () => {
-    const r = await api.get(endpoint); setItems(r.data);
-    const p = await api.get(partyEndpoint); setParties(p.data);
+    // Together: a row's Email button needs the party list the moment the row can be pressed.
+    const [r, p] = await Promise.all([api.get(endpoint), api.get(partyEndpoint)]);
+    setParties(p.data); setItems(r.data);
   };
   useEffect(() => { load(); }, []);
   useEffect(() => {
@@ -62,7 +68,7 @@ export default function LineItemDoc({
   const openNew = () => {
     if (createTo) { navigate(createTo); return; }
     setEditing(null);
-    setForm({ lines: [{ description: "", qty: 1, rate: 0, gst_rate: 18 }], status: "draft", date: new Date().toISOString().slice(0,10), is_interstate: false });
+    setForm({ lines: [{ description: "", qty: 1, rate: 0, gst_rate: 18 }], status: "draft", date: todayISO(), is_interstate: false });
     setOpen(true);
   };
   const runEstimate = async () => {
@@ -85,7 +91,7 @@ export default function LineItemDoc({
     setForm({
       [`${partyKey}_id`]: aiForm.customer_id || "",
       [`${partyKey}_name`]: cust?.name || "",
-      date: new Date().toISOString().slice(0,10), status: "draft", is_interstate: false,
+      date: todayISO(), status: "draft", is_interstate: false,
       lines: [{ description: desc, qty: Number(aiForm.qty) || 1, rate: Number(aiResult.suggested_unit_price) || 0, gst_rate: 18 }],
       notes: notes.trim(),
     });
@@ -202,32 +208,20 @@ export default function LineItemDoc({
     setPreviewUrl(""); setPreviewRow(null); setPreviewOpen(false);
   };
 
-  const emailDoc = async (row) => {
-    // Same id-vs-name problem the WhatsApp button had: imported records carry only the party
-    // name, so matching on id alone reported "email missing" on every one of them.
-    const party = partyFor(row);
-    if (!party) { toast.error(`"${row[partyNameField] || "This party"}" isn't in the ${partyField} list yet — add them first`); return; }
-    const toEmail = party.email;
-    if (!toEmail) { toast.error(`No email on file for ${party.name}`); return; }
-    try {
-      const r = await api.get(`${endpoint}/${row.id}/pdf`, { responseType: "blob" });
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const b64 = String(reader.result).split(",")[1];
-        try {
-          const res = await api.post("/email/send", {
-            to: [toEmail],
-            subject: `${title.replace(/s$/, '')} ${row.code}`,
-            html: `<p>Hi ${party.name},</p><p>Please find ${title.replace(/s$/, '')} <strong>${row.code}</strong> attached. Total: ₹${row.total}.</p><p>— Denplex Engineering Company</p>`,
-            attachment_base64: b64,
-            attachment_filename: `${row.code}.pdf`,
-          });
-          toast.success(`Sent to ${toEmail} from ${res.data?.from || "your mailbox"}`);
-        } catch (e) { toast.error(e?.response?.data?.detail || "Email failed. Open Settings → Email Accounts."); }
-      };
-      reader.readAsDataURL(r.data);
-    } catch (e) { toast.error("PDF failed"); }
-  };
+  const emailRow = (row) => emailDoc({
+    party: findParty(parties, row, { idField: `${partyKey}_id`, nameField: partyNameField }), partyLabel: partyField, partyName: row[partyNameField],
+    docLabel: title.replace(/s$/, ""), row, pdf: `${endpoint}/${row.id}/pdf`, companyName: company.company_name,
+  });
+
+  const list = useListTools(testid.replace(/-page$/, ""), items, {
+    text: (r) => `${r.code} ${r[partyNameField]} ${r.reference || ""} ${r.notes || ""} ${(r.lines || []).map((l) => l.description).join(" ")}`,
+    status: (r) => r.status, date: (r) => r.date, total: (r) => r.total, sort: "-date",
+    sorts: { code: (r) => r.code, party: (r) => r[partyNameField], date: (r) => `${(r.date || "").slice(0, 10)} ${r.code || ""}`, total: (r) => Number(r.total) || 0 },
+    csv: [
+      { label: "Code", value: (r) => r.code }, { label: partyField, value: (r) => r[partyNameField] }, { label: "Date", value: (r) => (r.date || "").slice(0, 10) },
+      { label: "Before GST", value: (r) => Number(r.subtotal) || 0 }, { label: "Total", value: (r) => Number(r.total) || 0 }, { label: "Status", value: (r) => r.status },
+    ],
+  });
 
   return (
     <div data-testid={testid}>
@@ -238,15 +232,16 @@ export default function LineItemDoc({
           <Button onClick={openNew} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid={`${testid}-new`}><Plus className="h-4 w-4 mr-1" /> New</Button>
         </div>}
       />
+      <ListBar list={list} placeholder={`Search number, ${partyField.toLowerCase()} or item…`} />
       <Card>
-        {items.length === 0 ? <Empty label="No records yet." /> : (
+        {list.found.length === 0 ? <Empty label={items.length ? "Nothing matches. Clear the search or pick another status." : "No records yet."} /> : (
           <div className="overflow-x-auto">
             <table className="w-full erp-stack">
               <thead><tr>
-                <Th>Code</Th><Th>{partyField}</Th><Th>Date</Th><Th className="text-right">Total</Th><Th>Status</Th><Th className="text-right">Actions</Th>
+                <SortTh list={list} by="code">Code</SortTh><SortTh list={list} by="party">{partyField}</SortTh><SortTh list={list} by="date">Date</SortTh><SortTh list={list} by="total" className="text-right">Total</SortTh><Th>Status</Th><Th className="text-right">Actions</Th>
               </tr></thead>
               <tbody>
-                {items.map(r => (
+                {list.page.map(r => (
                   <tr key={r.id} className="hover:bg-slate-50">
                     <Td><span className="font-mono-tech text-xs">{r.code}</span></Td>
                     <Td>{r[partyNameField]}</Td>
@@ -256,7 +251,7 @@ export default function LineItemDoc({
                     <Td className="text-right whitespace-nowrap erp-actions">
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => previewPdf(r)} title="Preview PDF" data-testid={`row-preview-${r.id}`}><Eye className="h-4 w-4 text-slate-700" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => downloadPdf(r)} title="Download PDF" data-testid={`row-pdf-${r.id}`}><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                      <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(r)} title="Email via your mailbox" data-testid={`row-email-${r.id}`}><Mail className="h-4 w-4 text-slate-700" /></Button>
+                      <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailRow(r)} title="Email via your mailbox" data-testid={`row-email-${r.id}`}><Mail className="h-4 w-4 text-slate-700" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(r)} title={`Send on WhatsApp — opens the chat with ${partyField.toLowerCase()} and the details pre-filled`} data-testid={`row-whatsapp-${r.id}`}><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => openEdit(r)} data-testid={`row-edit-${r.id}`}><Edit className="h-4 w-4" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(r)} data-testid={`row-delete-${r.id}`}><Trash2 className="h-4 w-4 text-red-600" /></Button>
@@ -267,20 +262,15 @@ export default function LineItemDoc({
             </table>
           </div>
         )}
+        <ListFoot list={list} />
       </Card>
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-4xl">
           <DialogHeader><DialogTitle className="font-display">{editing ? "Edit" : "New"} {title.replace(/s$/, "")}</DialogTitle></DialogHeader>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <Field label={`${partyField} *`}>
-              <Select value={form[`${partyKey}_id`] || ""} onValueChange={onPartyChange}>
-                <SelectTrigger className="rounded-sm" data-testid="party-select"><SelectValue placeholder={`Select ${partyField}`} /></SelectTrigger>
-                <SelectContent>
-                  {parties.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
-                </SelectContent>
-              </Select>
-            </Field>
+            <PartyPicker label={partyField} required testid="party-select" options={parties} valueId={form[`${partyKey}_id`]}
+              onPick={(p) => onPartyChange(p?.id || "")} placeholder={`Search ${partyField.toLowerCase()} by name, GSTIN or phone…`} />
             <Field label="Date"><Input type="date" value={(form.date || "").slice(0,10)} onChange={e=>setF("date", e.target.value)} /></Field>
             {isInvoice && (
               <>
@@ -357,7 +347,7 @@ export default function LineItemDoc({
               <span className="flex flex-wrap gap-2 shrink-0">
                 {previewUrl && <Button size="sm" variant="outline" className="rounded-sm" asChild><a href={previewUrl} target="_blank" rel="noreferrer" data-testid="preview-open"><Eye className="h-4 w-4" /> Open</a></Button>}
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && downloadPdf(previewRow)} data-testid="preview-download"><DLIcon className="h-4 w-4 mr-1" /> Download</Button>
-                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailDoc(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
+                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailRow(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
               </span>
             </DialogTitle>
           </DialogHeader>
@@ -425,6 +415,7 @@ export default function LineItemDoc({
         </DialogContent>
       </Dialog>
       )}
+      {emailDialog}
     </div>
   );
 }

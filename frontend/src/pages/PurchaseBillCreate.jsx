@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Plus, Trash2, Save, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 import { ChargesEditor } from "@/components/erp/DocumentForm";
+import { todayISO } from "@/lib/dates";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const blankLine = () => ({ item_code: "", description: "", hsn: "", qty: 1, unit: "Nos", rate: 0, discount_pct: 0, discount_amount: 0, gst_rate: 18 });
@@ -15,7 +16,7 @@ const Fld = ({ label, children }) => (<div><Label className="text-[11px] upperca
 
 export default function PurchaseBillCreate() {
   const navg = useNavigate();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayISO();
   const [suppliers, setSuppliers] = useState([]);
   const [items, setItems] = useState([]);
   const [pos, setPos] = useState([]);

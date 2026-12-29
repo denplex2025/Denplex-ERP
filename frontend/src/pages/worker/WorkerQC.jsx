@@ -4,10 +4,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Camera } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 const fileToB64 = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
 const blankDim = () => ({ label: "", nominal: "", actual: "", result: "PASS" });
-const todayStr = () => new Date().toISOString().slice(0, 10);
+const todayStr = () => todayISO();
 
 export default function WorkerQC() {
   const [f, setF] = useState({ part_name: "", part_number: "", drawing_name: "", supplier_name: "", inspection_date: todayStr() });

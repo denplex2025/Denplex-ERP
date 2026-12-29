@@ -73,7 +73,7 @@ const GROUPS = [
     items: [
       { label: "GST Reports", icon: FileSpreadsheet, to: "/app/gst-reports" },
       { label: "Financial Statements", icon: BarChart3, to: "/app/financial-statements" },
-      { label: "Party Statements", icon: FileBarChart, to: "/app/statements" },
+      { label: "Account Statements", icon: FileBarChart, to: "/app/statements" },
     ],
   },
   {

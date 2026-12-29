@@ -12,6 +12,7 @@ import StatusBadge from "@/components/erp/StatusBadge";
 import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 import { ColumnFilterPopover } from "@/components/erp/TableFilters";
+import { todayISO } from "@/lib/dates";
 
 const Sel = ({ value, onChange, options }) => (
   <select value={value} onChange={(e) => onChange(e.target.value)} className="w-full border border-slate-300 rounded-md px-3 py-2 text-sm bg-white h-10">
@@ -40,7 +41,7 @@ const calStatus = (due) => {
 // ---------------- NCR register ----------------
 const NCR_SOURCES = [["production","Production"],["internal_audit","Internal Audit"],["customer_complaint","Customer Complaint"],["supplier","Supplier"],["other","Other"]].map(([value,label])=>({value,label}));
 const DISPOSITIONS = [["rework","Rework"],["repair","Repair"],["regrade","Regrade"],["scrap","Scrap"],["use_as_is","Use as is"],["return_to_supplier","Return to supplier"]].map(([value,label])=>({value,label}));
-const emptyNcr = { date: new Date().toISOString().slice(0,10), source:"production", process_name:"", product:"", part_number:"", customer_name:"", supplier_name:"", qty:0, description:"", root_cause:"", correction:"", disposition:"rework", status:"open", remarks:"" };
+const emptyNcr = { date: todayISO(), source:"production", process_name:"", product:"", part_number:"", customer_name:"", supplier_name:"", qty:0, description:"", root_cause:"", correction:"", disposition:"rework", status:"open", remarks:"" };
 
 function NCRRegister() {
   const [list, setList] = useState([]); const [open, setOpen] = useState(false);
@@ -124,7 +125,7 @@ function NCRRegister() {
 // ---------------- CAPA register ----------------
 const CAPA_SOURCES = [["ncr","NCR"],["internal_audit","Internal Audit"],["customer_complaint","Customer Complaint"],["management_review","Management Review"],["other","Other"]].map(([value,label])=>({value,label}));
 const CAPA_STATUS = [["open","Open"],["in_progress","In Progress"],["verified","Verified"],["closed","Closed"]].map(([value,label])=>({value,label}));
-const emptyCapa = { date:new Date().toISOString().slice(0,10), source:"ncr", ncr_id:"", nonconformity:"", root_cause:"", corrective_action:"", preventive_action:"", responsibility:"", target_date:"", risk_assessment:"", effectiveness:"", iso_clause:"8.7, 10.2", status:"open", remarks:"" };
+const emptyCapa = { date:todayISO(), source:"ncr", ncr_id:"", nonconformity:"", root_cause:"", corrective_action:"", preventive_action:"", responsibility:"", target_date:"", risk_assessment:"", effectiveness:"", iso_clause:"8.7, 10.2", status:"open", remarks:"" };
 
 function CAPARegister() {
   const [list, setList] = useState([]); const [ncrs, setNcrs] = useState([]); const [open, setOpen] = useState(false);
@@ -265,8 +266,8 @@ function CalibrationRegister() {
 // ---------------- Supplier Quality (F/PUR/03 + F/PUR/04) ----------------
 const SUP_TYPES=[["manufacturer","Manufacturer"],["trader","Trader"],["job_work","Job Work"],["service","Service"]].map(([value,label])=>({value,label}));
 const CRITERIA=[["A","Past Experience"],["B","Supplier Registration"],["C","Sample Request"],["D","Trial Order"],["E","Market Reputation"],["F","Equipment Manufacturer"],["G","Monopoly / Customer Approved"]];
-const emptyAp={ name:"", address:"", material_service:"", supplier_type:"trader", approval_criteria:[], approval_date:new Date().toISOString().slice(0,10), status:"approved", remarks:"" };
-const emptyEval={ supplier_name:"", period:"", quality_score:0, delivery_score:0, cost_score:0, responsiveness_score:0, system_score:0, evaluated_by:"", date:new Date().toISOString().slice(0,10), remarks:"" };
+const emptyAp={ name:"", address:"", material_service:"", supplier_type:"trader", approval_criteria:[], approval_date:todayISO(), status:"approved", remarks:"" };
+const emptyEval={ supplier_name:"", period:"", quality_score:0, delivery_score:0, cost_score:0, responsiveness_score:0, system_score:0, evaluated_by:"", date:todayISO(), remarks:"" };
 
 function SupplierQuality() {
   const [view,setView]=useState("approved");
@@ -570,7 +571,7 @@ function RegisterEntryDialog({ open, onClose, template, entry, onSave, onAddOpti
   const [data, setData] = useState({});
   const [saving, setSaving] = useState(false);
   useEffect(() => {
-    if (open) { setDate(entry?.date ? entry.date.slice(0, 10) : new Date().toISOString().slice(0, 10)); setData(entry?.data ? { ...entry.data } : {}); }
+    if (open) { setDate(entry?.date ? entry.date.slice(0, 10) : todayISO()); setData(entry?.data ? { ...entry.data } : {}); }
   }, [open, entry]);
   const set = (k, v) => setData((d) => ({ ...d, [k]: v }));
   const submit = async () => { setSaving(true); await onSave({ date, data }); setSaving(false); };

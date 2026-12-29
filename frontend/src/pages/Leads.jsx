@@ -40,7 +40,7 @@ const fields = [
 ];
 
 const cols = [
-  { key: "created_at", label: "Date", render: (r) => <span className="whitespace-nowrap">{fmtDate(r.enquiry_at || r.created_at)}</span> },
+  { key: "created_at", label: "Date", sort: (r) => r.enquiry_at || r.created_at, render: (r) => <span className="whitespace-nowrap">{fmtDate(r.enquiry_at || r.created_at)}</span> },
   { key: "source", label: "Source", render: (r) => SOURCE_LABEL[r.source] || r.source || "—" },
   { key: "name", label: "Buyer", render: (r) => (
       <div className="min-w-[9rem]">
@@ -187,6 +187,7 @@ export default function Leads() {
   return (
     <CrudPage
       key={tick}
+      list={{ date: (r) => r.enquiry_at || r.created_at, sort: "-created_at" }}
       testid="leads-page"
       overline="Sales"
       title="Leads"

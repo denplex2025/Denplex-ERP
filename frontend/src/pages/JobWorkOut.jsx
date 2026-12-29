@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { PageHeader, Card, Th, Td, Empty, inr, fmtDate } from "@/components/erp/Primitives";
 import { Plus, Trash2, Eye, FileText, Hammer, PackageCheck } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 /**
  * Job Work Out — our material leaving the shop for an outside operation, and what has come back.
@@ -67,7 +68,7 @@ export default function JobWorkOut() {
   const [editId, setEditId] = useState(null);     // null = creating
   const [saving, setSaving] = useState(false);
   const [f, setF] = useState({
-    supplier_id: "", supplier_name: "", process: "", date: new Date().toISOString().slice(0, 10),
+    supplier_id: "", supplier_name: "", process: "", date: todayISO(),
     expected_return_date: "", reference: "", notes: "", status: "sent",
   });
   const [lines, setLines] = useState([blankLine()]);
@@ -102,7 +103,7 @@ export default function JobWorkOut() {
 
   const openCreate = () => {
     setEditId(null);
-    setF({ supplier_id: "", supplier_name: "", process: "", date: new Date().toISOString().slice(0, 10),
+    setF({ supplier_id: "", supplier_name: "", process: "", date: todayISO(),
            expected_return_date: "", reference: "", notes: "", status: "sent" });
     setLines([blankLine()]);
     setOpen(true);

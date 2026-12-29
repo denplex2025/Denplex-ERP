@@ -58,7 +58,7 @@
   },
   "scripts": {
     "start": "craco start",
-    "build": "craco build",
+    "build": "node scripts/check-undefined.mjs && craco build",
     "test": "craco test"
   },
   "browserslist": {

@@ -12,7 +12,8 @@ import {
 } from "recharts";
 import { LiveWorkflowBar } from "@/components/erp/WorkflowBar";
 import StatusBadge from "@/components/erp/StatusBadge";
-import { PageHeader } from "@/components/erp/Primitives";
+import { PageHeader, fmtDate } from "@/components/erp/Primitives";
+import { todayISO } from "@/lib/dates";
 
 const fmtINR = (n) =>
   new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(n || 0);
@@ -106,7 +107,7 @@ export default function Dashboard() {
     withTimeout(api.get("/dashboard/sales-trend", { silent: true, params: { days: 30 } }))
       .then((r) => {
         const series = Array.isArray(r.data?.series) ? r.data.series : [];
-        const todayIso = new Date().toISOString().slice(0, 10);
+        const todayIso = todayISO();
         const monthPrefix = todayIso.slice(0, 7);
         const today_sales = series.find((d) => d.date === todayIso)?.total || 0;
         const month_sales = series.filter((d) => (d.date || "").startsWith(monthPrefix))
@@ -124,6 +125,8 @@ export default function Dashboard() {
 
   const shopfloorLoading = shopfloor === null;
   const m = shopfloor || {};
+  const late = asArr(m.delayed_list);
+  const low = asArr(m.low_stock_top);
   const stages = asArr(m.workflow_stages);
   const activeWO =
     (stages.find((s) => s.key === "in_progress")?.count || 0) +
@@ -160,22 +163,22 @@ export default function Dashboard() {
             sublabel={`${stages.find((s) => s.key === "in_progress")?.count || 0} running`}
             color="blue" to="/app/work-orders" />
           <MetricTile icon={AlertTriangle} label="Delayed Jobs" loading={shopfloorLoading}
-            value={asArr(m.delayed_jobs).length}
-            sublabel={asArr(m.delayed_jobs).length ? "Past due date" : "On schedule"}
-            color={asArr(m.delayed_jobs).length ? "red" : "slate"}
-            to="/app/work-orders?filter=delayed" />
+            value={m.delayed_jobs || 0}
+            sublabel={m.delayed_jobs ? "Past due date" : "On schedule"}
+            color={m.delayed_jobs ? "red" : "slate"}
+            to="/app/work-orders?show=late" />
           <MetricTile icon={ClipboardCheck} label="QC Pending" value={qcPending} loading={shopfloorLoading}
             sublabel={qcPending ? "Awaiting inspection" : "Clear"}
             color={qcPending ? "amber" : "slate"} to="/app/qc" />
           <MetricTile icon={Truck} label="Today Dispatches" loading={shopfloorLoading}
-            value={asArr(m.today_dispatches).length}
+            value={m.today_dispatches || 0}
             sublabel={completedToday ? `${completedToday} completed today` : "—"}
             color="emerald" to="/app/docs/delivery-challans" />
           <MetricTile icon={PackageX} label="Material Shortage" loading={shopfloorLoading}
-            value={asArr(m.material_shortage).length}
-            sublabel={asArr(m.material_shortage).length ? "Below reorder" : "Adequate"}
-            color={asArr(m.material_shortage).length ? "red" : "slate"}
-            to="/app/inventory?filter=shortage" />
+            value={m.material_shortage || 0}
+            sublabel={m.material_shortage ? "Below reorder" : "Adequate"}
+            color={m.material_shortage ? "red" : "slate"}
+            to="/app/inventory?show=low" />
           <MetricTile icon={Gauge} label="Machine Util" loading={shopfloorLoading}
             value={m.machine_utilization_pct == null ? "—" : `${m.machine_utilization_pct}%`}
             sublabel={m.machines_total ? `${m.machines_running || 0}/${m.machines_total} running` : "Add machines"}
@@ -189,8 +192,8 @@ export default function Dashboard() {
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold flex items-center justify-between">
               <span>Delayed Jobs</span>
-              {!shopfloorLoading && asArr(m.delayed_jobs).length > 0 && (
-                <StatusBadge status="delayed" label={`${m.delayed_jobs.length} jobs`} />
+              {!shopfloorLoading && m.delayed_jobs > 0 && (
+                <StatusBadge status="delayed" label={`${m.delayed_jobs} ${m.delayed_jobs === 1 ? "job" : "jobs"}`} />
               )}
             </CardTitle>
           </CardHeader>
@@ -199,15 +202,15 @@ export default function Dashboard() {
               <div className="space-y-2">
                 {[0, 1, 2].map((i) => <Skel key={i} className="h-6 w-full" />)}
               </div>
-            ) : asArr(m.delayed_jobs).length === 0 ? (
+            ) : late.length === 0 ? (
               <div className="text-xs text-slate-400 py-6 text-center">No delayed jobs</div>
             ) : (
               <div className="space-y-2">
-                {asArr(m.delayed_jobs).slice(0, 5).map((j, i) => (
+                {late.map((j, i) => (
                   <div key={i} className="flex items-center justify-between text-xs border-b border-slate-100 pb-1">
                     <div className="flex-1 min-w-0">
-                      <div className="font-medium text-slate-700 truncate">{j.wo_no || j.id}</div>
-                      <div className="text-slate-500 truncate">{j.part_name || j.customer || "—"}</div>
+                      <div className="font-medium text-slate-700 truncate">{j.code}</div>
+                      <div className="text-slate-500 truncate">{[j.product, j.customer_name, j.due_date && `due ${fmtDate(j.due_date)}`].filter(Boolean).join(" · ")}</div>
                     </div>
                     <StatusBadge status={j.status || "delayed"} />
                   </div>
@@ -221,8 +224,8 @@ export default function Dashboard() {
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-semibold flex items-center justify-between">
               <span>Material Shortage</span>
-              {!shopfloorLoading && asArr(m.material_shortage).length > 0 && (
-                <StatusBadge status="overdue" label={`${m.material_shortage.length} items`} />
+              {!shopfloorLoading && m.material_shortage > 0 && (
+                <StatusBadge status="overdue" label={`${m.material_shortage} ${m.material_shortage === 1 ? "item" : "items"}`} />
               )}
             </CardTitle>
           </CardHeader>
@@ -231,14 +234,14 @@ export default function Dashboard() {
               <div className="space-y-2">
                 {[0, 1, 2].map((i) => <Skel key={i} className="h-6 w-full" />)}
               </div>
-            ) : asArr(m.material_shortage).length === 0 ? (
+            ) : low.length === 0 ? (
               <div className="text-xs text-slate-400 py-6 text-center">No shortages</div>
             ) : (
               <div className="space-y-2">
-                {asArr(m.material_shortage).slice(0, 5).map((it, i) => (
+                {low.map((it, i) => (
                   <div key={i} className="flex items-center justify-between text-xs border-b border-slate-100 pb-1">
                     <div className="flex-1 min-w-0">
-                      <div className="font-medium text-slate-700 truncate">{it.name || it.part_number}</div>
+                      <div className="font-medium text-slate-700 truncate">{it.name || it.sku}</div>
                       <div className="text-slate-500">Stock: {it.qty_on_hand ?? 0} / Reorder: {it.reorder_level ?? "—"}</div>
                     </div>
                     <StatusBadge status="rejected" label="LOW" />
@@ -394,9 +397,9 @@ export default function Dashboard() {
               {asArr(stats.recent_wo).slice(0, 6).map((wo, i) => (
                 <div key={i} className="flex items-center justify-between text-xs border-b border-slate-100 pb-1">
                   <div className="flex-1 min-w-0 grid grid-cols-3 gap-2">
-                    <span className="font-medium text-slate-700 truncate">{wo.wo_no}</span>
-                    <span className="text-slate-500 truncate">{wo.part_name || "—"}</span>
-                    <span className="text-slate-400 truncate">{wo.customer || ""}</span>
+                    <span className="font-medium text-slate-700 truncate">{wo.code}</span>
+                    <span className="text-slate-500 truncate">{wo.product || "—"}</span>
+                    <span className="text-slate-400 truncate">{wo.customer_name || ""}</span>
                   </div>
                   <StatusBadge status={wo.status} />
                 </div>
