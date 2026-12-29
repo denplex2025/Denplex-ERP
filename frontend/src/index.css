@@ -240,8 +240,8 @@ button > svg.lucide, a > svg.lucide { flex-shrink: 0; }
   tbody tr:hover { --erp-cell: #f8fafc; }
   thead.sticky { z-index: 2; }
 }
-/* On laptops the lists sit a little closer together, so the last columns fit without scrolling. */
-@media (min-width: 640px) and (max-width: 1699px) {
+/* The lists sit a little closer together than other tables, so every column fits without scrolling. */
+@media (min-width: 640px) {
   :is(table.erp-stack, table.erp-pin, table.erp-fit) :is(th, td):not([colspan]) { padding-inline: 10px; }
   :is(table.erp-stack, table.erp-pin, table.erp-fit) :is(th, td):first-child { padding-left: 16px; }
 }
