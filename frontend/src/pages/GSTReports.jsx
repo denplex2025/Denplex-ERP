@@ -100,7 +100,7 @@ function Money({ v }) { return <span className="font-mono-tech whitespace-nowrap
 function Table({ cols, rows, render, empty }) {
   return (
     <div className="overflow-x-auto border border-slate-200 rounded-md mb-6">
-      <table className="w-full text-sm">
+      <table className="w-full text-sm [&_td:nth-child(2)]:whitespace-nowrap">
         <thead><tr className="bg-slate-100 text-left text-[11px] uppercase tracking-wider text-slate-500">
           {cols.map((c, i) => <th key={i} className={`p-2 ${c.r ? "text-right" : ""}`}>{c.h}</th>)}
         </tr></thead>

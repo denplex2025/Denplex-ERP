@@ -189,7 +189,7 @@ export default function Parts() {
                       {p.sourcing === "bought_out" ? "Bought-out" : p.sourcing === "ready_made" ? "Ready-made" : "Mfg"}
                     </Badge>
                   </Td>
-                  <Td><Badge variant="outline" className="rounded-sm text-[10px] font-mono-tech">{p.current_revision || "—"}</Badge></Td>
+                  <Td><Badge variant="outline" className="rounded-sm text-[10px] font-mono-tech whitespace-nowrap">{p.current_revision || "—"}</Badge></Td>
                   <Td className="text-xs">{p.cycle_time_minutes ? `${p.cycle_time_minutes}m` : "—"}</Td>
                   <Td className="text-xs">{p.weight_kg ? p.weight_kg.toFixed(3) : "—"}</Td>
                   <Td><Badge variant="outline" className={`rounded-sm uppercase text-[10px] ${p.is_active ? "border-emerald-600 text-emerald-700" : "border-slate-400 text-slate-600"}`}>{p.is_active ? "Active" : "Inactive"}</Badge></Td>

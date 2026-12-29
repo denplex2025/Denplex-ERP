@@ -12,6 +12,10 @@ import { useEffect, useState } from "react";
  *     <thead><tr>
  *       <Th className="relative">Date<ColResizeHandle onMouseDown={startResize("date")} /></Th>
  *       ...
+ *
+ * Give one text column (the party name) a default of `null`: it then takes the space the others
+ * leave, so the list fits the screen instead of running past it. Set `minWidth` on the table to
+ * `tableMin(widths, <smallest text column + any fixed columns>)` so that column never vanishes.
  */
 export function useColumnWidths(storageKey, defaults) {
   const [widths, setWidths] = useState(() => {
@@ -31,7 +35,8 @@ export function useColumnWidths(storageKey, defaults) {
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
-    const startW = widths[key] || defaults[key] || 120;
+    // A column with no width of its own takes whatever is left, so start from what is on screen.
+    const startW = widths[key] || e.currentTarget.parentElement?.offsetWidth || defaults[key] || 120;
     const onMove = (ev) => {
       const delta = ev.clientX - startX;
       setWidths((w) => ({ ...w, [key]: Math.max(60, Math.round(startW + delta)) }));
@@ -52,6 +57,9 @@ export function useColumnWidths(storageKey, defaults) {
 
   return [widths, startResize, resetWidths];
 }
+
+export const tableMin = (widths, extra) =>
+  Object.values(widths).reduce((sum, w) => sum + (w || 0), extra);
 
 /** Thin drag handle pinned to the right edge of a header cell. The parent <Th> needs
  * `className="relative"` (or any `position: relative`) for the absolute positioning to anchor

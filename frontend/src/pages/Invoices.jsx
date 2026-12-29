@@ -11,7 +11,7 @@ import {
   matchesText, matchesDate, matchesNum,
   ColumnFilterPopover, CheckboxFilterContent, CategoryFilterContent,
 } from "@/components/erp/TableFilters";
-import { useColumnWidths, ColResizeHandle } from "@/components/erp/ColumnResize";
+import { useColumnWidths, ColResizeHandle, tableMin } from "@/components/erp/ColumnResize";
 import FYFilter from "@/components/erp/FYFilter";
 import { useUrlSearch } from "@/lib/useUrlSearch";
 import { ALL_DATA, currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
@@ -23,7 +23,8 @@ import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
 
 const GODOWNS = ["All", "Vatva", "Santej"];
-const DEFAULT_COL_WIDTHS = { date: 122, code: 122, party: 200, amount: 128, balance: 128, dueDate: 122, status: 112 };
+const DEFAULT_COL_WIDTHS = { date: 108, code: 112, party: null, amount: 108, balance: 108, dueDate: 108, status: 110 };
+const ACTIONS_WIDTH = 220;
 const EMPTY_FILTERS = {
   code: { category: "contains", value: "" },
   party: { category: "contains", value: "" },
@@ -58,7 +59,7 @@ export default function Invoices() {
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewRow, setPreviewRow] = useState(null);
-  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices:2", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices:3", DEFAULT_COL_WIDTHS);
 
   const load = async () => {
     setLoading(true);
@@ -222,10 +223,10 @@ export default function Invoices() {
           <Empty label="No transactions found." />
         ) : (
           <div className="overflow-x-auto">
-            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%" }}>
+            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%", minWidth: tableMin(colWidths, ACTIONS_WIDTH + (colWidths.party ? 0 : 100)) }}>
               <colgroup>
-                {Object.entries(colWidths).map(([k, w]) => <col key={k} style={{ width: w }} />)}
-                <col style={{ width: 260 }} />
+                {Object.entries(colWidths).map(([k, w]) => <col key={k} style={w ? { width: w } : undefined} />)}
+                <col style={{ width: ACTIONS_WIDTH }} />
               </colgroup>
               <thead><tr>
                 <Th className="relative"><div className="flex items-center gap-1">Date
@@ -279,19 +280,19 @@ export default function Invoices() {
                     <tr key={row.id} className="hover:bg-slate-50">
                       <Td className="truncate">{fmtDate(row.date)}</Td>
                       <Td className="font-mono-tech text-xs truncate">{row.code}</Td>
-                      <Td className="truncate">{row.customer_name}</Td>
+                      <Td className="truncate"><span title={row.customer_name}>{row.customer_name}</span></Td>
                       <Td className="text-right font-mono-tech">{inr(row.total)}</Td>
                       <Td className="text-right font-mono-tech">{bal > 0.5 ? inr(bal) : "—"}</Td>
                       <Td className="truncate">{fmtDate(row.due_date)}</Td>
                       <Td><StatusBadge status={row.status} /></Td>
                       <Td className="text-right whitespace-nowrap">
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => previewPdf(row)} title="Preview PDF"><Eye className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => downloadPdf(row)} title="Download PDF"><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailRow(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => navigate(`/app/invoices/${row.id}/edit`)} title="Edit"><Edit className="h-4 w-4" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => navigate(`/app/invoices/${row.id}/eway`)} title={row.eway_bill_no ? `E-way bill ${row.eway_bill_no}` : row.eway_filing ? "E-way bill: look it up" : "E-way bill"} data-testid="inv-eway"><Truck className={`h-4 w-4 ${row.eway_filing ? "text-red-600" : row.eway_bill_no ? "text-emerald-600" : "text-slate-500"}`} /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(row)} title="Delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => previewPdf(row)} title="Preview PDF"><Eye className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => downloadPdf(row)} title="Download PDF"><FileDown className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => emailRow(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => navigate(`/app/invoices/${row.id}/edit`)} title="Edit"><Edit className="h-4 w-4" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => navigate(`/app/invoices/${row.id}/eway`)} title={row.eway_bill_no ? `E-way bill ${row.eway_bill_no}` : row.eway_filing ? "E-way bill: look it up" : "E-way bill"} data-testid="inv-eway"><Truck className={`h-4 w-4 ${row.eway_filing ? "text-red-600" : row.eway_bill_no ? "text-emerald-600" : "text-slate-500"}`} /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => del(row)} title="Delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
                       </Td>
                     </tr>
                   );
