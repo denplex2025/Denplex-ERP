@@ -154,7 +154,7 @@ export function PartyDualPane({ testid, overline, title, subtitle, show: startSh
 
       {headerExtra && <div className="mb-4 -mt-3">{headerExtra}</div>}
 
-      <div className="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[250px_minmax(0,1fr)] min-[1360px]:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
         <Card className="overflow-hidden">
           <div className="p-3 border-b border-slate-200">
             <div className="relative">

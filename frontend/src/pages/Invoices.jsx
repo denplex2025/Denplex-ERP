@@ -23,7 +23,7 @@ import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
 
 const GODOWNS = ["All", "Vatva", "Santej"];
-const DEFAULT_COL_WIDTHS = { date: 108, code: 112, party: null, amount: 108, balance: 108, dueDate: 108, status: 110 };
+const DEFAULT_COL_WIDTHS = { date: 112, code: 112, party: null, amount: 108, balance: 108, dueDate: 108, status: 110 };
 const ACTIONS_WIDTH = 250; // seven 28 px buttons, the 4 px between them, and the cell padding
 const EMPTY_FILTERS = {
   code: { category: "contains", value: "" },
@@ -59,7 +59,7 @@ export default function Invoices() {
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewRow, setPreviewRow] = useState(null);
-  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices:3", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices:4", DEFAULT_COL_WIDTHS);
 
   const load = async () => {
     setLoading(true);
@@ -223,7 +223,7 @@ export default function Invoices() {
           <Empty label="No transactions found." />
         ) : (
           <div className="overflow-x-auto">
-            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%", minWidth: tableMin(colWidths, ACTIONS_WIDTH + (colWidths.party ? 0 : 100)) }}>
+            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%", minWidth: tableMin(colWidths, ACTIONS_WIDTH + (colWidths.party ? 0 : 80)) }}>
               <colgroup>
                 {Object.entries(colWidths).map(([k, w]) => <col key={k} style={w ? { width: w } : undefined} />)}
                 <col style={{ width: ACTIONS_WIDTH }} />

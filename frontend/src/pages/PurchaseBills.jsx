@@ -10,7 +10,7 @@ import {
   matchesText, matchesDate, matchesNum,
   ColumnFilterPopover, CheckboxFilterContent, CategoryFilterContent,
 } from "@/components/erp/TableFilters";
-import { useColumnWidths, ColResizeHandle } from "@/components/erp/ColumnResize";
+import { useColumnWidths, ColResizeHandle, tableMin } from "@/components/erp/ColumnResize";
 import FYFilter from "@/components/erp/FYFilter";
 import { useUrlSearch } from "@/lib/useUrlSearch";
 import { ALL_DATA, currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
@@ -21,7 +21,8 @@ import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
 import { todayISO } from "@/lib/dates";
 
-const DEFAULT_COL_WIDTHS = { date: 110, code: 130, party: 220, amount: 120, balance: 130, dueDate: 110, status: 100 };
+const DEFAULT_COL_WIDTHS = { date: 112, code: 120, party: null, amount: 104, balance: 118, dueDate: 108, status: 108 };
+const ACTIONS_WIDTH = 180; // five 28 px buttons, the 4 px between them, and the cell padding
 const EMPTY_FILTERS = {
   code: { category: "contains", value: "" },
   party: { category: "contains", value: "" },
@@ -72,7 +73,7 @@ export default function PurchaseBills() {
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewRow, setPreviewRow] = useState(null);
-  const [colWidths, startResize] = useColumnWidths("colw:purchase-bills", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:purchase-bills:2", DEFAULT_COL_WIDTHS);
 
   const load = async () => {
     setLoading(true);
@@ -243,10 +244,10 @@ export default function PurchaseBills() {
           <Empty label="No transactions found." />
         ) : (
           <div className="overflow-x-auto">
-            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%" }}>
+            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%", minWidth: tableMin(colWidths, ACTIONS_WIDTH + (colWidths.party ? 0 : 100)) }}>
               <colgroup>
-                {Object.entries(colWidths).map(([k, w]) => <col key={k} style={{ width: w }} />)}
-                <col style={{ width: 200 }} />
+                {Object.entries(colWidths).map(([k, w]) => <col key={k} style={w ? { width: w } : undefined} />)}
+                <col style={{ width: ACTIONS_WIDTH }} />
               </colgroup>
               <thead><tr>
                 <Th className="relative"><div className="flex items-center gap-1">Date
@@ -302,17 +303,17 @@ export default function PurchaseBills() {
                     <tr key={row.id} className="hover:bg-slate-50">
                       <Td className="truncate">{fmtDate(row.date)}</Td>
                       <Td className="font-mono-tech text-xs truncate">{row.code}</Td>
-                      <Td className="truncate">{row.supplier_name}</Td>
+                      <Td className="truncate"><span title={row.supplier_name}>{row.supplier_name}</span></Td>
                       <Td className="text-right font-mono-tech">{inr(row.total)}</Td>
                       <Td className="text-right font-mono-tech">{bal > 0.5 ? inr(bal) : "—"}</Td>
                       <Td className="truncate">{fmtDate(row.due_date)}</Td>
                       <Td><span className={`inline-block px-2 py-0.5 rounded-sm text-[10px] uppercase tracking-wider font-semibold border ${STATUS_STYLE[cls]}`}>{cls}</span></Td>
                       <Td className="text-right whitespace-nowrap">
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => previewPdf(row)} title="Preview PDF"><Eye className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => downloadPdf(row)} title="Download PDF"><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailRow(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(row)} title="Delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => previewPdf(row)} title="Preview PDF"><Eye className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => downloadPdf(row)} title="Download PDF"><FileDown className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => emailRow(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
+                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => del(row)} title="Delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
                       </Td>
                     </tr>
                   );

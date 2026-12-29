@@ -14,7 +14,7 @@ import { BookUser, Edit, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { roleLabel } from "@/lib/companies";
 
-const DEFAULT_COL_WIDTHS = { type: 104, number: null, date: 104, total: 104, balance: 104, dueDate: 104, status: 100 };
+const DEFAULT_COL_WIDTHS = { type: 98, number: null, date: 104, total: 96, balance: 94, dueDate: 104, status: 98 };
 
 const EMPTY_FILTERS = {
   types: [],
@@ -34,7 +34,7 @@ export function PartyLedgerPanel({ pid, kind, onEdit, onDelete, compact, control
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [filters, setFilters] = useState(EMPTY_FILTERS);
-  const [colWidths, startResize] = useColumnWidths("colw:party-ledger:3", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:party-ledger:4", DEFAULT_COL_WIDTHS);
 
   useEffect(() => {
     if (!pid) { setData(null); return; }
@@ -131,7 +131,7 @@ export function PartyLedgerPanel({ pid, kind, onEdit, onDelete, compact, control
         <Empty label="No transactions yet." />
       ) : (
         <div className="overflow-x-auto border border-slate-200 rounded-sm">
-          <table className="erp-fit" style={{ tableLayout: "fixed", width: "100%", minWidth: tableMin(colWidths, colWidths.number ? 0 : 84) }}>
+          <table className="erp-fit" style={{ tableLayout: "fixed", width: "100%", minWidth: tableMin(colWidths, colWidths.number ? 0 : 74) }}>
             <colgroup>
               {Object.entries(colWidths).map(([k, w]) => <col key={k} style={w ? { width: w } : undefined} />)}
             </colgroup>

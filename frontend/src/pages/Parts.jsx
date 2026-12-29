@@ -176,8 +176,8 @@ export default function Parts() {
             <tbody>
               {rows.map(p => (
                 <tr key={p.id} className="hover:bg-slate-50">
-                  <Td className="font-mono-tech text-xs"><button className="text-red-700 hover:underline" onClick={() => openEdit(p)}>{p.part_number}</button></Td>
-                  <Td>{p.name}</Td>
+                  <Td className="font-mono-tech text-xs [overflow-wrap:anywhere]"><button className="text-left text-red-700 hover:underline" onClick={() => openEdit(p)}>{p.part_number}</button></Td>
+                  <Td className="[overflow-wrap:anywhere]">{p.name}</Td>
                   <Td>{p.customer_name || "—"}</Td>
                   <Td className="text-xs">{p.material || "—"}{p.material_grade ? ` · ${p.material_grade}` : ""}</Td>
                   <Td>
