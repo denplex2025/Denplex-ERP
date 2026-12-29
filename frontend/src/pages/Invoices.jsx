@@ -17,12 +17,13 @@ import { useUrlSearch } from "@/lib/useUrlSearch";
 import { ALL_DATA, currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
 import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Download as DLIcon, Printer, FileSpreadsheet, MapPin, Truck } from "lucide-react";
+import { todayISO } from "@/lib/dates";
 import { toast } from "sonner";
 import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
 
 const GODOWNS = ["All", "Vatva", "Santej"];
-const DEFAULT_COL_WIDTHS = { date: 110, code: 110, party: 220, amount: 120, balance: 120, dueDate: 110, status: 100 };
+const DEFAULT_COL_WIDTHS = { date: 122, code: 122, party: 200, amount: 128, balance: 128, dueDate: 122, status: 112 };
 const EMPTY_FILTERS = {
   code: { category: "contains", value: "" },
   party: { category: "contains", value: "" },
@@ -57,7 +58,7 @@ export default function Invoices() {
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewRow, setPreviewRow] = useState(null);
-  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices:2", DEFAULT_COL_WIDTHS);
 
   const load = async () => {
     setLoading(true);
@@ -66,7 +67,10 @@ export default function Invoices() {
         api.get("/invoices"), api.get("/customers"),
         api.get("/invoices/settled-summary").catch(() => ({ data: {} })),
       ]);
-      setItems(r.data); setParties(p.data); setSettled(s.data || {});
+      const paid = s.data || {}, today = todayISO();
+      // Past its due date with money still to come: shown as Overdue, like purchase bills.
+      const late = (i) => i.status !== "paid" && i.status !== "draft" && i.due_date && i.due_date.slice(0, 10) < today && (Number(i.total) || 0) - (paid[i.id] || 0) > 0.5;
+      setItems(r.data.map((i) => (late(i) ? { ...i, status: "overdue" } : i))); setParties(p.data); setSettled(paid);
     } catch { toast.error("Failed to load"); }
     finally { setLoading(false); }
   };

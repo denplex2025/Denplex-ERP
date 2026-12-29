@@ -33,7 +33,7 @@ const MODULES = [
 
 export default function Users() {
   const { user: me } = useAuth();
-  const [users, setUsers] = useState([]);
+  const [users, setUsers] = useState(null);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ role: "employee", unit: "Unit 1" });
 
@@ -42,7 +42,7 @@ export default function Users() {
   const [newPassword, setNewPassword] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const load = async () => { try { const r = await api.get("/users"); setUsers(r.data); } catch (e) { toast.error("Only admins can manage users"); } };
+  const load = async () => { try { const r = await api.get("/users"); setUsers(r.data); } catch (e) { setUsers([]); toast.error("Only admins can manage users"); } };
   useEffect(() => { load(); }, []);
 
   const save = async () => {
@@ -95,7 +95,7 @@ export default function Users() {
       <PageHeader overline="Administration" title="Users & Permissions" subtitle="Create accounts for staff, managers, accountants, and your CA."
         actions={<Button onClick={()=>setOpen(true)} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="new-user"><Plus className="h-4 w-4 mr-1" /> New User</Button>} />
       <Card>
-        {users.length === 0 ? <Empty label="No users." /> : (
+        {!users ? <Empty label="Loading…" /> : users.length === 0 ? <Empty label="No users." /> : (
           <table className="erp-stack w-full">
             <thead><tr><Th>Name</Th><Th>Email</Th><Th>Role</Th><Th>Unit</Th><Th>Created</Th><Th>Actions</Th></tr></thead>
             <tbody>

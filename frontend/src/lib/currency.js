@@ -76,7 +76,8 @@ export function useCurrency() {
 /**
  * Format an amount. Replaces the ten private `inr()` helpers.
  *
- *   money(1234.5)                 -> "₹1,234.5"
+ *   money(1234)                   -> "₹1,234"
+ *   money(1234.5)                 -> "₹1,234.50"
  *   money(1234.5, { decimals: 2 })-> "₹1,234.50"
  *   money(1234.5, { symbol: false })
  */
@@ -84,7 +85,7 @@ export function money(n, opts = {}) {
   const c = opts.currency ? byCode(opts.currency) : current;
   if (n == null || n === "" || isNaN(n)) return opts.symbol === false ? "0" : `${c.symbol}0`;
   const max = opts.decimals != null ? opts.decimals : (c.decimals != null ? c.decimals : 2);
-  const min = opts.decimals != null ? opts.decimals : 0;
+  const min = opts.decimals != null ? opts.decimals : Number.isInteger(Math.round(n * 100) / 100) ? 0 : max;   // paise: none, or both digits
   const s = Number(n).toLocaleString(c.locale, { minimumFractionDigits: min, maximumFractionDigits: max });
   return opts.symbol === false ? s : `${c.symbol}${s}`;
 }
@@ -126,3 +127,15 @@ export function CurrencyIcon(props) {
   const Icon = c.glyph || Banknote;
   return <Icon {...props} />;
 }
+
+/** Short ₹ form for tight spots: ₹1.2L, ₹3.4Cr, ₹12.5K. */
+export function inrShort(n) {
+  const v = Math.abs(Number(n) || 0);
+  if (v >= 1e7) return "₹" + (v / 1e7).toFixed(v >= 1e8 ? 0 : 1).replace(/\.0$/, "") + "Cr";
+  if (v >= 1e5) return "₹" + (v / 1e5).toFixed(v >= 1e6 ? 0 : 1).replace(/\.0$/, "") + "L";
+  if (v >= 1e3) return "₹" + (v / 1e3).toFixed(v >= 1e4 ? 0 : 1).replace(/\.0$/, "") + "K";
+  return "₹" + Math.round(v).toLocaleString("en-IN");
+}
+
+/** A quantity: at most three decimals, so 34.800000000000004 reads 34.8. */
+export const qty = (n) => Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 3 });

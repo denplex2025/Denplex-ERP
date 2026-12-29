@@ -16,7 +16,7 @@ export default function Login() {
   // Go back to the page that sent them here (only a path inside this app), else the dashboard.
   const from = location.state?.from;
   const after = typeof from === "string" && from.startsWith("/") && !from.startsWith("//") && !from.startsWith("/login") ? from : "/app";
-  const [email, setEmail] = useState("admin@denplex.co");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
   const [needs2fa, setNeeds2fa] = useState(false);

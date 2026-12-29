@@ -3,6 +3,7 @@
 // keeps the mobile UI v1 self-contained. If these screens get slow on large datasets, the fix
 // is a dedicated /dashboard/mobile-summary endpoint that does this math server-side instead.
 import api from "@/lib/api";
+import { inrShort } from "@/lib/currency";
 
 export const asArr = (v) => (Array.isArray(v) ? v : []);
 export const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -13,14 +14,7 @@ export function inr(n) {
   return "₹" + Math.abs(v).toLocaleString("en-IN", { maximumFractionDigits: 2 });
 }
 
-/** Short ₹ form for tight spots: ₹1.2L, ₹3.4Cr, ₹12.5K. */
-export function inrShort(n) {
-  const v = Math.abs(Number(n) || 0);
-  if (v >= 1e7) return "₹" + (v / 1e7).toFixed(v >= 1e8 ? 0 : 1).replace(/\.0$/, "") + "Cr";
-  if (v >= 1e5) return "₹" + (v / 1e5).toFixed(v >= 1e6 ? 0 : 1).replace(/\.0$/, "") + "L";
-  if (v >= 1e3) return "₹" + (v / 1e3).toFixed(v >= 1e4 ? 0 : 1).replace(/\.0$/, "") + "K";
-  return "₹" + Math.round(v).toLocaleString("en-IN");
-}
+export { inrShort };
 
 /** Today as YYYY-MM-DD in the phone's own time zone (toISOString would give UTC's date). */
 export function todayISO() {
@@ -50,9 +44,9 @@ export async function loadMobileFinancials() {
   const urls = [
     ["/customers", []], ["/suppliers", []], ["/invoices", []], ["/invoices/settled-summary", {}],
     ["/vendor-bills", []], ["/vendor-bills/settled-summary", {}], ["/payments-in", []], ["/payments-out", []],
-    ["/inventory/items", []], ["/expenses", []], ["/cheques", []],
+    ["/inventory/items", []], ["/expenses", []], ["/cheques", []], ["/dashboard/receivable-payable", {}],
   ];
-  const [customers, suppliers, invoices, invSettled, bills, billSettled, paymentsIn, paymentsOut, items, expenses, cheques] =
+  const [customers, suppliers, invoices, invSettled, bills, billSettled, paymentsIn, paymentsOut, items, expenses, cheques, totals] =
     await Promise.all(urls.map(([u, e]) => get(u, e)));
   if (failed === urls.length) throw new Error("Couldn't reach the ERP");
 
@@ -92,16 +86,18 @@ export async function loadMobileFinancials() {
   const parties = [
     ...customers.map((c) => ({
       id: c.id, name: c.name, phone: c.phone, type: "customer", both: suppNames.has(nameKey(c)),
-      balance: round2(recvByCustomer[c.id] || 0), // positive = You'll Get
+      balance: round2((recvByCustomer[c.id] || 0) + Number(c.opening_balance || 0)), // positive = You'll Get
     })),
     ...suppliers.map((s) => ({
       id: s.id, name: s.name, phone: s.phone, type: "supplier", both: custNames.has(nameKey(s)),
-      balance: -round2(payBySupplier[s.id] || 0), // negative = You'll Give
+      balance: -round2((payBySupplier[s.id] || 0) + Number(s.opening_balance || 0)), // negative = You'll Give
     })),
   ];
 
-  const receivableTotal = round2(sum(Object.values(recvByCustomer)));
-  const payableTotal = round2(sum(Object.values(payBySupplier)));
+  // The two totals come from the server, so Koshix and the laptop dashboard always agree.
+  const opening = (list) => sum(list.map((p) => Number(p.opening_balance || 0)));
+  const receivableTotal = totals.receivable_total ?? round2(sum(Object.values(recvByCustomer)) + opening(customers));
+  const payableTotal = totals.payable_total ?? round2(sum(Object.values(payBySupplier)) + opening(suppliers));
 
   // Unified transaction feed (Home > Transaction Details tab)
   const transactions = [
@@ -141,7 +137,7 @@ export async function loadMobileFinancials() {
   // Stock value + low stock
   const stockValue = round2(sum(items.map((it) => (Number(it.unit_cost || it.purchase_price || 0)) * Number(it.qty_on_hand || 0))));
   const lowStock = items.filter((it) => Number(it.reorder_level || 0) > 0 && Number(it.qty_on_hand || 0) <= Number(it.reorder_level || 0))
-    .map((it) => ({ id: it.id, name: it.name, shortfall: round2(Number(it.qty_on_hand || 0) - Number(it.reorder_level || 0)) }))
+    .map((it) => ({ id: it.id, name: it.name, uom: it.uom, stock: Number(it.qty_on_hand || 0), level: Number(it.reorder_level), shortfall: round2(Number(it.qty_on_hand || 0) - Number(it.reorder_level || 0)) }))
     .sort((a, b) => a.shortfall - b.shortfall);
 
   // Open sale / purchase transactions — map in the computed balance, since the raw invoice/bill

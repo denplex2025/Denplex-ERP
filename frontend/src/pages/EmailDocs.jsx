@@ -388,7 +388,7 @@ export default function EmailDocs() {
         {data === null ? <Empty label="Loading…" /> : data.error ? <Empty label={data.error} /> : !rows.length ? (
           <Empty label={show === "open" ? "Nothing waiting for you here." : "Nothing found yet."} />
         ) : kind === "customer_po" ? (
-          <table className="w-full">
+          <table className="erp-pin w-full">
             <thead><tr><Th>Received</Th><Th>Customer</Th><Th>PO</Th><Th>Items</Th><Th className="text-right">PO total</Th><Th></Th></tr></thead>
             <tbody>{rows.map((r) => <PoRow key={r.id} row={r} customers={custList} onDone={load} />)}</tbody>
           </table>

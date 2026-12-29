@@ -231,7 +231,7 @@ function App() {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </BrowserRouter>
-        <Toaster position="top-right" richColors />
+        <Toaster position="top-right" richColors offset={{ top: 64, right: 16 }} mobileOffset={{ top: 64, left: 12, right: 12 }} />
       </AuthProvider>
     </div>
   );

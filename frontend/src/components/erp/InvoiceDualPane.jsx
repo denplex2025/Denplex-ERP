@@ -143,7 +143,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
         }
       />
 
-      <div className="grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-4 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[340px_minmax(0,1fr)] gap-4 items-start">
         <Card className="overflow-hidden">
           <div className="p-3 border-b border-slate-200 space-y-2">
             <div className="relative">

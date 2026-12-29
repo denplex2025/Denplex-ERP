@@ -11304,7 +11304,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
             iso_cell = RLImage(io.BytesIO(_iso_bytes), width=_iso_w*mm, height=_iso_h*mm)
         except Exception:
             iso_cell = None
-    company_lines = [Paragraph(f"<font size=11><b>{company.get('company_name','Denplex Engineering Company')}</b></font>", smallb)]
+    company_lines = [Paragraph(f"<font size=11><b>{company.get('company_name','Denplex Engineering Company')}</b></font>", ParagraphStyle("co_name", parent=smallb, leading=14))]
     if show("show_company_udyam") and company.get("company_udyam"):
         company_lines.append(Spacer(1, 1.5*mm))
         # No inline colour: the `tiny` style supplies it, like every other line on the document.
@@ -11683,7 +11683,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
             else:
                 # Nested header: HSN/SAC | Taxable | CGST(Rate|Amt) | SGST(Rate|Amt) | Total Tax
                 hdr1 = ["HSN/SAC", "Taxable Amount (₹)", "CGST", "", "SGST", "", "Total Tax (₹)"]
-                hdr2 = ["", "", "Rate (%)", "Amt (₹)", "Rate (%)", "Amt (₹)", ""]
+                hdr2 = ["", "", "%", "Amt (₹)", "%", "Amt (₹)", ""]
                 t_data = [hdr1, hdr2]
                 gt_taxable=0; gt_c=0; gt_s=0; gt_total_tax=0
                 for r in rows:
@@ -11799,10 +11799,14 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
         sd.append(["Total", f"₹ {rounded_total:,.2f}"])
         # Stash for amount-in-words
         totals["__rounded_total"] = rounded_total
+        # A long name ("Packing & Forwarding (2%, +18% GST)") wraps in its cell instead of running into the amount.
+        _lbl = ParagraphStyle("side_lbl", parent=small, fontSize=9, leading=10.5)
+        sd = [[Paragraph(_htmlmod.escape(r[0]), _lbl) if len(r[0]) > 14 else r[0], r[1]] for r in sd]
         side = Table(sd, colWidths=[28*mm, 30*mm])
         side.setStyle(TableStyle([
             ("FONTSIZE", (0,0), (-1,-1), 9),
             ("ALIGN", (1,0), (1,-1), "RIGHT"),
+            ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
             ("GRID", (0,0), (-1,-1), 0.4, BORDER),
             ("FONTNAME", (0,-1), (-1,-1), _PDF_FONT_BOLD),
             ("BACKGROUND", (0,-1), (-1,-1), RED),
@@ -14279,7 +14283,7 @@ async def gstr1_csv(period_from: Optional[str] = None, period_to: Optional[str] 
         q["date"] = {}
         if period_from: q["date"]["$gte"] = period_from
         if period_to: q["date"]["$lte"] = period_to
-    invs = await db.invoices.find(q, {"_id": 0}).to_list(5000)
+    invs = await _fill_gstins(await db.invoices.find(q, {"_id": 0}).to_list(5000))
     rows: List[List[Any]] = [["GSTIN/UIN of Recipient", "Receiver Name", "Invoice Number", "Invoice Date",
                               "Invoice Value", "Place of Supply", "Reverse Charge", "Applicable % of Tax Rate",
                               "Invoice Type", "E-Commerce GSTIN", "Rate", "Taxable Value", "Cess Amount"]]
@@ -19590,7 +19594,7 @@ async def create_payment_in(p: PaymentIn, user=Depends(require_roles("admin", "a
 
 @api.get("/payments-in")
 async def list_payments_in(user=Depends(get_current_user)):
-    return await list_collection(db.payments_in)
+    return await db.payments_in.find({}, {"_id": 0}).sort([("date", -1), ("created_at", -1)]).to_list(5000)
 
 @api.put("/payments-in/{pid}")
 async def update_payment_in(pid: str, p: PaymentIn, user=Depends(require_roles("admin", "accountant"))):
@@ -19668,7 +19672,7 @@ async def create_payment_out(p: PaymentOut, user=Depends(require_roles("admin", 
 
 @api.get("/payments-out")
 async def list_payments_out(user=Depends(get_current_user)):
-    return await list_collection(db.payments_out)
+    return await db.payments_out.find({}, {"_id": 0}).sort([("date", -1), ("created_at", -1)]).to_list(5000)
 
 @api.put("/payments-out/{pid}")
 async def update_payment_out(pid: str, p: PaymentOut, user=Depends(require_roles("admin", "accountant"))):
@@ -20234,6 +20238,26 @@ async def _gst_collect(frm, to):
     bills = [b for b in await db.vendor_bills.find({}, {"_id": 0}).to_list(50000) if _in_range(b.get("date"), frm, to)]
     return invs, bills
 
+_GSTIN_SHAPE = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]{3}$")
+
+async def _fill_gstins(docs, side="customer"):
+    """Invoices and bills brought in from Vyapar have no GSTIN of their own, which put every sale under
+    "unregistered" in GSTR-1. Give those the GSTIN on the company's record, matched by id and then by name.
+    Only the copies in hand are filled; nothing is written."""
+    key = f"{side}_gstin"
+    blank = [d for d in docs if not str(d.get(key) or "").strip()]
+    if not blank:
+        return docs
+    by_id, by_name = {}, {}
+    async for p in db[f"{side}s"].find({"gstin": {"$nin": ["", None]}}, {"_id": 0, "id": 1, "name": 1, "gstin": 1}):
+        g = str(p["gstin"]).strip().upper()
+        if _GSTIN_SHAPE.match(g):
+            by_id[p.get("id")] = g
+            by_name[str(p.get("name") or "").strip().lower()] = g
+    for d in blank:
+        d[key] = by_id.get(d.get(f"{side}_id")) or by_name.get(str(d.get(f"{side}_name") or "").strip().lower()) or ""
+    return docs
+
 def _build_gstr1(invs):
     b2b, b2c_map, hsn_map = [], {}, {}
     for inv in invs:
@@ -20289,6 +20313,7 @@ async def gst_summary(date_from: str = "", date_to: str = "", user=Depends(get_c
     if not frm or not to:
         d1, d2 = _fy_default_range(); frm = frm or d1; to = to or d2
     invs, bills = await _gst_collect(frm, to)
+    await asyncio.gather(_fill_gstins(invs), _fill_gstins(bills, "supplier"))
     taxable_invs = [i for i in invs if i.get("invoice_type", "gst") == "gst"]
     export_invs = [i for i in invs if i.get("invoice_type") == "export"]
     nongst_invs = [i for i in invs if i.get("invoice_type") == "non_gst"]
@@ -20371,20 +20396,38 @@ async def dashboard_shopfloor(user=Depends(get_current_user)):
     today dispatches, material shortages. Built from existing WO status data;
     will become more granular once M.5 operation routing lands."""
     today_iso = ist_today().isoformat()
+    late = {"status": {"$nin": ["completed", "cancelled"]}, "due_date": {"$lt": today_iso, "$ne": ""}}
+    wo, ops, today = db.work_orders, db.wo_operations, {"date": {"$regex": f"^{today_iso}"}}
+    counted = lambda state: {"$sum": {"$cond": [{"$eq": ["$status", state]}, 1, 0]}}  # noqa: E731
 
-    active_wo = await db.work_orders.count_documents({"status": {"$in": ["planned", "in_progress", "qc"]}})
-    qc_pending = await db.work_orders.count_documents({"status": "qc"})
-    delayed_count = await db.work_orders.count_documents({
-        "status": {"$nin": ["completed", "cancelled"]},
-        "due_date": {"$lt": today_iso, "$ne": ""}
-    })
+    # One after another these took about six seconds on the live database, longer than the dashboard
+    # waited, so it showed zeros. None depends on another's answer, so they go together. Only items
+    # with a reorder level can be low, so the other thousands are not read at all.
+    (delayed_count, stage_rows, challans_today, invoices_today, items, delayed_list,
+     op_rows, running_machines, machines_total) = await asyncio.gather(
+        wo.count_documents(late),
+        wo.aggregate([
+            {"$match": {"status": {"$in": ["planned", "in_progress", "qc", "completed", "on_hold"]}}},
+            {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+        ]).to_list(20),
+        db.delivery_challans.count_documents(today),
+        db.invoices.count_documents(today),
+        db.items.find({"reorder_level": {"$nin": [0, None, "", "0"]}},
+                      {"_id": 0, "id": 1, "name": 1, "qty_on_hand": 1, "reorder_level": 1, "uom": 1, "sku": 1}).to_list(5000),
+        wo.find(late, {"_id": 0, "code": 1, "customer_name": 1, "product": 1, "due_date": 1, "status": 1,
+                       "priority": 1, "id": 1}).sort("due_date", 1).to_list(5),
+        ops.aggregate([
+            {"$match": {"status": {"$in": ["pending", "running", "hold", "done"]}}},
+            {"$group": {"_id": "$operation", "running": counted("running"), "pending": counted("pending"),
+                        "hold": counted("hold"), "done": counted("done")}},
+        ]).to_list(100),
+        ops.distinct("machine", {"status": "running", "machine": {"$nin": ["", None]}}),
+        db.machines.count_documents({"is_active": {"$ne": False}}),
+    )
 
-    stages_pipeline = [
-        {"$match": {"status": {"$in": ["planned", "in_progress", "qc", "completed", "on_hold"]}}},
-        {"$group": {"_id": "$status", "count": {"$sum": 1}}},
-    ]
-    stage_rows = await db.work_orders.aggregate(stages_pipeline).to_list(20)
     stage_map = {r["_id"]: r["count"] for r in stage_rows}
+    active_wo = sum(stage_map.get(k, 0) for k in ("planned", "in_progress", "qc"))
+    qc_pending = stage_map.get("qc", 0)
     workflow_stages = [
         {"stage": "Planned",     "key": "planned",     "count": stage_map.get("planned", 0),     "color": "slate"},
         {"stage": "In Progress", "key": "in_progress", "count": stage_map.get("in_progress", 0), "color": "blue"},
@@ -20392,63 +20435,21 @@ async def dashboard_shopfloor(user=Depends(get_current_user)):
         {"stage": "On Hold",     "key": "on_hold",     "count": stage_map.get("on_hold", 0),     "color": "red"},
         {"stage": "Completed",   "key": "completed",   "count": stage_map.get("completed", 0),   "color": "emerald"},
     ]
-
-    try:
-        challans_today = await db.delivery_challans.count_documents({"date": {"$regex": f"^{today_iso}"}})
-    except Exception: challans_today = 0
-    try:
-        invoices_today = await db.invoices.count_documents({"date": {"$regex": f"^{today_iso}"}})
-    except Exception: invoices_today = 0
     dispatches_today = challans_today + invoices_today
-
-    items = await db.items.find(
-        {}, {"_id": 0, "id": 1, "name": 1, "qty_on_hand": 1, "reorder_level": 1, "uom": 1, "sku": 1}
-    ).to_list(5000)
     low_stock = sorted((i for i in items if is_low_stock(i)),
                        key=lambda i: float(i.get("qty_on_hand") or 0) / float(i["reorder_level"]))
 
-    delayed_list = await db.work_orders.find(
-        {"status": {"$nin": ["completed", "cancelled"]}, "due_date": {"$lt": today_iso, "$ne": ""}},
-        {"_id": 0, "code": 1, "customer_name": 1, "product": 1, "due_date": 1, "status": 1, "priority": 1, "id": 1}
-    ).sort("due_date", 1).to_list(5)
-
-    # M.5 — operation-level live counts (MES). Group active operations by name.
-    operation_stages = []
-    try:
-        op_pipeline = [
-            {"$match": {"status": {"$in": ["pending", "running", "hold", "done"]}}},
-            {"$group": {
-                "_id": "$operation",
-                "running": {"$sum": {"$cond": [{"$eq": ["$status", "running"]}, 1, 0]}},
-                "pending": {"$sum": {"$cond": [{"$eq": ["$status", "pending"]}, 1, 0]}},
-                "hold":    {"$sum": {"$cond": [{"$eq": ["$status", "hold"]}, 1, 0]}},
-                "done":    {"$sum": {"$cond": [{"$eq": ["$status", "done"]}, 1, 0]}},
-            }},
-        ]
-        op_rows = await db.wo_operations.aggregate(op_pipeline).to_list(100)
-        for r in op_rows:
-            running = r.get("running", 0); pending = r.get("pending", 0); hold = r.get("hold", 0)
-            operation_stages.append({
-                "operation": r["_id"] or "—",
-                "running": running, "pending": pending, "hold": hold,
-                "done": r.get("done", 0),
-                "active": running + pending + hold,
-            })
-        operation_stages.sort(key=lambda x: x["active"], reverse=True)
-    except Exception:
-        operation_stages = []
+    # M.5 — operation-level live counts (MES), busiest first
+    operation_stages = sorted(({
+        "operation": r["_id"] or "—", "running": r["running"], "pending": r["pending"], "hold": r["hold"],
+        "done": r["done"], "active": r["running"] + r["pending"] + r["hold"],
+    } for r in op_rows), key=lambda x: x["active"], reverse=True)
 
     # Machine utilization — machines actively running an operation vs total active machines
-    try:
-        running_machines = await db.wo_operations.distinct("machine", {"status": "running", "machine": {"$nin": ["", None]}})
-        running_count = len([x for x in running_machines if x])
-        machines_total = await db.machines.count_documents({"is_active": {"$ne": False}})
-        if machines_total == 0:
-            allm = await db.wo_operations.distinct("machine", {"machine": {"$nin": ["", None]}})
-            machines_total = len([x for x in allm if x])
-        machine_util = round(running_count / machines_total * 100) if machines_total else None
-    except Exception:
-        running_count = 0; machines_total = 0; machine_util = None
+    running_count = len([x for x in running_machines if x])
+    if not machines_total:
+        machines_total = len([x for x in await ops.distinct("machine", {"machine": {"$nin": ["", None]}}) if x])
+    machine_util = round(running_count / machines_total * 100) if machines_total else None
 
     return {
         "active_wo": active_wo,

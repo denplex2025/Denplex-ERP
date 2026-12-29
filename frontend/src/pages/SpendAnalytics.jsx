@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import FYFilter from "@/components/erp/FYFilter";
 import { currentFYLabel, ALL_DATA } from "@/lib/fiscalYear";
 import { todayISO } from "@/lib/dates";
+import { inrShort } from "@/lib/currency";
 
 const fmtMonth = (m) => {
   if (!m) return m;
@@ -17,7 +18,7 @@ const fmtMonth = (m) => {
   return new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString("en-IN", { month: "short", year: "2-digit" });
 };
 
-/** Procurement > Inventory & Spend Analytics. Pure aggregation over existing purchase-bill data
+/** Procurement > Spend Analytics. Pure aggregation over existing purchase-bill data
  * (GET /reports/purchase-spend) — no new schema. Spend by supplier, month-over-month trend, and
  * top purchased items by amount, so purchasing habits/costs are visible without leaving the app. */
 export default function SpendAnalytics() {
@@ -48,7 +49,7 @@ export default function SpendAnalytics() {
     <div data-testid="spend-analytics-page">
       <PageHeader
         overline="Procurement"
-        title="Inventory & Spend Analytics"
+        title="Spend Analytics"
         subtitle="Real-time reporting on purchasing habits and costs — built from your existing purchase bill data."
       />
 
@@ -102,12 +103,12 @@ export default function SpendAnalytics() {
             <Card className="p-4">
               <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Spend by Supplier (Top 15)</div>
               {data.by_supplier.length === 0 ? <Empty label="No purchase bills in range." /> : (
-                <div className="h-72">
+                <div className="h-96">
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={data.by_supplier} layout="vertical" margin={{ left: 10, right: 20 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
-                      <XAxis type="number" fontSize={10} stroke="#64748b" tickFormatter={(v) => `₹${(v / 1000).toFixed(0)}k`} />
-                      <YAxis type="category" dataKey="supplier" width={140} fontSize={10} stroke="#64748b" tick={{ width: 130 }} />
+                      <XAxis type="number" fontSize={10} stroke="#64748b" tickFormatter={inrShort} />
+                      <YAxis type="category" dataKey="supplier" width={150} interval={0} fontSize={10.5} stroke="#64748b" tickFormatter={(v) => (v.length > 24 ? `${v.slice(0, 23)}…` : v)} />
                       <Tooltip formatter={(v) => inr(v)} />
                       <Bar dataKey="amount" fill="#dc2626" radius={[0, 3, 3, 0]} />
                     </BarChart>
@@ -130,7 +131,7 @@ export default function SpendAnalytics() {
                       </defs>
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                       <XAxis dataKey="label" fontSize={10} stroke="#64748b" />
-                      <YAxis fontSize={10} stroke="#64748b" tickFormatter={(v) => `₹${(v / 1000).toFixed(0)}k`} />
+                      <YAxis fontSize={10} stroke="#64748b" tickFormatter={inrShort} />
                       <Tooltip formatter={(v) => inr(v)} />
                       <Area type="monotone" dataKey="amount" stroke="#dc2626" fill="url(#spendG)" />
                     </AreaChart>

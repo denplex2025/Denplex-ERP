@@ -1,6 +1,4 @@
-import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import api from "@/lib/api";
 import { Card } from "@/components/erp/Primitives";
 import { ChevronRight, Factory } from "lucide-react";
 
@@ -58,13 +56,4 @@ export default function WorkflowBar({ stages, onStageClick }) {
       </div>
     </Card>
   );
-}
-
-/** Standalone connected wrapper — fetches shop-floor data itself. Use this on the Dashboard. */
-export function LiveWorkflowBar() {
-  const [data, setData] = useState(null);
-  useEffect(() => {
-    api.get("/dashboard/shopfloor").then(r => setData(r.data)).catch(() => {});
-  }, []);
-  return <WorkflowBar stages={data?.workflow_stages} />;
 }

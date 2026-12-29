@@ -120,7 +120,7 @@ export function PartyDualPane({ testid, overline, title, subtitle, show: startSh
   };
 
   // The toggle in the details pane: changes only which side(s) the company is on.
-  const setRole = (row, role) => post({ role, name: row.name, customer_id: row.customer_id, supplier_id: row.supplier_id }, `${row.name}: ${roleLabel(role).toLowerCase()}`);
+  const setRole = (row, role) => window.confirm(`Mark ${row.name} as ${role === "both" ? "both customer and supplier" : `a ${role} only`}?`) && post({ role, name: row.name, customer_id: row.customer_id, supplier_id: row.supplier_id }, `${row.name}: ${roleLabel(role).toLowerCase()}`);
 
   const del = async (row) => {
     if (!window.confirm(`Delete ${row.name}${row.role === "both" ? ", as a customer and as a supplier" : ""}? You can restore it from the Recycle Bin.`)) return;
@@ -154,7 +154,7 @@ export function PartyDualPane({ testid, overline, title, subtitle, show: startSh
 
       {headerExtra && <div className="mb-4 -mt-3">{headerExtra}</div>}
 
-      <div className="grid grid-cols-1 lg:grid-cols-[360px_1fr] gap-4 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
         <Card className="overflow-hidden">
           <div className="p-3 border-b border-slate-200">
             <div className="relative">

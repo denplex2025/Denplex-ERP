@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import api from "@/lib/api";
+import { qty } from "@/lib/currency";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Th, Td, Empty, inr, fmtDate } from "@/components/erp/Primitives";
@@ -94,7 +95,7 @@ export function ItemLedgerPanel({ itemId, onStockIn, onStockOut, onTransfer, onA
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-3 text-sm bg-slate-50 border border-slate-200 rounded-sm p-4">
-        <div><span className="text-slate-500 block text-xs uppercase tracking-wider">On Hand</span> {item.qty_on_hand} {item.uom}</div>
+        <div><span className="text-slate-500 block text-xs uppercase tracking-wider">On Hand</span> {qty(item.qty_on_hand)} {item.uom}</div>
         <div><span className="text-slate-500 block text-xs uppercase tracking-wider">In Process</span> {item.qty_in_process || 0} {item.uom}</div>
         <div><span className="text-slate-500 block text-xs uppercase tracking-wider">Reorder Level</span> {item.reorder_level || 0} {item.uom}</div>
         <div><span className="text-slate-500 block text-xs uppercase tracking-wider">Stock Value</span> <span className="font-display font-bold">{inr(stockValue)}</span></div>

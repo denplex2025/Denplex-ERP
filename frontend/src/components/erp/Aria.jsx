@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import api from "@/lib/api";
 import { Input } from "@/components/ui/input";
 import { Sparkles, Send, X } from "lucide-react";
-import { useDraggable } from "@/lib/useDraggable";
 
 const SUGGESTIONS = [
   "Total outstanding receivable?",
@@ -12,13 +11,27 @@ const SUGGESTIONS = [
   "Which items are low on stock?",
 ];
 
+/** Opens the assistant from the top bar. It used to float over the page, where it covered row buttons. */
+export function AriaButton({ compact }) {
+  return (
+    <button type="button" onClick={() => window.dispatchEvent(new Event("aria:open"))} aria-label="Open ARIA assistant" data-testid="aria-open"
+      className={`inline-flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-700 text-white text-sm font-semibold transition-colors shrink-0 ${compact ? "h-11 w-11 rounded-md" : "h-9 px-3 rounded-sm"}`}>
+      <Sparkles className="h-4 w-4" />{!compact && "ARIA"}
+    </button>
+  );
+}
+
 export default function Aria() {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const endRef = useRef(null);
-  const { style: dragStyle, onPointerDown, wasDragged } = useDraggable("aria-launcher-pos", { right: 24, bottom: 24 });
+  useEffect(() => {
+    const show = () => setOpen(true);
+    window.addEventListener("aria:open", show);
+    return () => window.removeEventListener("aria:open", show);
+  }, []);
 
   useEffect(() => { if (open) endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, busy, open]);
 
@@ -43,21 +56,8 @@ export default function Aria() {
 
   return (
     <>
-      {/* Launcher button */}
-      {!open && (
-        <button
-          onClick={() => { if (!wasDragged()) setOpen(true); }}
-          onPointerDown={onPointerDown}
-          style={dragStyle}
-          aria-label="Open ARIA assistant — drag to reposition"
-          data-erp-float className="fixed z-40 flex items-center gap-2 rounded-full bg-red-600 hover:bg-red-700 text-white shadow-lg pl-3 pr-4 py-3 transition-colors cursor-grab active:cursor-grabbing touch-none select-none">
-          <Sparkles className="h-5 w-5" />
-          <span className="font-semibold text-sm">ARIA</span>
-        </button>
-      )}
-
       {/* Slide-in panel (right) */}
-      <div className={`fixed top-0 right-0 z-50 h-full w-full sm:w-[400px] bg-white border-l border-slate-200 shadow-2xl flex flex-col transition-transform duration-300 ${open ? "translate-x-0" : "translate-x-full"}`}>
+      <div className={`fixed top-0 right-0 z-50 h-full w-full sm:w-[400px] bg-white border-l border-slate-200 flex flex-col transition-transform duration-300 ${open ? "translate-x-0 shadow-2xl" : "translate-x-full"}`}>
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-gradient-to-r from-red-600 to-red-700 text-white">
           <div className="flex items-center gap-2">
             <div className="h-8 w-8 rounded-full bg-white/20 flex items-center justify-center"><Sparkles className="h-4 w-4" /></div>

@@ -107,6 +107,11 @@ export default function FinancialStatements() {
             <Button onClick={loadPnl} disabled={loading} className="rounded-sm bg-red-600 hover:bg-red-700">{loading ? "Loading…" : "Run"}</Button>
             <Exports kind="pnl" />
           </div>
+          {pnl && !pnl.opening_stock && pnl.closing_stock > 0 && (
+            <div className="border border-amber-300 bg-amber-50 text-amber-900 rounded-md p-3 mb-4 text-sm" data-testid="opening-stock-missing">
+              <strong>Profit may be shown too high.</strong> Your stock in hand of {inr(pnl.closing_stock)} is counted, but the stock you started with is not filled in. Enter Opening Stock above and save.
+            </div>
+          )}
           {pnl && <Pnl d={pnl} />}
         </>
       )}
