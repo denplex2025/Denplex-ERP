@@ -24,7 +24,7 @@ import PdfFrame from "@/components/erp/PdfFrame";
 
 const GODOWNS = ["All", "Vatva", "Santej"];
 const DEFAULT_COL_WIDTHS = { date: 108, code: 112, party: null, amount: 108, balance: 108, dueDate: 108, status: 110 };
-const ACTIONS_WIDTH = 220;
+const ACTIONS_WIDTH = 250; // seven 28 px buttons, the 4 px between them, and the cell padding
 const EMPTY_FILTERS = {
   code: { category: "contains", value: "" },
   party: { category: "contains", value: "" },
