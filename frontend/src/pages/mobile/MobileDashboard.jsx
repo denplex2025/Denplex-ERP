@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { inr, inrShort } from "@/lib/mobileData";
+import { qty } from "@/lib/currency";
 import { canSeeMoney, MASKED_AMOUNT } from "@/lib/roleAccess";
 import { BarChart, Bar, XAxis, ResponsiveContainer, Cell } from "recharts";
 import { TrendingDown, TrendingUp, ChevronRight, ChevronDown, PackageX } from "lucide-react";
@@ -121,7 +122,7 @@ export default function MobileDashboard() {
                 {d.lowStock.slice(0, stockOpen ? 25 : 3).map((it, idx) => (
                   <div key={it.id || idx} className="flex items-center justify-between text-xs py-1">
                     <span className="text-neutral-600 truncate mr-2">{it.name}</span>
-                    <span className="text-red-500 font-medium flex-shrink-0 tabular-nums">{it.shortfall}</span>
+                    <span className="text-red-500 font-medium flex-shrink-0 tabular-nums">{qty(it.stock)} {it.uom} <span className="text-neutral-400 font-normal">of {qty(it.level)}</span></span>
                   </div>
                 ))}
                 {stockOpen && d.lowStock.length > 25 && (

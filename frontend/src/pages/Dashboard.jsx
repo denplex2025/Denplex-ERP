@@ -10,10 +10,11 @@ import {
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
   PieChart, Pie, Cell,
 } from "recharts";
-import { LiveWorkflowBar } from "@/components/erp/WorkflowBar";
+import WorkflowBar from "@/components/erp/WorkflowBar";
 import StatusBadge from "@/components/erp/StatusBadge";
 import { PageHeader, fmtDate } from "@/components/erp/Primitives";
 import { todayISO } from "@/lib/dates";
+import { inrShort, qty } from "@/lib/currency";
 
 const fmtINR = (n) =>
   new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(n || 0);
@@ -29,7 +30,8 @@ const asArr = (v) => Array.isArray(v) ? v : [];
 // API calls landed at different times.
 const Skel = ({ className = "" }) => <div className={`bg-slate-200 rounded animate-pulse ${className}`} />;
 
-function MetricTile({ icon: Icon, label, value, sublabel, color = "slate", to, loading }) {
+function MetricTile({ icon: Icon, label, value, sublabel, color = "slate", to, loading, failed }) {
+  if (failed) { value = "—"; sublabel = "Could not load"; color = "slate"; }
   const colorMap = {
     blue:    { bg: "bg-blue-50",    text: "text-blue-700",    icon: "text-blue-600",    border: "border-l-blue-500" },
     red:     { bg: "bg-red-50",     text: "text-red-700",     icon: "text-red-600",     border: "border-l-red-600" },
@@ -43,13 +45,13 @@ function MetricTile({ icon: Icon, label, value, sublabel, color = "slate", to, l
       <CardContent className="p-4">
         <div className="flex items-start justify-between">
           <div className="flex-1 min-w-0">
-            <div className="text-xs font-medium text-slate-500 uppercase tracking-wider truncate">{label}</div>
+            <div className="text-xs font-medium text-slate-500 uppercase tracking-wider leading-tight">{label}</div>
             {loading ? <Skel className="h-8 w-14 mt-1.5" /> : <div className={`text-3xl font-bold ${c.text} mt-1 leading-tight`}>{value}</div>}
             {sublabel && !loading && <div className="text-xs text-slate-500 mt-1 truncate">{sublabel}</div>}
             {loading && <Skel className="h-3 w-20 mt-1.5" />}
           </div>
-          <div className={`${c.bg} ${c.icon} rounded-lg p-2 ml-2 flex-shrink-0`}>
-            <Icon className="w-5 h-5" />
+          <div className={`${c.bg} ${c.icon} rounded-lg p-1.5 ml-1.5 flex-shrink-0`}>
+            <Icon className="w-4 h-4" />
           </div>
         </div>
       </CardContent>
@@ -60,6 +62,7 @@ function MetricTile({ icon: Icon, label, value, sublabel, color = "slate", to, l
 
 export default function Dashboard() {
   const [shopfloor, setShopfloor] = useState(null);
+  const [failed, setFailed] = useState({});   // parts that did not load: shown as such, never as zero
   const [stats, setStats] = useState({
     receivable: 0, payable: 0, today_sales: 0, month_sales: 0,
     recent_wo: [], low_stock: [], sales_trend: [],
@@ -72,13 +75,15 @@ export default function Dashboard() {
   const [loadingWO, setLoadingWO] = useState(true);
 
   useEffect(() => {
-    // Parallel fetch with 6s timeout so a slow endpoint can't hang the page
-    const withTimeout = (p, ms = 6000) =>
+    // Each part loads on its own; one that takes longer than this is shown as not loaded.
+    const withTimeout = (p, ms = 25000) =>
       Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]);
+
+    const miss = (part) => (e) => { console.warn(`${part} slow/failed:`, e.message); setFailed((f) => ({ ...f, [part]: true })); };
 
     withTimeout(api.get("/dashboard/shopfloor", { silent: true }))
       .then((r) => setShopfloor(r.data))
-      .catch((e) => { console.warn("shopfloor slow/failed:", e.message); setShopfloor({}); });
+      .catch(miss("shopfloor"));
 
     // BUG FIX (2026-08-18): this used to call a single /dashboard/summary endpoint that was never
     // implemented in the backend — it always 404'd, silently swallowed by the .catch() below, so
@@ -92,7 +97,7 @@ export default function Dashboard() {
         recent_wo: r.data?.recent_wo || [],
         low_stock: r.data?.low_stock_items || [],
       })))
-      .catch((e) => console.warn("stats slow/failed:", e.message))
+      .catch(miss("wo"))
       .finally(() => setLoadingWO(false));
 
     withTimeout(api.get("/dashboard/receivable-payable", { silent: true }))
@@ -101,7 +106,7 @@ export default function Dashboard() {
         receivable: r.data?.receivable_total || 0,
         payable: r.data?.payable_total || 0,
       })))
-      .catch((e) => console.warn("receivable-payable slow/failed:", e.message))
+      .catch(miss("rp"))
       .finally(() => setLoadingRP(false));
 
     withTimeout(api.get("/dashboard/sales-trend", { silent: true, params: { days: 30 } }))
@@ -119,11 +124,11 @@ export default function Dashboard() {
           sales_trend: series.map((d) => ({ date: d.date, amount: d.total })),
         }));
       })
-      .catch((e) => console.warn("sales-trend slow/failed:", e.message))
+      .catch(miss("trend"))
       .finally(() => setLoadingTrend(false));
   }, []);
 
-  const shopfloorLoading = shopfloor === null;
+  const shopfloorLoading = shopfloor === null && !failed.shopfloor;
   const m = shopfloor || {};
   const late = asArr(m.delayed_list);
   const low = asArr(m.low_stock_top);
@@ -149,7 +154,7 @@ export default function Dashboard() {
         title="Dashboard"
         subtitle="Shop floor, money in and out, and what needs attention today."
       />
-      <LiveWorkflowBar />
+      {shopfloorLoading ? <Skel className="h-[118px] w-full" /> : <WorkflowBar stages={stages} />}
 
       <div>
         <div className="flex items-center justify-between mb-3">
@@ -159,27 +164,27 @@ export default function Dashboard() {
           </Link>
         </div>
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-          <MetricTile icon={Factory} label="Active WO" value={activeWO} loading={shopfloorLoading}
+          <MetricTile icon={Factory} label="Active WO" value={activeWO} loading={shopfloorLoading} failed={failed.shopfloor}
             sublabel={`${stages.find((s) => s.key === "in_progress")?.count || 0} running`}
             color="blue" to="/app/work-orders" />
-          <MetricTile icon={AlertTriangle} label="Delayed Jobs" loading={shopfloorLoading}
+          <MetricTile icon={AlertTriangle} label="Delayed Jobs" loading={shopfloorLoading} failed={failed.shopfloor}
             value={m.delayed_jobs || 0}
             sublabel={m.delayed_jobs ? "Past due date" : "On schedule"}
             color={m.delayed_jobs ? "red" : "slate"}
             to="/app/work-orders?show=late" />
-          <MetricTile icon={ClipboardCheck} label="QC Pending" value={qcPending} loading={shopfloorLoading}
+          <MetricTile icon={ClipboardCheck} label="QC Pending" value={qcPending} loading={shopfloorLoading} failed={failed.shopfloor}
             sublabel={qcPending ? "Awaiting inspection" : "Clear"}
             color={qcPending ? "amber" : "slate"} to="/app/qc" />
-          <MetricTile icon={Truck} label="Today Dispatches" loading={shopfloorLoading}
+          <MetricTile icon={Truck} label="Today Dispatches" loading={shopfloorLoading} failed={failed.shopfloor}
             value={m.today_dispatches || 0}
             sublabel={completedToday ? `${completedToday} completed today` : "—"}
             color="emerald" to="/app/docs/delivery-challans" />
-          <MetricTile icon={PackageX} label="Material Shortage" loading={shopfloorLoading}
+          <MetricTile icon={PackageX} label="Material Shortage" loading={shopfloorLoading} failed={failed.shopfloor}
             value={m.material_shortage || 0}
             sublabel={m.material_shortage ? "Below reorder" : "Adequate"}
             color={m.material_shortage ? "red" : "slate"}
             to="/app/inventory?show=low" />
-          <MetricTile icon={Gauge} label="Machine Util" loading={shopfloorLoading}
+          <MetricTile icon={Gauge} label="Machine Util" loading={shopfloorLoading} failed={failed.shopfloor}
             value={m.machine_utilization_pct == null ? "—" : `${m.machine_utilization_pct}%`}
             sublabel={m.machines_total ? `${m.machines_running || 0}/${m.machines_total} running` : "Add machines"}
             color={m.machine_utilization_pct == null ? "slate" : (m.machine_utilization_pct >= 70 ? "emerald" : (m.machine_utilization_pct >= 40 ? "amber" : "red"))}
@@ -203,7 +208,7 @@ export default function Dashboard() {
                 {[0, 1, 2].map((i) => <Skel key={i} className="h-6 w-full" />)}
               </div>
             ) : late.length === 0 ? (
-              <div className="text-xs text-slate-400 py-6 text-center">No delayed jobs</div>
+              <div className="text-xs text-slate-400 py-6 text-center">{failed.shopfloor ? "Could not load" : "No delayed jobs"}</div>
             ) : (
               <div className="space-y-2">
                 {late.map((j, i) => (
@@ -235,14 +240,14 @@ export default function Dashboard() {
                 {[0, 1, 2].map((i) => <Skel key={i} className="h-6 w-full" />)}
               </div>
             ) : low.length === 0 ? (
-              <div className="text-xs text-slate-400 py-6 text-center">No shortages</div>
+              <div className="text-xs text-slate-400 py-6 text-center">{failed.shopfloor ? "Could not load" : "No shortages"}</div>
             ) : (
               <div className="space-y-2">
                 {low.map((it, i) => (
                   <div key={i} className="flex items-center justify-between text-xs border-b border-slate-100 pb-1">
                     <div className="flex-1 min-w-0">
                       <div className="font-medium text-slate-700 truncate">{it.name || it.sku}</div>
-                      <div className="text-slate-500">Stock: {it.qty_on_hand ?? 0} / Reorder: {it.reorder_level ?? "—"}</div>
+                      <div className="text-slate-500">Stock: {qty(it.qty_on_hand)} / Reorder: {it.reorder_level ?? "—"}</div>
                     </div>
                     <StatusBadge status="rejected" label="LOW" />
                   </div>
@@ -274,13 +279,13 @@ export default function Dashboard() {
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="date" fontSize={10} stroke="#64748b" />
-                <YAxis fontSize={10} stroke="#64748b" tickFormatter={(v) => `₹${(v / 1000).toFixed(0)}k`} />
+                <YAxis fontSize={10} stroke="#64748b" tickFormatter={inrShort} />
                 <Tooltip formatter={(v) => `₹${fmtINR(v)}`} />
                 <Area type="monotone" dataKey="amount" stroke="#3b82f6" fill="url(#salesG)" />
               </AreaChart>
             </ResponsiveContainer>
           ) : (
-            <div className="h-full flex items-center justify-center text-xs text-slate-400">No sales in the last 30 days</div>
+            <div className="h-full flex items-center justify-center text-xs text-slate-400">{failed.trend ? "Could not load" : "No sales in the last 30 days"}</div>
           )}
         </CardContent>
       </Card>
@@ -297,7 +302,7 @@ export default function Dashboard() {
                 </div>
                 {loadingRP ? <Skel className="h-8 w-28 mb-1" /> : (
                   <div className="text-2xl font-bold text-emerald-700 flex items-center">
-                    <IndianRupee className="w-5 h-5" />{fmtINR(stats.receivable)}
+                    {failed.rp ? "—" : <><IndianRupee className="w-5 h-5" />{fmtINR(stats.receivable)}</>}
                   </div>
                 )}
                 <Link to="/app/payments-in" className="text-xs text-blue-600 hover:underline">Manage payments →</Link>
@@ -312,7 +317,7 @@ export default function Dashboard() {
                 </div>
                 {loadingRP ? <Skel className="h-8 w-28 mb-1" /> : (
                   <div className="text-2xl font-bold text-red-700 flex items-center">
-                    <IndianRupee className="w-5 h-5" />{fmtINR(stats.payable)}
+                    {failed.rp ? "—" : <><IndianRupee className="w-5 h-5" />{fmtINR(stats.payable)}</>}
                   </div>
                 )}
                 <Link to="/app/payments-out" className="text-xs text-blue-600 hover:underline">Manage payments →</Link>
@@ -324,7 +329,7 @@ export default function Dashboard() {
                 <div className="text-xs font-medium text-slate-500 uppercase tracking-wider mb-1">Today Sales</div>
                 {loadingTrend ? <Skel className="h-8 w-28 mb-1" /> : (
                   <div className="text-2xl font-bold text-slate-700 flex items-center">
-                    <IndianRupee className="w-5 h-5" />{fmtINR(stats.today_sales)}
+                    {failed.trend ? "—" : <><IndianRupee className="w-5 h-5" />{fmtINR(stats.today_sales)}</>}
                   </div>
                 )}
                 <div className="text-xs text-slate-400 mt-1">Invoices issued today</div>
@@ -336,7 +341,7 @@ export default function Dashboard() {
                 <div className="text-xs font-medium text-slate-500 uppercase tracking-wider mb-1">Month Sales</div>
                 {loadingTrend ? <Skel className="h-8 w-28 mb-1" /> : (
                   <div className="text-2xl font-bold text-slate-700 flex items-center">
-                    <IndianRupee className="w-5 h-5" />{fmtINR(stats.month_sales)}
+                    {failed.trend ? "—" : <><IndianRupee className="w-5 h-5" />{fmtINR(stats.month_sales)}</>}
                   </div>
                 )}
                 <div className="text-xs text-slate-400 mt-1">This month to date</div>
@@ -354,7 +359,7 @@ export default function Dashboard() {
               {loadingRP ? (
                 <Skel className="h-28 w-28 rounded-full" />
               ) : rpPie.length === 0 ? (
-                <div className="text-xs text-slate-400 text-center py-6">No receivable or payable on record</div>
+                <div className="text-xs text-slate-400 text-center py-6">{failed.rp ? "Could not load" : "No receivable or payable on record"}</div>
               ) : (
                 <div className="w-full h-40 flex items-center gap-3">
                   <ResponsiveContainer width="60%" height="100%">
@@ -391,7 +396,7 @@ export default function Dashboard() {
               {[0, 1, 2, 3].map((i) => <Skel key={i} className="h-5 w-full" />)}
             </div>
           ) : asArr(stats.recent_wo).length === 0 ? (
-            <div className="text-xs text-slate-400 py-6 text-center">No recent work orders</div>
+            <div className="text-xs text-slate-400 py-6 text-center">{failed.wo ? "Could not load" : "No recent work orders"}</div>
           ) : (
             <div className="space-y-1">
               {asArr(stats.recent_wo).slice(0, 6).map((wo, i) => (

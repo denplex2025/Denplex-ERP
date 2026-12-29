@@ -347,8 +347,8 @@ export default function MarketingDashboard() {
       ) : null}
 
       <Card className="mb-4 grid grid-cols-2 lg:grid-cols-5 divide-x divide-y lg:divide-y-0 divide-slate-100">
-        <Figure testid="kpi-fb" color={FB} label="Facebook followers" value={fb.connected ? n(fb.followers) : "—"} hint={fb.connected ? fb.name : "Not connected"} />
-        <Figure testid="kpi-ig" color={IG} label="Instagram followers" value={ig.connected ? n(ig.followers) : "—"} hint={ig.connected ? `@${ig.username}` : "Not connected"} />
+        <Figure testid="kpi-fb" color={FB} label="Facebook followers" value={fb.connected ? n(fb.followers) : "—"} hint={data ? (fb.connected ? fb.name : "Not connected") : "Loading…"} />
+        <Figure testid="kpi-ig" color={IG} label="Instagram followers" value={ig.connected ? n(ig.followers) : "—"} hint={data ? (ig.connected ? `@${ig.username}` : "Not connected") : "Loading…"} />
         <Figure testid="kpi-reach" color="#475569" label={`People reached, ${period} days`} value={fb.connected || ig.connected ? n(reach) : "—"} hint="Facebook and Instagram together" />
         <Figure testid="kpi-wa" color={WA} label="WhatsApp enquiries" value={wa.connected ? n(wa.enquiry_chats) : "—"} hint={wa.connected ? `of ${n(wa.chats)} chats this week, suppliers left out` : "No chats counted yet"} />
         <Figure testid="kpi-leads" color="#b91c1c" label="Leads from ads" value={n(data?.leads?.meta_ads ?? 0)} hint="Added to Sales, Leads" />

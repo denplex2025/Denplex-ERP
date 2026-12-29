@@ -14,7 +14,7 @@ import { BookUser, Edit, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { roleLabel } from "@/lib/companies";
 
-const DEFAULT_COL_WIDTHS = { type: 110, number: 130, date: 100, total: 110, balance: 110, dueDate: 100, status: 100 };
+const DEFAULT_COL_WIDTHS = { type: 118, number: 118, date: 118, total: 118, balance: 118, dueDate: 118, status: 104 };
 
 const EMPTY_FILTERS = {
   types: [],
@@ -34,7 +34,7 @@ export function PartyLedgerPanel({ pid, kind, onEdit, onDelete, compact, control
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [filters, setFilters] = useState(EMPTY_FILTERS);
-  const [colWidths, startResize] = useColumnWidths("colw:party-ledger", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:party-ledger:2", DEFAULT_COL_WIDTHS);
 
   useEffect(() => {
     if (!pid) { setData(null); return; }
@@ -109,7 +109,7 @@ export function PartyLedgerPanel({ pid, kind, onEdit, onDelete, compact, control
         <div className="col-span-2"><span className="text-slate-500">Address:</span> {party.address || "—"}</div>
         <div className="col-span-2 pt-2 border-t border-slate-200 mt-1">
           <span className="text-slate-500">Net Outstanding{hasActiveFilters ? " (filtered)" : ""}:</span>{" "}
-          <span className={`font-display font-bold ${net > 0.005 ? "text-red-600" : net < -0.005 ? "text-emerald-600" : "text-slate-900"}`} data-testid="party-net">
+          <span className={`font-display font-bold ${net > 0.005 ? "text-emerald-700" : net < -0.005 && data.kind !== "customer" ? "text-red-600" : "text-slate-900"}`} data-testid="party-net">
             {inr(Math.abs(net))} {net > 0.005 ? "to receive" : net < -0.005 ? (data.kind === "customer" ? "paid in advance" : "to pay") : ""}
           </span>
           {data.kind === "both" && <span className="text-slate-500"> ({inr(owed.customer)} on sales, {inr(owed.supplier)} on purchases)</span>}

@@ -93,8 +93,8 @@ function DocTypeList({ kind, cfg }) {
                 <tbody>
                   {list.page.map(r => (
                     <tr key={r.id} className="border-t border-slate-100 hover:bg-slate-50">
-                      <td className="px-4 py-2 font-mono-tech text-xs">{r.code}</td>
-                      <td className="px-4 py-2 text-xs text-slate-600">{fmtDate(r.date)}</td>
+                      <td className="px-4 py-2 font-mono-tech text-xs whitespace-nowrap">{r.code}</td>
+                      <td className="px-4 py-2 text-xs text-slate-600 whitespace-nowrap">{fmtDate(r.date)}</td>
                       <td className="px-4 py-2 truncate max-w-[260px]">{r[cfg.party] || "—"}</td>
                       <td className="px-4 py-2 text-right font-mono-tech">{inr(r.total)}</td>
                       <td className="px-4 py-2">{r.status ? <StatusBadge status={r.status} /> : "—"}</td>

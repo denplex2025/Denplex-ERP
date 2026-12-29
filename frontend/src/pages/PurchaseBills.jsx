@@ -105,9 +105,11 @@ export default function PurchaseBills() {
     for (const b of baseFiltered) {
       const s = settled[b.id] || 0;
       const cls = classify(b, s);
-      const bal = (Number(b.total) || 0) - s;
-      if (cls === "paid") paid += Number(b.total) || 0;
-      else if (cls === "overdue") overdue += bal;
+      const total = Number(b.total) || 0;
+      if (cls === "paid") { paid += total; continue; }
+      const bal = total - s;
+      paid += s;   // the paid part of a part-paid bill
+      if (cls === "overdue") overdue += bal;
       else unpaid += bal;
     }
     return { paid, unpaid, overdue, total: paid + unpaid + overdue };

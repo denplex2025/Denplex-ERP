@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import api from "@/lib/api";
+import { qty } from "@/lib/currency";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -199,7 +200,7 @@ export default function Inventory() {
               ))}
             </div>
           )}
-          <div className="grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-4 items-start">
+          <div className="grid grid-cols-1 lg:grid-cols-[340px_minmax(0,1fr)] gap-4 items-start">
             <Card className="overflow-hidden">
               <div className="p-3 border-b border-slate-200">
                 <div className="relative">
@@ -233,7 +234,7 @@ export default function Inventory() {
                           <div className="text-sm font-medium text-slate-900 truncate">{it.name}</div>
                           <div className="text-xs text-slate-500 font-mono-tech truncate">{it.sku}</div>
                         </div>
-                        <span className={`font-mono-tech text-xs shrink-0 ${isLow(it) ? "text-red-700 font-semibold" : "text-slate-600"}`}>{it.qty_on_hand} {it.uom}</span>
+                        <span className={`font-mono-tech text-xs shrink-0 ${isLow(it) ? "text-red-700 font-semibold" : "text-slate-600"}`}>{qty(it.qty_on_hand)} {it.uom}</span>
                       </div>
                     </div>
                   ))
@@ -268,7 +269,7 @@ export default function Inventory() {
                       <Td>{fmtDate(m.created_at)}</Td>
                       <Td>{m.item_name} <span className="text-xs text-slate-500 font-mono-tech">({m.item_sku})</span></Td>
                       <Td className="uppercase text-xs font-semibold">{m.type}</Td>
-                      <Td><span className="font-mono-tech">{m.qty}</span></Td>
+                      <Td><span className="font-mono-tech">{qty(m.qty)}</span></Td>
                       <Td className="text-xs">{m.type === "transfer" ? `${m.location} → ${m.to_location}` : (m.location || "—")}</Td>
                       <Td className="font-mono-tech text-xs">{m.ref || "—"}</Td>
                       <Td>{m.by_user}</Td>
@@ -293,7 +294,7 @@ export default function Inventory() {
                         <Td>{a.date}</Td>
                         <Td>{a.item_name} <span className="text-xs text-slate-500 font-mono-tech">({a.item_sku})</span></Td>
                         <Td><span className={`uppercase text-xs font-semibold ${a.adj_type === "add" ? "text-emerald-700" : "text-red-700"}`}>{a.adj_type === "add" ? "+ Add" : "− Reduce"}</span></Td>
-                        <Td><span className="font-mono-tech">{a.qty}</span></Td>
+                        <Td><span className="font-mono-tech">{qty(a.qty)}</span></Td>
                         <Td className="text-xs">{a.reason}</Td>
                         <Td className="font-mono-tech text-xs">{a.value ? `₹${a.value}` : "—"}</Td>
                         <Td className="font-mono-tech text-xs">{a.qty_before} → {a.qty_after}</Td>

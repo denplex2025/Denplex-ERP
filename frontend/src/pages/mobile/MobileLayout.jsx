@@ -61,7 +61,7 @@ function Shell() {
     <div className="min-h-screen bg-[#F7F6F4] flex flex-col">
       <header className="sticky top-0 z-30 bg-[#171717] px-3 h-14 flex items-center justify-between border-b-2 border-red-600">
         <div className="flex items-center gap-2.5 min-w-0">
-          <img src="/denplex-logo.png" alt="" className="h-8 w-8 rounded-md object-cover flex-shrink-0" />
+          <img src="/denplex-logo.png" alt="" className="h-8 w-8 rounded-md object-contain bg-white p-0.5 flex-shrink-0" />
           <div className="min-w-0">
             <div className="font-display font-bold text-white text-[15px] truncate leading-tight">{COMPANY_FULL}</div>
             <div className="text-[10px] text-neutral-400 leading-tight mt-0.5 flex items-center gap-1">

@@ -223,9 +223,23 @@ button > svg.lucide, a > svg.lucide { flex-shrink: 0; }
   .erp-safe-bottom { padding-bottom: calc(0.75rem + env(safe-area-inset-bottom)) !important; }
 }
 
-/* The ARIA and quick-action buttons float bottom-right; on a page with a save bar they lift above
-   it so they never sit on top of the Save button. */
-body:has(.erp-savebar) [data-erp-float] { translate: 0 -64px; }
+/* While anything loads, a thin line runs along the very top of the window. */
+.erp-progress { position: fixed; inset: 0 0 auto; height: 3px; z-index: 100; overflow: hidden; pointer-events: none; }
+.erp-progress::before {
+  content: ""; position: absolute; inset: 0 auto 0 0; width: 35%;
+  background: var(--erp-accent, #D1001C); animation: erp-progress 1.1s ease-in-out infinite;
+}
+@keyframes erp-progress { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+
+/* When a list is wider than the screen it scrolls sideways, but the row's buttons stay in view. */
+@media (min-width: 640px) {
+  :is(table.erp-stack, table.erp-pin):has(tbody td:last-child button) :is(th, td):last-child:not([colspan]) {
+    position: sticky; right: 0; z-index: 1; background-color: var(--erp-cell, #fff);
+  }
+  thead tr { --erp-cell: var(--erp-head); }
+  tbody tr:hover { --erp-cell: #f8fafc; }
+  thead.sticky { z-index: 2; }
+}
 @media (max-width: 639px) {
   /* Cells under an unnamed column (usually the row's buttons) line up at the end of the card. */
   table.erp-stack td[data-l=""] { justify-content: flex-end; }

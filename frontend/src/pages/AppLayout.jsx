@@ -12,8 +12,8 @@ import {
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
 import GlobalSpinner from "@/components/erp/GlobalSpinner";
-import FloatingActions from "@/components/erp/FloatingActions";
-import Aria from "@/components/erp/Aria";
+import QuickActions from "@/components/erp/QuickActions";
+import Aria, { AriaButton } from "@/components/erp/Aria";
 import SidebarNav from "@/components/erp/SidebarNav";
 import useNewItems from "@/hooks/useNewItems";
 import { ReceiptIcon, hydrateCurrency } from "@/lib/currency";
@@ -151,7 +151,7 @@ const NAV_GROUPS = [
       { to: "/app/proforma", label: "Proforma Invoice", icon: FileCheck2, testid: "nav-proforma" },
       { to: "/app/docs/sale-orders", label: "Sale Orders", icon: Files, testid: "nav-sale-orders" },
       { to: "/app/sale-orders/new", label: "New Sale Order", icon: FilePlus2, testid: "nav-so-new", end: true },
-      { to: "/app/email-docs", label: "POs & Payments from Email", icon: MailCheck, testid: "nav-email-docs" },
+      { to: "/app/email-docs", label: "POs & Payments Email", icon: MailCheck, testid: "nav-email-docs" },
       { to: "/app/tenders", label: "Tenders", icon: FileSearch, testid: "nav-tenders" },
       { to: "/app/people", label: "People Directory", icon: Contact, testid: "nav-people" },
       { to: "/app/docs/delivery-challans", label: "Delivery Challans", icon: Truck, testid: "nav-delivery-challans" },
@@ -171,7 +171,7 @@ const NAV_GROUPS = [
     items: [
       { to: "/app/accounting", label: "Accounting", icon: Calculator, testid: "nav-accounting" },
       { to: "/app/gst-reports", label: "GST Reports", icon: Landmark, testid: "nav-gst-reports" },
-      { to: "/app/financial-statements", label: "Accounting Books (P&L / BS)", icon: BookOpen, testid: "nav-financials" },
+      { to: "/app/financial-statements", label: "Accounting Books", icon: BookOpen, testid: "nav-financials" },
       { to: "/app/bank-cash", label: "Cash & Bank", icon: Wallet, testid: "nav-bank-cash" },
       { to: "/app/statements", label: "Account Statements", icon: ScrollText, testid: "nav-statements" },
       { to: "/app/reminders", label: "Payment Reminders", icon: AlarmClock, testid: "nav-reminders" },
@@ -205,15 +205,15 @@ const NAV_GROUPS = [
     roles: ["manager", "accountant", "ca", "production"],
     items: [
       { to: "/app/procurement/requisitions", label: "Purchase Requisition", icon: ClipboardList, testid: "nav-purchase-requisition" },
-      { to: "/app/suppliers", label: "Vendor & Supplier Management", icon: Truck, testid: "nav-suppliers" },
+      { to: "/app/suppliers", label: "Suppliers", icon: Truck, testid: "nav-suppliers" },
       { to: "/app/procurement/sourcing", label: "Sourcing & Tendering", icon: Gavel, testid: "nav-sourcing-tendering" },
-      { to: "/app/purchase-orders", label: "Purchase Order (PO) Management", icon: ShoppingCart, testid: "nav-purchase-orders" },
+      { to: "/app/purchase-orders", label: "Purchase Orders", icon: ShoppingCart, testid: "nav-purchase-orders" },
       { to: "/app/purchase-orders/new", label: "New Purchase Order", icon: ShoppingCart, testid: "nav-po-new", end: true },
       { to: "/app/procurement/goods-receipt", label: "Goods Receipt", icon: PackageCheck, testid: "nav-goods-receipt" },
-      { to: "/app/purchase-bills", label: "Invoice Automation & Payment", icon: ReceiptIcon, testid: "nav-vendor-bills" },
+      { to: "/app/purchase-bills", label: "Purchase Bills", icon: ReceiptIcon, testid: "nav-vendor-bills" },
       { to: "/app/purchase-bills/new", label: "New Purchase Bill", icon: ReceiptIcon, testid: "nav-pb-new", end: true },
       { to: "/app/payments-out", label: "Payment-Out", icon: ArrowUpFromLine, testid: "nav-payments-out" },
-      { to: "/app/procurement/spend-analytics", label: "Inventory & Spend Analytics", icon: BarChart3, testid: "nav-spend-analytics" },
+      { to: "/app/procurement/spend-analytics", label: "Spend Analytics", icon: BarChart3, testid: "nav-spend-analytics" },
       { to: "/app/purchase-returns", label: "Purchase Returns", icon: Undo2, testid: "nav-purchase-returns" },
       { to: "/app/expenses", label: "Expenses", icon: Banknote, testid: "nav-expenses" },
     ],
@@ -537,6 +537,7 @@ export default function AppLayout() {
         <div className="hidden lg:flex sticky top-0 z-30 bg-white border-b border-slate-200 h-14 items-center px-6 gap-4">
           <div className="min-w-0 max-w-[40%]"><Crumb groups={visibleGroups} /></div>
           <div className="flex-1 flex justify-center min-w-0"><GlobalSearch /></div>
+          <div className="flex items-center gap-2 shrink-0"><QuickActions groups={visibleGroups} /><AriaButton /></div>
           <div className="inline-flex items-center gap-1 text-xs shrink-0" title="Zoom the whole app (pages & dialogs)">
             <button onClick={() => setZ(zoom - 0.1)} className="px-2 py-1 rounded-sm border border-slate-200 hover:bg-slate-50 font-semibold">A−</button>
             <button onClick={() => setZ(1)} className="px-2 py-1 rounded-sm border border-slate-200 hover:bg-slate-50 tabular-nums w-12 text-slate-600">{Math.round(zoom * 100)}%</button>
@@ -562,7 +563,7 @@ export default function AppLayout() {
             </Link>
           </div>
         </div>
-        <div className="lg:hidden bg-white border-b border-slate-200 px-3 py-2"><GlobalSearch /></div>
+        <div className="lg:hidden bg-white border-b border-slate-200 px-3 py-2 flex items-center gap-2"><div className="flex-1 min-w-0"><GlobalSearch /></div><QuickActions groups={visibleGroups} compact /><AriaButton compact /></div>
         {/* No max-width. The 1500px cap meant collapsing the sidebar bought nothing on a wide
             screen — the freed space just became margin. Padding now comes from the density
             scale, so it tightens as the window narrows instead of holding 32px either side of a
@@ -572,7 +573,6 @@ export default function AppLayout() {
         </div>
       </main>
       <GlobalSpinner />
-      <FloatingActions />
       <Aria />
       {/* Pop-ups come from the one Toaster in App.js; a second one here showed each pop-up twice. */}
     </div>

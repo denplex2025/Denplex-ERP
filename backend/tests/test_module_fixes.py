@@ -204,3 +204,37 @@ def test_sales_can_change_customers_but_not_suppliers(api, erp):
         erp.app.dependency_overrides[key] = admin
     (cust,), (supp,) = _sides(api, "Role Test")
     assert (cust["phone"], supp["phone"]) == ("2", "1")
+
+
+# ---- what the first look at the live ERP turned up (29 Dec 2026)
+
+def test_gstr1_takes_a_missing_gstin_from_the_company_record(api):
+    c = api("POST", "/customers", name="Registered Ltd", gstin="24ABCDE1234F1Z5")
+    walk_in = api("POST", "/customers", name="Walk in")
+    a, b = _invoice(api, c), _invoice(api, walk_in)       # neither invoice carries a GSTIN, like the ones from Vyapar
+    g = api("GET", "/reports/gst/summary?date_from=2026-10-01&date_to=2026-10-01")["gstr1"]
+    row = next(r for r in g["b2b"] if r["invoice_no"] == a["code"])
+    assert row["gstin"] == "24ABCDE1234F1Z5"
+    assert b["code"] not in [r["invoice_no"] for r in g["b2b"]] and g["b2c"]
+    # only the report is filled in; the invoice itself is left as it is
+    assert not next(i for i in api("GET", "/invoices") if i["id"] == a["id"]).get("customer_gstin")
+
+
+def test_payments_are_listed_newest_date_first(api):
+    c = api("POST", "/customers", name="Payer")
+    for d in ("2026-10-03", "2026-10-09", "2026-10-06"):
+        api("POST", "/payments-in", party_id=c["id"], party_name=c["name"], date=d, amount=10)
+        api("POST", "/payments-out", party_id=c["id"], party_name=c["name"], date=d, amount=10)
+    for side in ("in", "out"):
+        dates = [p["date"][:10] for p in api("GET", f"/payments-{side}")]
+        assert dates == sorted(dates, reverse=True)
+
+
+def test_shop_floor_counts(api):
+    m0 = api("GET", "/dashboard/shopfloor")
+    api("POST", "/inventory/items", sku="LOW-9", name="Low bar", qty_on_hand=2, reorder_level=5)
+    api("POST", "/inventory/items", sku="NOLEVEL-9", name="No level", qty_on_hand=0, reorder_level=0)
+    m = api("GET", "/dashboard/shopfloor")
+    assert m["material_shortage"] == m0["material_shortage"] + 1
+    assert "NOLEVEL-9" not in [i["sku"] for i in m["low_stock_top"]]
+    assert [s["key"] for s in m["workflow_stages"]] == ["planned", "in_progress", "qc", "on_hold", "completed"]

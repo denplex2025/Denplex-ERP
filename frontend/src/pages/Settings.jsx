@@ -39,6 +39,26 @@ const DOC_INK_PRESETS = [
   { name: "Brown", hex: "#78350F" },
 ];
 
+const SECTIONS = [
+  ["company", "Company"],
+  ["marketing", "Marketing Site"],
+  ["gdrive", "Google Drive"],
+  ["meta", "Facebook & Instagram"],
+  ["social", "Social posting"],
+  ["template", "Invoice Template"],
+  ["pdf-layouts", "PDF layouts"],
+  ["email", "Email Accounts"],
+  ["system-email", "System Email"],
+  ["vyapar", "Vyapar Import"],
+  ["twilio", "Twilio WhatsApp"],
+  ["marketplaces", "IndiaMART, TradeIndia & email"],
+  ["mail-docs", "POs & Payments from Email"],
+  ["tenders", "Tenders"],
+  ["people", "People data"],
+  ["eway", "E-way bills"],
+  ["2fa", "Security & 2FA"],
+];
+
 export default function Settings() {
   const [tab, setTab] = useState(() => new URLSearchParams(window.location.search).get("tab") || "company");
   const loc = useLocation();
@@ -174,25 +194,16 @@ export default function Settings() {
   return (
     <div data-testid="settings-page">
       <PageHeader overline="Administration" title="Settings & Integrations" subtitle="Connect email mailboxes (Gmail/Outlook/Yahoo), Twilio WhatsApp, IndiaMART and TradeIndia, customize your invoice template, and manage 2FA." />
-      <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="mb-4">
-          <TabsTrigger value="company" className="rounded-sm" data-testid="tab-company">Company</TabsTrigger>
-          <TabsTrigger value="marketing" className="rounded-sm" data-testid="tab-marketing">Marketing Site</TabsTrigger>
-          <TabsTrigger value="gdrive" className="rounded-sm" data-testid="tab-gdrive">Google Drive</TabsTrigger>
-          <TabsTrigger value="meta" className="rounded-sm" data-testid="tab-meta">Facebook & Instagram</TabsTrigger>
-          <TabsTrigger value="social" className="rounded-sm" data-testid="tab-social">Social posting</TabsTrigger>
-          <TabsTrigger value="template" className="rounded-sm" data-testid="tab-template">Invoice Template</TabsTrigger>
-          <TabsTrigger value="pdf-layouts" className="rounded-sm" data-testid="tab-pdf-layouts">PDF layouts</TabsTrigger>
-          <TabsTrigger value="email" className="rounded-sm" data-testid="tab-email">Email Accounts</TabsTrigger>
-          <TabsTrigger value="system-email" className="rounded-sm" data-testid="tab-system-email">System Email</TabsTrigger>
-          <TabsTrigger value="vyapar" className="rounded-sm" data-testid="tab-vyapar">Vyapar Import</TabsTrigger>
-          <TabsTrigger value="twilio" className="rounded-sm" data-testid="tab-twilio">Twilio WhatsApp</TabsTrigger>
-          <TabsTrigger value="marketplaces" className="rounded-sm" data-testid="tab-marketplaces">IndiaMART, TradeIndia & email</TabsTrigger>
-          <TabsTrigger value="mail-docs" className="rounded-sm" data-testid="tab-mail-docs">POs & Payments from Email</TabsTrigger>
-          <TabsTrigger value="tenders" className="rounded-sm" data-testid="tab-tenders">Tenders</TabsTrigger>
-          <TabsTrigger value="people" className="rounded-sm" data-testid="tab-people">People data</TabsTrigger>
-          <TabsTrigger value="eway" className="rounded-sm" data-testid="tab-eway">E-way bills</TabsTrigger>
-          <TabsTrigger value="2fa" className="rounded-sm" data-testid="tab-2fa">Security & 2FA</TabsTrigger>
+      <Tabs value={tab} onValueChange={setTab} className="lg:grid lg:grid-cols-[210px_minmax(0,1fr)] lg:gap-6 lg:items-start [&>[role=tabpanel]]:min-w-0 lg:[&>[role=tabpanel]]:mt-0">
+        {/* Seventeen sections: a list down the side on a laptop, one drop-down on a phone. */}
+        <select value={tab} onChange={(e) => setTab(e.target.value)} aria-label="Settings section" data-testid="settings-section"
+          className="lg:hidden h-11 w-full rounded-md border border-slate-300 bg-white px-3 text-[15px] font-medium text-slate-900">
+          {SECTIONS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+        </select>
+        <TabsList className="hidden lg:flex flex-col gap-0.5 overflow-visible border-b-0 sticky top-20">
+          {SECTIONS.map(([k, label]) => (
+            <TabsTrigger key={k} value={k} data-testid={`tab-${k}`} className="mb-0 justify-start rounded-sm border-b-0 border-l-2 py-2 hover:bg-white data-[state=active]:bg-white">{label}</TabsTrigger>
+          ))}
         </TabsList>
 
         <TabsContent value="company">

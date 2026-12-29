@@ -7,7 +7,7 @@ export default function Suppliers() {
     <PartyDualPane
       testid="suppliers-page"
       overline="Procurement"
-      title="Vendor & Supplier Management"
+      title="Suppliers"
       subtitle="Pick a supplier to see its details and full ledger. Companies that are also customers are marked Both."
       show="supplier"
       newRole="supplier"
