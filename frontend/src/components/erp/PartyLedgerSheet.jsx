@@ -282,7 +282,7 @@ export function PartyLedgerPanel({ pid, kind, onEdit, onDelete, compact, control
                 txns.map((t, i) => (
                   <tr key={i} className="hover:bg-slate-50">
                     <Td className="truncate">{t.type}</Td>
-                    <Td className="font-mono-tech text-xs truncate">{t.number || "—"}</Td>
+                    <Td className="font-mono-tech text-xs truncate"><span title={t.number || undefined}>{t.number || "—"}</span></Td>
                     <Td className="truncate">{fmtDate(t.date)}</Td>
                     <Td className="text-right">{inr(t.total)}</Td>
                     <Td className="text-right">{t.balance ? inr(t.balance) : "—"}</Td>
