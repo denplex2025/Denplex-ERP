@@ -84,7 +84,7 @@ function DocTypeList({ kind, cfg }) {
                   <tr className="text-left text-[12.5px] text-slate-600">
                     <SortTh list={list} by="code">Code</SortTh>
                     <SortTh list={list} by="date">Date</SortTh>
-                    <SortTh list={list} by="party">Party</SortTh>
+                    <SortTh list={list} by="party" className="sm:min-w-[130px]">Party</SortTh>
                     <SortTh list={list} by="total" className="text-right">Total</SortTh>
                     <Th>Status</Th>
                     <Th className="text-right">Actions</Th>
@@ -95,7 +95,7 @@ function DocTypeList({ kind, cfg }) {
                     <tr key={r.id} className="border-t border-slate-100 hover:bg-slate-50">
                       <td className="px-4 py-2 font-mono-tech text-xs whitespace-nowrap">{r.code}</td>
                       <td className="px-4 py-2 text-xs text-slate-600 whitespace-nowrap">{fmtDate(r.date)}</td>
-                      <td className="px-4 py-2 truncate max-w-[260px]">{r[cfg.party] || "—"}</td>
+                      <td className="px-4 py-2 truncate max-w-[260px] sm:w-full sm:max-w-0" title={r[cfg.party] || undefined}>{r[cfg.party] || "—"}</td>
                       <td className="px-4 py-2 text-right font-mono-tech">{inr(r.total)}</td>
                       <td className="px-4 py-2">{r.status ? <StatusBadge status={r.status} /> : "—"}</td>
                       <td className="px-4 py-2 text-right whitespace-nowrap erp-actions">
