@@ -245,6 +245,11 @@ button > svg.lucide, a > svg.lucide { flex-shrink: 0; }
   :is(table.erp-stack, table.erp-pin, table.erp-fit) :is(th, td):not([colspan]) { padding-inline: 10px; }
   :is(table.erp-stack, table.erp-pin, table.erp-fit) :is(th, td):first-child { padding-left: 16px; }
 }
+/* On a phone this table scrolls sideways, so it can be wide enough to show numbers and dates whole. */
+@media (max-width: 639px) {
+  table.erp-fit { min-width: 730px !important; }
+  table.erp-fit :is(th, td):not([colspan]) { padding-inline: 10px; }
+}
 @media (max-width: 639px) {
   /* Cells under an unnamed column (usually the row's buttons) line up at the end of the card. */
   table.erp-stack td[data-l=""] { justify-content: flex-end; }
