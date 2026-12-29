@@ -13,13 +13,14 @@ import ExportMenu from "@/components/erp/ExportMenu";
 import { Plus, Undo2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { netRate } from "@/lib/gstState";
+import { todayISO } from "@/lib/dates";
 
 export default function SaleReturns() {
   const [rows, setRows] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [invoices, setInvoices] = useState([]);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ date: new Date().toISOString().slice(0, 10), restore_inventory: true, lines: [] });
+  const [form, setForm] = useState({ date: todayISO(), restore_inventory: true, lines: [] });
 
   const load = async () => {
     try {
@@ -69,7 +70,7 @@ export default function SaleReturns() {
       await api.post("/sale-returns", payload);
       toast.success("Sale return recorded — credit note created");
       setOpen(false);
-      setForm({ date: new Date().toISOString().slice(0, 10), restore_inventory: true, lines: [] });
+      setForm({ date: todayISO(), restore_inventory: true, lines: [] });
       load();
     } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };

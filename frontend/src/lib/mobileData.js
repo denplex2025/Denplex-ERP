@@ -86,13 +86,16 @@ export async function loadMobileFinancials() {
     payBySupplier[k] = (payBySupplier[k] || 0) + bal;
   }
 
+  // A company we both sell to and buy from has a row for each side, marked "both".
+  const nameKey = (p) => String(p.name || "").trim().toLowerCase();
+  const custNames = new Set(customers.map(nameKey)), suppNames = new Set(suppliers.map(nameKey));
   const parties = [
     ...customers.map((c) => ({
-      id: c.id, name: c.name, phone: c.phone, type: "customer",
+      id: c.id, name: c.name, phone: c.phone, type: "customer", both: suppNames.has(nameKey(c)),
       balance: round2(recvByCustomer[c.id] || 0), // positive = You'll Get
     })),
     ...suppliers.map((s) => ({
-      id: s.id, name: s.name, phone: s.phone, type: "supplier",
+      id: s.id, name: s.name, phone: s.phone, type: "supplier", both: custNames.has(nameKey(s)),
       balance: -round2(payBySupplier[s.id] || 0), // negative = You'll Give
     })),
   ];

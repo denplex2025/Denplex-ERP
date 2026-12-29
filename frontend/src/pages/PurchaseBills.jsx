@@ -12,11 +12,14 @@ import {
 } from "@/components/erp/TableFilters";
 import { useColumnWidths, ColResizeHandle } from "@/components/erp/ColumnResize";
 import FYFilter from "@/components/erp/FYFilter";
-import { currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
+import { useUrlSearch } from "@/lib/useUrlSearch";
+import { ALL_DATA, currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
 import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Trash2, Download as DLIcon, Printer, FileSpreadsheet } from "lucide-react";
 import { toast } from "sonner";
+import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
+import { todayISO } from "@/lib/dates";
 
 const DEFAULT_COL_WIDTHS = { date: 110, code: 130, party: 220, amount: 120, balance: 130, dueDate: 110, status: 100 };
 const EMPTY_FILTERS = {
@@ -36,7 +39,7 @@ function classify(bill, settledAmt) {
   const total = Number(bill.total) || 0;
   if (settledAmt >= total - 0.01) return "paid";
   const due = (bill.due_date || "").slice(0, 10);
-  if (due && due < new Date().toISOString().slice(0, 10)) return "overdue";
+  if (due && due < todayISO()) return "overdue";
   return "unpaid";
 }
 const STATUS_STYLE = {
@@ -55,6 +58,7 @@ export default function PurchaseBills() {
   const [parties, setParties] = useState([]);
   const [settled, setSettled] = useState({});
   const [company, setCompany] = useState({});
+  const { emailDoc, emailDialog } = useEmailDialog();
   const [loading, setLoading] = useState(true);
   // Default to the current Financial Year (not all-time since 2023) — see Invoices.jsx for the
   // same pattern on the sales side.
@@ -62,6 +66,8 @@ export default function PurchaseBills() {
   const [dateFrom, setDateFrom] = useState(currentFYRange().from);
   const [dateTo, setDateTo] = useState(currentFYRange().to);
   const [search, setSearch] = useState("");
+  // A record opened from the top search can be from any year.
+  useUrlSearch(({ q }) => { setSearch(q); setFilters(EMPTY_FILTERS); setFy(ALL_DATA); setDateFrom(""); setDateTo(""); });
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -158,27 +164,7 @@ export default function PurchaseBills() {
     });
     if (!r.ok) toast.error(r.error);
   };
-  const emailDoc = async (row) => {
-    const p = partyOf(row);
-    if (!p) { toast.error(`"${row.supplier_name || "This supplier"}" isn't in the Supplier list yet — add them first`); return; }
-    if (!p.email) { toast.error(`No email on file for ${p.name}`); return; }
-    try {
-      const r = await api.get(`/vendor-bills/${row.id}/pdf`, { responseType: "blob" });
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const b64 = String(reader.result).split(",")[1];
-        try {
-          const res = await api.post("/email/send", {
-            to: [p.email], subject: `Purchase Bill ${row.code}`,
-            html: `<p>Hi ${p.name},</p><p>Re: Purchase Bill <strong>${row.code}</strong>. Total: ₹${row.total}.</p><p>— Denplex Engineering Company</p>`,
-            attachment_base64: b64, attachment_filename: `${row.code}.pdf`,
-          });
-          toast.success(`Sent to ${p.email} from ${res.data?.from || "your mailbox"}`);
-        } catch (e) { toast.error(e?.response?.data?.detail || "Email failed. Open Settings → Email Accounts."); }
-      };
-      reader.readAsDataURL(r.data);
-    } catch { toast.error("PDF failed"); }
-  };
+  const emailRow = (row) => emailDoc({ party: partyOf(row), partyLabel: "Supplier", partyName: row.supplier_name, docLabel: "Purchase Bill", row, pdf: `/vendor-bills/${row.id}/pdf`, companyName: company.company_name });
 
   const exportExcel = async () => {
     try {
@@ -255,7 +241,7 @@ export default function PurchaseBills() {
           <Empty label="No transactions found." />
         ) : (
           <div className="overflow-x-auto">
-            <table style={{ tableLayout: "fixed", width: "100%" }}>
+            <table className="erp-stack" style={{ tableLayout: "fixed", width: "100%" }}>
               <colgroup>
                 {Object.entries(colWidths).map(([k, w]) => <col key={k} style={{ width: w }} />)}
                 <col style={{ width: 200 }} />
@@ -322,7 +308,7 @@ export default function PurchaseBills() {
                       <Td className="text-right whitespace-nowrap">
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => previewPdf(row)} title="Preview PDF"><Eye className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => downloadPdf(row)} title="Download PDF"><FileDown className="h-4 w-4 text-slate-700" /></Button>
-                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailDoc(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
+                        <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => emailRow(row)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => sendWhatsApp(row)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(row)} title="Delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
                       </Td>
@@ -342,7 +328,7 @@ export default function PurchaseBills() {
               <span>{previewRow?.code} — PDF preview</span>
               <span className="flex gap-2">
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && downloadPdf(previewRow)}><DLIcon className="h-4 w-4 mr-1" /> Download</Button>
-                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailDoc(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
+                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => previewRow && emailRow(previewRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
               </span>
             </DialogTitle>
           </DialogHeader>
@@ -353,6 +339,7 @@ export default function PurchaseBills() {
           </div>
         </DialogContent>
       </Dialog>
+      {emailDialog}
     </div>
   );
 }

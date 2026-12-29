@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Plus, Trash2, Save, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 import { isInterstate, partyState } from "@/lib/gstState";
+import { todayISO } from "@/lib/dates";
 
 const inr = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const DEFAULT_TC = "1) Order confirmation subject to advance/PO terms.\n2) Delivery schedule as mutually agreed.\n3) Prices firm unless material cost varies significantly.";
@@ -16,7 +17,7 @@ const Fld = ({ label, children }) => (<div><Label className="text-[11px] upperca
 
 export default function SalesOrderCreate() {
   const navg = useNavigate();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayISO();
   const [customers, setCustomers] = useState([]);
   const [items, setItems] = useState([]);
   const [saving, setSaving] = useState(false);

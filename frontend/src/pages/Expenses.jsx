@@ -12,6 +12,7 @@ import { PageHeader, Card, Th, Td, Empty, fmtDate, inr } from "@/components/erp/
 import ExportMenu from "@/components/erp/ExportMenu";
 import { Plus, Receipt, Tag } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 const PAYMENT_TYPES = ["Cash", "Bank Transfer", "UPI", "Cheque", "Card", "Other"];
 
@@ -22,7 +23,7 @@ export default function Expenses() {
   const [selectedCat, setSelectedCat] = useState(null);
   const [open, setOpen] = useState(false);
   const [openCat, setOpenCat] = useState(false);
-  const [form, setForm] = useState({ payment_type: "Cash", date: new Date().toISOString().slice(0, 10) });
+  const [form, setForm] = useState({ payment_type: "Cash", date: todayISO() });
   const [newCat, setNewCat] = useState("");
 
   const load = async () => {
@@ -57,7 +58,7 @@ export default function Expenses() {
       await api.post("/expenses", payload);
       toast.success("Expense added");
       setOpen(false);
-      setForm({ payment_type: "Cash", date: new Date().toISOString().slice(0, 10) });
+      setForm({ payment_type: "Cash", date: todayISO() });
       load();
     } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };

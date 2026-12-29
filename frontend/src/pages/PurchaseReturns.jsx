@@ -13,13 +13,14 @@ import ExportMenu from "@/components/erp/ExportMenu";
 import { Plus, Undo2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { netRate } from "@/lib/gstState";
+import { todayISO } from "@/lib/dates";
 
 export default function PurchaseReturns() {
   const [rows, setRows] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [bills, setBills] = useState([]);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ date: new Date().toISOString().slice(0, 10), reduce_inventory: true, lines: [] });
+  const [form, setForm] = useState({ date: todayISO(), reduce_inventory: true, lines: [] });
 
   const load = async () => {
     try {
@@ -67,15 +68,15 @@ export default function PurchaseReturns() {
       };
       if (!payload.supplier_id || !payload.lines?.length) { toast.error("Supplier + at least one line required"); return; }
       await api.post("/purchase-returns", payload);
-      toast.success("Sale return recorded — debit note created");
+      toast.success("Purchase return recorded, debit note created");
       setOpen(false);
-      setForm({ date: new Date().toISOString().slice(0, 10), reduce_inventory: true, lines: [] });
+      setForm({ date: todayISO(), reduce_inventory: true, lines: [] });
       load();
     } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
 
   const del = async (rid) => {
-    if (!window.confirm("Delete this return? Credit note will also be removed.")) return;
+    if (!window.confirm("Delete this return? Its debit note will also be removed.")) return;
     try { await api.delete(`/purchase-returns/${rid}`); toast.success("Deleted"); load(); }
     catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
@@ -87,7 +88,7 @@ export default function PurchaseReturns() {
       <PageHeader
         overline="Purchase & Expense"
         title="Purchase Returns (Debit Notes)"
-        subtitle="When a supplier returns goods — auto-generates a Debit Note and restores inventory."
+        subtitle="Goods you send back to a supplier. Makes a debit note and takes the items out of stock."
         actions={
           <div className="flex items-center gap-2">
             <ExportMenu collection="purchase-returns" />

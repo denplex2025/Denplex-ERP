@@ -2,17 +2,20 @@ import { useEffect, useState, useMemo } from "react";
 import api from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
+import { PartyPicker } from "@/components/erp/DocumentForm";
+import { isCompany, mergeCompanies } from "@/lib/companies";
 import { PageHeader, Card, Th, Td, Empty, fmtDate, inr } from "@/components/erp/Primitives";
 import FYFilter from "@/components/erp/FYFilter";
 import { ALL_DATA, currentFYLabel, currentFYRange } from "@/lib/fiscalYear";
 import { FileText, Search, FileDown, FileSpreadsheet, FileType } from "lucide-react";
 import { toast } from "sonner";
+import { useUrlSearch } from "@/lib/useUrlSearch";
 
 export default function PartyStatement() {
   const [customers, setCustomers] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [partyId, setPartyId] = useState("");
+  const [side, setSide] = useState("");   // "" = everything with this company
   const [stmt, setStmt] = useState(null);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState("");
@@ -30,11 +33,13 @@ export default function PartyStatement() {
     api.get("/suppliers").then(r => setSuppliers(r.data || [])).catch(()=>{});
   }, []);
 
-  const load = async (id, from = dateFrom, to = dateTo) => {
+  useUrlSearch(({ party, show }) => { if (party) { setPartyId(party); setSide(show); load(party, dateFrom, dateTo, show); } });
+
+  const load = async (id, from = dateFrom, to = dateTo, kind = side) => {
     if (!id) return;
     setLoading(true);
     try {
-      const r = await api.get(`/parties/${id}/statement/filtered`, { params: { date_from: from || "", date_to: to || "" } });
+      const r = await api.get(`/parties/${id}/statement/filtered`, { params: { date_from: from || "", date_to: to || "", kind: kind || "both" } });
       setStmt(r.data);
     } catch (e) { toast.error(e?.response?.data?.detail || "Failed to load statement"); }
     finally { setLoading(false); }
@@ -55,7 +60,7 @@ export default function PartyStatement() {
     setExporting(kind);
     try {
       const r = await api.get(`/parties/${partyId}/statement/${kind}`, {
-        params: { date_from: dateFrom || "", date_to: dateTo || "" },
+        params: { date_from: dateFrom || "", date_to: dateTo || "", kind: side || "both" },
         responseType: "blob",
       });
       const url = window.URL.createObjectURL(r.data);
@@ -68,32 +73,29 @@ export default function PartyStatement() {
   };
 
   const parties = useMemo(() => {
-    const map = new Map();
-    customers.forEach(c => map.set(c.id, { ...c, kind: "Customer" }));
-    suppliers.forEach(s => map.set(s.id, { ...s, kind: "Supplier" }));
-    return [...map.values()].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+    return mergeCompanies(customers, suppliers);
   }, [customers, suppliers]);
+  const chosen = parties.find(p => isCompany(p, partyId));
 
   return (
     <div data-testid="party-statement-page">
       <PageHeader
         overline="Accounting"
         title="Account Statement"
-        subtitle="Per-party ledger with running balance. Combines sales, payments, returns from the party."
+        subtitle="Ledger of one company with a running balance: sales, purchases, payments and returns."
       />
 
       <Card className="p-5 mb-6">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
           <div className="md:col-span-4">
-            <label className="text-xs uppercase tracking-wider text-slate-600 font-semibold">Select Party</label>
-            <Select value={partyId} onValueChange={v => { setPartyId(v); load(v); }}>
-              <SelectTrigger className="rounded-sm mt-1.5"><SelectValue placeholder="Choose a customer or supplier…" /></SelectTrigger>
-              <SelectContent>
-                {parties.map(p => (
-                  <SelectItem key={p.id} value={p.id}>{p.name} <span className="text-xs text-slate-500 ml-1">· {p.kind}</span></SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <PartyPicker label="Company" options={parties} valueId={chosen?.id || ""} testid="statement-party" placeholder="Search by name, GSTIN or phone…"
+              onPick={p => { setSide(""); setPartyId(p?.id || ""); if (p) load(p.id, dateFrom, dateTo, ""); else setStmt(null); }} />
+            {chosen?.role === "both" && (
+              <select value={side} onChange={e => { setSide(e.target.value); load(partyId, dateFrom, dateTo, e.target.value); }} aria-label="Sales or purchases" data-testid="statement-side"
+                className="mt-2 h-9 w-full rounded-sm border border-slate-300 bg-white px-2 text-sm">
+                <option value="">Sales and purchases together</option><option value="customer">Sales only</option><option value="supplier">Purchases only</option>
+              </select>
+            )}
           </div>
           <div className="md:col-span-2">
             <label className="text-xs uppercase tracking-wider text-slate-600 font-semibold">Financial Year</label>
@@ -116,12 +118,12 @@ export default function PartyStatement() {
       </Card>
 
       {loading ? <Card className="p-6 text-slate-500 text-sm">Loading…</Card> :
-       !stmt ? <Card className="p-6"><Empty label="Select a party to view their statement." /></Card> :
+       !stmt ? <Card className="p-6"><Empty label="Pick a company to see its statement." /></Card> :
        (
         <>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
             <Card className="p-4">
-              <div className="text-xs uppercase tracking-wider text-slate-500 font-semibold">Party</div>
+              <div className="text-xs uppercase tracking-wider text-slate-500 font-semibold">Company</div>
               <div className="font-display text-lg font-semibold mt-1">{stmt.party?.name}</div>
               <div className="text-xs text-slate-500 mt-0.5 font-mono-tech">{stmt.party?.gstin || "—"}</div>
             </Card>

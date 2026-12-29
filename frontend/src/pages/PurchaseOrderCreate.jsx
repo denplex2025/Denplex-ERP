@@ -5,13 +5,14 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import DocumentForm, { PartyPicker, LineGrid, TotalsBlock, ChargesEditor, Fld, IdRow } from "@/components/erp/DocumentForm";
 import { isInterstate, partyState, stateName } from "@/lib/gstState";
+import { todayISO } from "@/lib/dates";
 
 const DEFAULT_TC = "1) Goods must conform to the agreed specification and drawing.\n2) Delivery to be completed on or before the delivery date.\n3) Material test certificates / inspection reports to accompany the supply where applicable.";
 const blankLine = () => ({ item_code: "", description: "", hsn: "", qty: 1, unit: "Nos", rate: 0, discount_pct: 0, discount_amount: 0, gst_rate: 18 });
 
 export default function PurchaseOrderCreate() {
   const navg = useNavigate();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayISO();
   const [suppliers, setSuppliers] = useState([]);
   const [companyState, setCompanyState] = useState("");
   // Set when the GST type was decided from the two states rather than chosen by hand, so the

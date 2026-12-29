@@ -12,6 +12,7 @@ import { StatusBadge } from "@/components/erp/CrudPage";
 import ZoomBox from "@/components/erp/ZoomBox";
 import { Plus, Trash2, X, ImageIcon, Download, DownloadCloud, Sparkles, CheckCircle2 } from "lucide-react";
 import { toast } from "sonner";
+import { todayISO } from "@/lib/dates";
 
 export default function QC() {
   return (
@@ -72,7 +73,7 @@ function ParameterQC() {
   return (
     <div>
       <div className="mb-4">
-        <Button onClick={()=>{setForm({result:"pass",photos:[],inspection_date:new Date().toISOString().slice(0,10)}); setOpen(true);}} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="new-qc"><Plus className="h-4 w-4 mr-1" /> New Parameter QC</Button>
+        <Button onClick={()=>{setForm({result:"pass",photos:[],inspection_date:todayISO()}); setOpen(true);}} className="rounded-sm bg-red-600 hover:bg-red-700" data-testid="new-qc"><Plus className="h-4 w-4 mr-1" /> New Parameter QC</Button>
       </div>
       <Card>
         {items.length === 0 ? <Empty label="No QC reports yet." /> : (
@@ -155,7 +156,7 @@ function DimensionalQC() {
     part_number: "",
     drawing_name: "",
     supplier_name: "",
-    inspection_date: new Date().toISOString().slice(0, 10),
+    inspection_date: todayISO(),
     inspector_name: "",
     dimensions: [],
     samples: [],
@@ -189,7 +190,8 @@ function DimensionalQC() {
     const samples = [...(form.samples || [])];
     if (!samples[sampleIdx].measurements) samples[sampleIdx].measurements = [];
     const meas = [...(samples[sampleIdx].measurements || [])];
-    meas[dimIdx] = val === "" ? null : parseFloat(val) || null;
+    const n = parseFloat(val);   // 0 is a real reading
+    meas[dimIdx] = Number.isNaN(n) ? null : n;
     samples[sampleIdx].measurements = meas;
     setForm(p => ({ ...p, samples }));
   };
@@ -293,7 +295,7 @@ function DimensionalQC() {
         part_number: "",
         drawing_name: "",
         supplier_name: "",
-        inspection_date: new Date().toISOString().slice(0, 10),
+        inspection_date: todayISO(),
         inspector_name: "",
         dimensions: [],
         samples: [],
@@ -361,7 +363,7 @@ function DimensionalQC() {
               part_number: "",
               drawing_name: "",
               supplier_name: "",
-              inspection_date: new Date().toISOString().slice(0, 10),
+              inspection_date: todayISO(),
               inspector_name: "",
               dimensions: [],
               samples: [],
@@ -488,7 +490,7 @@ function DimensionalQC() {
                         size="sm"
                         type="number"
                         step="0.01"
-                        value={dim.nominal || ""}
+                        value={dim.nominal ?? ""}
                         onChange={(e) => setDim(i, "nominal", e.target.value ? parseFloat(e.target.value) : null)}
                       />
                     </Field>
@@ -497,7 +499,7 @@ function DimensionalQC() {
                         size="sm"
                         type="number"
                         step="0.01"
-                        value={dim.tol_upper || ""}
+                        value={dim.tol_upper ?? ""}
                         onChange={(e) => setDim(i, "tol_upper", e.target.value ? parseFloat(e.target.value) : null)}
                       />
                     </Field>
@@ -506,7 +508,7 @@ function DimensionalQC() {
                         size="sm"
                         type="number"
                         step="0.01"
-                        value={dim.tol_lower || ""}
+                        value={dim.tol_lower ?? ""}
                         onChange={(e) => setDim(i, "tol_lower", e.target.value ? parseFloat(e.target.value) : null)}
                       />
                     </Field>
@@ -578,12 +580,12 @@ function DimensionalQC() {
                           </td>
                         ))}
                         <td className="p-1.5">
-                          <Select value={sample.result || ""} onValueChange={(v) => setSample(sIdx, "result", v)}>
+                          <Select value={sample.result || "none"} onValueChange={(v) => setSample(sIdx, "result", v === "none" ? "" : v)}>
                             <SelectTrigger className="h-7 rounded-sm text-xs">
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="">—</SelectItem>
+                              <SelectItem value="none">—</SelectItem>
                               <SelectItem value="pass">Pass</SelectItem>
                               <SelectItem value="fail">Fail</SelectItem>
                             </SelectContent>

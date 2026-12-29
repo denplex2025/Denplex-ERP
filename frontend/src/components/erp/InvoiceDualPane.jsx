@@ -10,6 +10,7 @@ import { downloadCopies } from "@/lib/docCopies";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
 import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Copy, Download as DLIcon } from "lucide-react";
 import { toast } from "sonner";
+import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
 
 const STATUS_CHIPS = ["All", "draft", "sent", "paid", "overdue"];
@@ -23,6 +24,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
   const [items, setItems] = useState([]);
   const [parties, setParties] = useState([]);
   const [company, setCompany] = useState({});
+  const { emailDoc, emailDialog } = useEmailDialog();
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
@@ -114,27 +116,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
   };
   // The "WhatsApp via Twilio" button that used to sit here is gone: /whatsapp/send lost its
   // provider when Twilio was dropped, so it failed on every press.
-  const emailDoc = async (row) => {
-    const p = partyOf(row);
-    if (!p) { toast.error(`"${row?.[partyNameField] || "This party"}" isn't in the ${partyField} list yet — add them first`); return; }
-    if (!p.email) { toast.error(`No email on file for ${p.name}`); return; }
-    try {
-      const r = await api.get(`${endpoint}/${row.id}/pdf`, { responseType: "blob" });
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const b64 = String(reader.result).split(",")[1];
-        try {
-          const res = await api.post("/email/send", {
-            to: [p.email], subject: `${title.replace(/s$/, "")} ${row.code}`,
-            html: `<p>Hi ${p.name},</p><p>Please find ${title.replace(/s$/, "")} <strong>${row.code}</strong> attached. Total: ₹${row.total}.</p><p>— Denplex Engineering Company</p>`,
-            attachment_base64: b64, attachment_filename: `${row.code}.pdf`,
-          });
-          toast.success(`Sent to ${p.email} from ${res.data?.from || "your mailbox"}`);
-        } catch (e) { toast.error(e?.response?.data?.detail || "Email failed. Open Settings → Email Accounts."); }
-      };
-      reader.readAsDataURL(r.data);
-    } catch { toast.error("PDF failed"); }
-  };
+  const emailRow = (row) => emailDoc({ party: partyOf(row), partyLabel: partyField, partyName: row[partyNameField], docLabel: title.replace(/s$/, ""), row, pdf: `${endpoint}/${row.id}/pdf`, companyName: company.company_name });
 
   const selectedRow = items.find((r) => r.id === selectedId);
   const inv = detail?.invoice;
@@ -236,7 +218,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => previewPdf(selectedRow)} title="Preview PDF" data-testid="inv-preview"><Eye className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => downloadPdf(selectedRow)} title="Download PDF" data-testid="inv-pdf"><FileDown className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => downloadCopies(endpoint, selectedRow).catch(() => toast.error("PDF failed"))} title="3 copies: buyer, transporter, us" data-testid="inv-copies"><Copy className="h-4 w-4 text-slate-700" /></Button>
-                  <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => emailDoc(selectedRow)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
+                  <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => emailRow(selectedRow)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => sendWhatsApp(selectedRow)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                   {editTo && <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => navigate(editTo(selectedRow))} data-testid="inv-edit"><Edit className="h-4 w-4" /></Button>}
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => del(selectedRow)} data-testid="inv-delete"><Trash2 className="h-4 w-4 text-red-600" /></Button>
@@ -342,7 +324,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
               <span>{selectedRow?.code} — PDF preview</span>
               <span className="flex gap-2">
                 <Button size="sm" variant="outline" className="rounded-sm" onClick={() => selectedRow && downloadPdf(selectedRow)}><DLIcon className="h-4 w-4 mr-1" /> Download</Button>
-                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => selectedRow && emailDoc(selectedRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
+                <Button size="sm" variant="outline" className="rounded-sm" onClick={() => selectedRow && emailRow(selectedRow)}><Mail className="h-4 w-4 mr-1" /> Email</Button>
               </span>
             </DialogTitle>
           </DialogHeader>
@@ -355,6 +337,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
           </div>
         </DialogContent>
       </Dialog>
+      {emailDialog}
     </div>
   );
 }

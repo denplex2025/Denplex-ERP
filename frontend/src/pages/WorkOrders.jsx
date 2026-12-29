@@ -12,10 +12,18 @@ import { Plus, Factory, Pencil, Trash2, Route, QrCode } from "lucide-react";
 import StatusBadge from "@/components/erp/StatusBadge";
 import RoutingPanel from "@/components/erp/RoutingPanel";
 import QRView from "@/components/erp/QRView";
-import { PageHeader } from "@/components/erp/Primitives";
+import { PageHeader, Td, Th, fmtDate } from "@/components/erp/Primitives";
+import { ListBar, ListFoot, SortTh, useListTools } from "@/components/erp/ListTools";
+import { daysBetween, todayISO } from "@/lib/dates";
 
 const STATUSES   = ["planned", "in_progress", "qc", "completed", "on_hold", "cancelled"];
 const PRIORITIES = ["low", "medium", "high"];
+
+// Late = past its due date and not finished. The dashboard's Delayed Jobs tile uses the same rule.
+const lateDays = (wo) => (wo.due_date && !["completed", "cancelled"].includes(wo.status) ? Math.max(0, daysBetween(wo.due_date.slice(0, 10), todayISO())) : 0);
+const PRIORITY_RANK = { high: 1, medium: 2, low: 3 };
+const customerOf = (wo) => wo.customer_name || wo.customer || "";
+const productOf = (wo) => wo.product || wo.part_name || wo.item_name || "";
 
 const emptyForm = {
   customer_name: "",
@@ -99,6 +107,7 @@ export default function WorkOrders() {
     try {
       const payload = {
         product: form.part_name.trim(),
+        customer_id: customers.find((c) => String(c.name || "").trim().toLowerCase() === form.customer_name.trim().toLowerCase())?.id || "",
         customer_name: form.customer_name.trim(),
         customer: form.customer_name.trim(),
         part_name: form.part_name.trim(),
@@ -141,6 +150,18 @@ export default function WorkOrders() {
     }
   };
 
+  const view = useListTools("work-orders", list, {
+    text: (wo) => `${wo.code} ${customerOf(wo)} ${productOf(wo)} ${wo.part_number || ""} ${wo.po_ref || ""} ${wo.notes || ""}`,
+    status: (wo) => wo.status || "planned", date: (wo) => wo.due_date, sort: "due",
+    quick: [{ key: "open", label: "Open", test: (wo) => !["completed", "cancelled"].includes(wo.status) }, { key: "late", label: "Late", test: (wo) => lateDays(wo) > 0 }],
+    sorts: { code: (wo) => wo.code, customer: customerOf, part: productOf, qty: (wo) => Number(wo.qty) || 0, due: (wo) => wo.due_date, priority: (wo) => PRIORITY_RANK[wo.priority] || 2 },
+    csv: [
+      { label: "WO", value: (wo) => wo.code }, { label: "Customer", value: customerOf }, { label: "Part", value: productOf }, { label: "Part number", value: (wo) => wo.part_number || "" },
+      { label: "Qty", value: (wo) => Number(wo.qty) || 0 }, { label: "Due", value: (wo) => (wo.due_date || "").slice(0, 10) }, { label: "Days late", value: lateDays },
+      { label: "Priority", value: (wo) => wo.priority || "" }, { label: "Status", value: (wo) => wo.status || "" }, { label: "Notes", value: (wo) => wo.notes || "" },
+    ],
+  });
+
   const safeCustomers = customers.filter((c) => c && (c.name || c.customer_name));
   const safeParts     = parts.filter((p) => p && (p.name || p.part_name || p.part_number));
 
@@ -153,39 +174,45 @@ export default function WorkOrders() {
         actions={<Button onClick={openNew} className="rounded-sm bg-red-600 hover:bg-red-700 text-white" data-testid="work-orders-new"><Plus className="w-4 h-4" /> New</Button>}
       />
 
+      {list.length > 0 && <ListBar list={view} placeholder="Search WO, customer or part…" />}
       <Card>
         <CardContent className="p-0">
           {loading ? (
             <div className="text-center py-12 text-slate-400 text-sm">Loading…</div>
-          ) : list.length === 0 ? (
-            <div className="text-center py-12 text-slate-400 text-sm">No records yet.</div>
+          ) : view.found.length === 0 ? (
+            <div className="text-center py-12 text-slate-500 text-sm">{list.length ? "Nothing matches. Clear the search or pick another status." : "No records yet."}</div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="bg-slate-50 border-b text-xs uppercase tracking-wider text-slate-500">
+              <table className="w-full text-sm erp-stack">
+                <thead>
                   <tr>
-                    <th className="text-left px-4 py-2">WO #</th>
-                    <th className="text-left px-4 py-2">Customer</th>
-                    <th className="text-left px-4 py-2">Part</th>
-                    <th className="text-right px-4 py-2">Qty</th>
-                    <th className="text-left px-4 py-2">Due</th>
-                    <th className="text-left px-4 py-2">Status</th>
-                    <th className="text-right px-4 py-2">Actions</th>
+                    <SortTh list={view} by="code">WO #</SortTh>
+                    <SortTh list={view} by="customer">Customer</SortTh>
+                    <SortTh list={view} by="part">Part</SortTh>
+                    <SortTh list={view} by="qty" className="text-right">Qty</SortTh>
+                    <SortTh list={view} by="due">Due</SortTh>
+                    <SortTh list={view} by="priority">Priority</SortTh>
+                    <Th>Status</Th>
+                    <Th className="text-right">Actions</Th>
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((wo, i) => (
-                    <tr key={wo._id || wo.id || i} className="border-b hover:bg-slate-50">
-                      <td className="px-4 py-2 font-medium">{wo.wo_no || wo.code || wo.number || "—"}</td>
-                      <td className="px-4 py-2">{wo.customer_name || wo.customer || "—"}</td>
-                      <td className="px-4 py-2">
-                        <div className="text-slate-700">{wo.product || wo.part_name || wo.item_name || "—"}</div>
-                        {wo.part_number && <div className="text-xs text-slate-400">{wo.part_number}</div>}
-                      </td>
-                      <td className="px-4 py-2 text-right">{wo.qty || wo.quantity || 0}</td>
-                      <td className="px-4 py-2">{wo.due_date || "—"}</td>
-                      <td className="px-4 py-2"><StatusBadge status={wo.status || "planned"} /></td>
-                      <td className="px-4 py-2 text-right whitespace-nowrap">
+                  {view.page.map((wo, i) => (
+                    <tr key={wo._id || wo.id || i} className="hover:bg-slate-50">
+                      <Td className="font-medium">{wo.wo_no || wo.code || wo.number || "—"}</Td>
+                      <Td>{customerOf(wo) || "—"}</Td>
+                      <Td>
+                        <div className="text-slate-700">{productOf(wo) || "—"}</div>
+                        {wo.part_number && <div className="text-xs text-slate-500">{wo.part_number}</div>}
+                      </Td>
+                      <Td className="text-right">{wo.qty || wo.quantity || 0}</Td>
+                      <Td>
+                        <div className="whitespace-nowrap">{fmtDate(wo.due_date)}</div>
+                        {lateDays(wo) > 0 && <div className="text-xs font-medium text-red-700" data-testid={`wo-late-${wo.id}`}>{lateDays(wo)} {lateDays(wo) === 1 ? "day" : "days"} late</div>}
+                      </Td>
+                      <Td className={wo.priority === "high" ? "font-semibold text-red-700" : "text-slate-600"}>{(wo.priority || "medium").replace(/^./, (c) => c.toUpperCase())}</Td>
+                      <Td><StatusBadge status={wo.status || "planned"} /></Td>
+                      <Td className="text-right whitespace-nowrap erp-actions">
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => setQrItem({ entity: "work-order", id: wo._id || wo.id, code: wo.wo_no || wo.code, label: wo.product || wo.part_name })} title="QR code">
                           <QrCode className="h-4 w-4 text-slate-600" />
                         </Button>
@@ -198,13 +225,14 @@ export default function WorkOrders() {
                         <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => del(wo)} title="Delete">
                           <Trash2 className="h-4 w-4 text-red-600" />
                         </Button>
-                      </td>
+                      </Td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           )}
+          <ListFoot list={view} />
         </CardContent>
       </Card>
 

@@ -7,6 +7,7 @@ import { BookOpen, Download, FileText } from "lucide-react";
 import { toast } from "sonner";
 import FYFilter from "@/components/erp/FYFilter";
 import { currentFYLabel, currentFYRange, ALL_DATA } from "@/lib/fiscalYear";
+import { todayISO } from "@/lib/dates";
 
 const inr = (v) => "₹" + Number(v || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -14,7 +15,7 @@ export default function FinancialStatements() {
   const [tab, setTab] = useState("pnl");
   const [fy, setFy] = useState(currentFYLabel());
   const [range, setRange] = useState(currentFYRange());
-  const [asOf, setAsOf] = useState(new Date().toISOString().slice(0, 10));
+  const [asOf, setAsOf] = useState(todayISO());
   const [pnl, setPnl] = useState(null);
   const [bs, setBs] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -97,7 +98,7 @@ export default function FinancialStatements() {
               <div className="mt-1">
                 <FYFilter value={fy} onChange={({ value, from, to }) => {
                   setFy(value);
-                  setRange(value === ALL_DATA ? { from: "2000-04-01", to: new Date().toISOString().slice(0, 10) } : { from, to });
+                  setRange(value === ALL_DATA ? { from: "2000-04-01", to: todayISO() } : { from, to });
                 }} />
               </div>
             </div>

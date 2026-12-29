@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import api from "@/lib/api";
-import { PageHeader, Card } from "@/components/erp/Primitives";
+import { PageHeader, Card, Th, fmtDate, inr } from "@/components/erp/Primitives";
+import StatusBadge from "@/components/erp/StatusBadge";
+import { ListBar, ListFoot, SortTh, useListTools } from "@/components/erp/ListTools";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Copy, Eye, FileDown, Search, Tag } from "lucide-react";
+import { Copy, Eye, FileDown, Tag } from "lucide-react";
 import { toast } from "sonner";
 import { downloadCopies } from "@/lib/docCopies";
 import PdfFrame from "@/components/erp/PdfFrame";
@@ -17,16 +18,19 @@ const TYPE_CFG = {
   "credit-notes":      { title: "Credit Notes",       overline: "Returns",       endpoint: "/credit-notes",       party: "customer_name", icon: "Credit Note" },
 };
 
+/** Keyed by document type, so each list keeps its own search and sort. */
 export default function DocList() {
   const { kind } = useParams();
   const cfg = TYPE_CFG[kind];
+  return cfg ? <DocTypeList key={kind} kind={kind} cfg={cfg} /> : <div className="p-6 text-slate-500">Unknown document type: {kind}</div>;
+}
+
+function DocTypeList({ kind, cfg }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [q, setQ] = useState("");
   const [preview, setPreview] = useState("");
 
   useEffect(() => {
-    if (!cfg) return;
     setLoading(true);
     api.get(cfg.endpoint)
        .then(r => setRows(r.data || []))
@@ -34,14 +38,15 @@ export default function DocList() {
        .finally(()=> setLoading(false));
   }, [cfg]);
 
-  const filtered = useMemo(() => {
-    if (!q) return rows;
-    const s = q.toLowerCase();
-    return rows.filter(r =>
-      String(r.code || "").toLowerCase().includes(s) ||
-      String(r[cfg.party] || "").toLowerCase().includes(s)
-    );
-  }, [rows, q, cfg]);
+  const list = useListTools(kind, rows, {
+    text: (r) => `${r.code} ${r[cfg.party]} ${r.reference || r.po_number || ""} ${(r.lines || []).map((l) => l.description).join(" ")}`,
+    status: (r) => r.status, date: (r) => r.date, total: (r) => r.total, sort: "-date",
+    sorts: { code: (r) => r.code, date: (r) => `${(r.date || "").slice(0, 10)} ${r.code || ""}`, party: (r) => r[cfg.party], total: (r) => Number(r.total) || 0 },
+    csv: [
+      { label: "Code", value: (r) => r.code }, { label: "Date", value: (r) => (r.date || "").slice(0, 10) }, { label: "Party", value: (r) => r[cfg.party] },
+      { label: "Total", value: (r) => Number(r.total) || 0 }, { label: "Status", value: (r) => r.status || "" },
+    ],
+  });
 
   const preview_pdf = async (r) => {
     try {
@@ -63,44 +68,38 @@ export default function DocList() {
     } catch (e) { toast.error("PDF failed"); }
   };
 
-  if (!cfg) return <div className="p-6 text-slate-500">Unknown document type: {kind}</div>;
-
   return (
     <div data-testid={`doclist-${kind}`}>
-      <PageHeader overline={cfg.overline} title={cfg.title} subtitle={`${rows.length} record${rows.length === 1 ? "" : "s"}`} />
-      <Card className="p-4 mb-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <Search className="h-4 w-4 text-slate-400" />
-          <Input value={q} onChange={(e)=>setQ(e.target.value)} placeholder="Search by code or party…" className="rounded-sm max-w-sm" data-testid={`search-${kind}`} />
-          <span className="text-xs text-slate-500 ml-2">Showing {filtered.length}</span>
-        </div>
-      </Card>
+      <PageHeader overline={cfg.overline} title={cfg.title} />
+      <ListBar list={list} placeholder="Search number, party or item…" />
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
         <Card className="p-0 lg:col-span-3 overflow-hidden">
           {loading ? (
             <div className="p-6 text-sm text-slate-500">Loading…</div>
-          ) : filtered.length === 0 ? (
-            <div className="p-6 text-sm text-slate-500 text-center">No records.</div>
+          ) : list.found.length === 0 ? (
+            <div className="p-6 text-sm text-slate-500 text-center">{rows.length ? "Nothing matches. Clear the search or pick another status." : "No records yet."}</div>
           ) : (
             <div className="max-h-[75vh] overflow-y-auto">
               <table className="w-full text-sm erp-stack">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
                   <tr className="text-left text-[12.5px] text-slate-600">
-                    <th className="px-3 py-2">Code</th>
-                    <th className="px-3 py-2">Date</th>
-                    <th className="px-3 py-2">Party</th>
-                    <th className="px-3 py-2 text-right">Total (₹)</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
+                    <SortTh list={list} by="code">Code</SortTh>
+                    <SortTh list={list} by="date">Date</SortTh>
+                    <SortTh list={list} by="party">Party</SortTh>
+                    <SortTh list={list} by="total" className="text-right">Total</SortTh>
+                    <Th>Status</Th>
+                    <Th className="text-right">Actions</Th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.slice(0, 200).map(r => (
+                  {list.page.map(r => (
                     <tr key={r.id} className="border-t border-slate-100 hover:bg-slate-50">
-                      <td className="px-3 py-2 font-mono-tech text-xs">{r.code}</td>
-                      <td className="px-3 py-2 text-xs text-slate-600">{(r.date || "").slice(0, 10)}</td>
-                      <td className="px-3 py-2 truncate max-w-[260px]">{r[cfg.party] || "—"}</td>
-                      <td className="px-3 py-2 text-right font-mono-tech">{Number(r.total || 0).toLocaleString("en-IN")}</td>
-                      <td className="px-3 py-2 text-right whitespace-nowrap erp-actions">
+                      <td className="px-4 py-2 font-mono-tech text-xs">{r.code}</td>
+                      <td className="px-4 py-2 text-xs text-slate-600">{fmtDate(r.date)}</td>
+                      <td className="px-4 py-2 truncate max-w-[260px]">{r[cfg.party] || "—"}</td>
+                      <td className="px-4 py-2 text-right font-mono-tech">{inr(r.total)}</td>
+                      <td className="px-4 py-2">{r.status ? <StatusBadge status={r.status} /> : "—"}</td>
+                      <td className="px-4 py-2 text-right whitespace-nowrap erp-actions">
                         <Button size="icon" variant="ghost" className="h-7 w-7" onClick={()=>preview_pdf(r)} title="Preview"><Eye className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-7 w-7" onClick={()=>download_pdf(r)} title="Download"><FileDown className="h-4 w-4 text-slate-700" /></Button>
                         {kind.includes("challan") && <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => downloadCopies(cfg.endpoint, r).catch(() => toast.error("PDF failed"))} title="3 copies: receiver, transporter, us"><Copy className="h-4 w-4 text-slate-700" /></Button>}
@@ -109,9 +108,7 @@ export default function DocList() {
                   ))}
                 </tbody>
               </table>
-              {filtered.length > 200 && (
-                <div className="p-3 text-xs text-slate-500 text-center border-t border-slate-100">Showing first 200 of {filtered.length} — refine search to see specific records.</div>
-              )}
+              <ListFoot list={list} />
             </div>
           )}
         </Card>
