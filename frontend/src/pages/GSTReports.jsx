@@ -100,7 +100,7 @@ function Money({ v }) { return <span className="font-mono-tech whitespace-nowrap
 function Table({ cols, rows, render, empty }) {
   return (
     <div className="overflow-x-auto border border-slate-200 rounded-md mb-6">
-      <table className="w-full text-sm">
+      <table className="w-full text-sm [&_td:nth-child(2)]:whitespace-nowrap">
         <thead><tr className="bg-slate-100 text-left text-[11px] uppercase tracking-wider text-slate-500">
           {cols.map((c, i) => <th key={i} className={`p-2 ${c.r ? "text-right" : ""}`}>{c.h}</th>)}
         </tr></thead>
@@ -121,7 +121,7 @@ function Gstr1({ g }) {
       <Table cols={[{ h: "Invoice" }, { h: "Date" }, { h: "Party" }, { h: "GSTIN" }, { h: "POS" }, { h: "Taxable", r: 1 }, { h: "CGST", r: 1 }, { h: "SGST", r: 1 }, { h: "IGST", r: 1 }, { h: "Total", r: 1 }]}
         rows={g.b2b} empty="No B2B invoices."
         render={(r) => (<>
-          <td className="p-2 font-medium">{r.invoice_no}</td><td className="p-2 text-slate-500 whitespace-nowrap">{r.date}</td>
+          <td className="p-2 font-medium">{r.invoice_no}</td><td className="p-2 text-slate-500">{r.date}</td>
           <td className="p-2">{r.party}</td><td className="p-2 text-slate-500">{r.gstin}</td><td className="p-2 text-slate-500">{r.place_of_supply}</td>
           <td className="p-2 text-right"><Money v={r.taxable} /></td><td className="p-2 text-right"><Money v={r.cgst} /></td>
           <td className="p-2 text-right"><Money v={r.sgst} /></td><td className="p-2 text-right"><Money v={r.igst} /></td>
@@ -183,7 +183,7 @@ function Gstr2({ rows }) {
     <Table cols={[{ h: "Bill No" }, { h: "Date" }, { h: "Supplier" }, { h: "GSTIN" }, { h: "Taxable", r: 1 }, { h: "CGST", r: 1 }, { h: "SGST", r: 1 }, { h: "IGST", r: 1 }, { h: "Total", r: 1 }]}
       rows={rows} empty="No purchase bills."
       render={(r) => (<>
-        <td className="p-2 font-medium">{r.bill_no}</td><td className="p-2 text-slate-500 whitespace-nowrap">{r.date}</td>
+        <td className="p-2 font-medium">{r.bill_no}</td><td className="p-2 text-slate-500">{r.date}</td>
         <td className="p-2">{r.party}</td><td className="p-2 text-slate-500">{r.gstin}</td>
         <td className="p-2 text-right"><Money v={r.taxable} /></td><td className="p-2 text-right"><Money v={r.cgst} /></td>
         <td className="p-2 text-right"><Money v={r.sgst} /></td><td className="p-2 text-right"><Money v={r.igst} /></td>
