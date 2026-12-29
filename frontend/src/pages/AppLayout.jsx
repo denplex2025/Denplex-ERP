@@ -146,7 +146,7 @@ const NAV_GROUPS = [
     roles: ["manager", "sales"],
     items: [
       { to: "/app/leads", label: "Leads", icon: UserPlus, testid: "nav-leads" },
-      { to: "/app/customers", label: "Customers", icon: Users, testid: "nav-customers" },
+      { to: "/app/customers", label: "Companies", icon: Users, testid: "nav-customers" },
       { to: "/app/quotations", label: "Estimate / Quotation", icon: FileSpreadsheet, testid: "nav-quotations" },
       { to: "/app/proforma", label: "Proforma Invoice", icon: FileCheck2, testid: "nav-proforma" },
       { to: "/app/docs/sale-orders", label: "Sale Orders", icon: Files, testid: "nav-sale-orders" },

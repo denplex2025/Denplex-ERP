@@ -26,7 +26,7 @@ export const TILES = [
   { key: "payment-out", label: "Payment Out", icon: Wallet, to: "/app/payments-out", moduleKey: "accounts", roles: ["manager", "accountant", "ca"] },
   { key: "purchase-order", label: "Purchase Order", icon: ClipboardList, to: "/app/purchase-orders/new", moduleKey: "procurement", roles: ["manager", "accountant", "ca", "production"] },
   { key: "purchase-bill", label: "Purchase Bill", icon: Truck, to: "/app/purchase-bills/new", moduleKey: "sales", roles: ["manager", "sales", "accountant", "ca"] },
-  { key: "customers", label: "Customers", icon: Users, to: "/app/customers", moduleKey: "sales", roles: ["manager", "sales"] },
+  { key: "customers", label: "Companies", icon: Users, to: "/app/customers", moduleKey: "sales", roles: ["manager", "sales"] },
   { key: "statement", label: "Statement", icon: FileBarChart, to: "/app/statements", moduleKey: "accounts", roles: ["manager", "accountant", "ca"] },
   { key: "machines", label: "Machines", icon: Cog, to: "/app/machines", moduleKey: "production", roles: ["manager", "production", "design"] },
   { key: "planning", label: "Planning", icon: Gauge, to: "/app/planning", moduleKey: "production", roles: ["manager", "production", "design"] },

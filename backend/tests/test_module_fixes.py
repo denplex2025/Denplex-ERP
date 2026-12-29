@@ -122,3 +122,85 @@ def test_deleted_records_wait_in_the_recycle_bin(api):
         api("DELETE", f"{path}/{doc['id']}")
         entries = [b for b in api("GET", "/recycle-bin") if b.get("doc_id") == doc["id"] or b.get("title") in (doc.get("name"), doc.get("code"))]
         assert entries, path
+
+
+# ---------- Companies: customer, supplier or both ----------
+def _refused(erp, status, **body):
+    r = TestClient(erp.app).post("/api/parties", json=body)
+    assert r.status_code == status, r.text
+    return r.json()["detail"]
+
+
+def _sides(api, name):
+    return [[p for p in api("GET", path) if p["name"] == name] for path in ("/customers", "/suppliers")]
+
+
+def test_customer_becomes_both_and_back(api):
+    c = api("POST", "/parties", role="customer", name="Jobwork Test", phone="98", gstin="24AAAAA0000A1Z5", address="GIDC")
+    both = api("POST", "/parties", role="both", name="Jobwork Test", customer_id=c["customer_id"])
+    assert both["supplier_id"] == both["customer_id"] == c["customer_id"]   # one id for one company
+    (cust,), (supp,) = _sides(api, "Jobwork Test")
+    assert (supp["phone"], supp["gstin"], supp["address"]) == ("98", "24AAAAA0000A1Z5", "GIDC") and cust["code"]
+    api("POST", "/parties", role="both", name="Jobwork Test Ltd", phone="77", customer_id=cust["id"], supplier_id=supp["id"])
+    (cust,), (supp,) = _sides(api, "Jobwork Test Ltd")
+    assert cust["phone"] == supp["phone"] == "77" and supp["gstin"] == "24AAAAA0000A1Z5"   # changed on both, the rest kept
+    api("POST", "/parties", role="customer", name="Jobwork Test Ltd", customer_id=cust["id"], supplier_id=supp["id"])
+    assert [len(x) for x in _sides(api, "Jobwork Test Ltd")] == [1, 0]
+    assert _binned(api, "Jobwork Test Ltd")   # the supplier record can be restored
+
+
+def test_a_side_with_documents_stays(api, erp):
+    ids = api("POST", "/parties", role="both", name="Busy Test")
+    _invoice(api, {"id": ids["customer_id"], "name": "Busy Test"})
+    api("POST", "/payments-out", party_id=ids["supplier_id"], party_name="Busy Test", date="2026-10-05", amount=5, allocations=[])
+    assert "1 sale invoice, so it stays a customer" in _refused(erp, 409, role="supplier", name="Busy Test", **{k: ids[k] for k in ("customer_id", "supplier_id")})
+    assert "1 payment made" in _refused(erp, 409, role="customer", name="Busy Test", **{k: ids[k] for k in ("customer_id", "supplier_id")})
+    assert [len(x) for x in _sides(api, "Busy Test")] == [1, 1]
+
+
+def test_the_same_name_is_not_added_twice(api, erp):
+    api("POST", "/parties", role="supplier", name="Twice Test")
+    assert "already in the list as a supplier" in _refused(erp, 409, role="customer", name=" twice test ")
+    assert [len(x) for x in _sides(api, "Twice Test")] == [0, 1]
+
+
+def test_opening_balance_is_not_copied_to_the_other_side(api, erp):
+    ids = api("POST", "/parties", role="customer", name="Opening Test")
+    erp.app  # the balance comes from the Vyapar import, so it is set in the database here
+    import asyncio
+    asyncio.run(erp.db.customers.update_one({"id": ids["customer_id"]}, {"$set": {"opening_balance": 700.0, "state": "Gujarat"}}))
+    api("POST", "/parties", role="both", name="Opening Test", customer_id=ids["customer_id"])
+    supp = _sides(api, "Opening Test")[1][0]
+    assert "opening_balance" not in supp and supp["state"] == "Gujarat"
+    st = api("GET", f"/parties/{ids['customer_id']}/statement/filtered?kind=both")
+    assert st["opening_balance"] == 700.0
+
+
+def test_ledger_and_statement_of_a_company_that_is_both(api):
+    ids = api("POST", "/parties", role="both", name="Contra Test")
+    inv = _invoice(api, {"id": ids["customer_id"], "name": "Contra Test"}, total=1000)
+    api("POST", "/vendor-bills", supplier_id=ids["supplier_id"], supplier_name="Contra Test", supplier_invoice_no="B1", date="2026-10-02",
+        lines=[{"description": "Turning", "qty": 1, "rate": 400, "gst_rate": 0}])
+    led = api("GET", f"/parties/{ids['customer_id']}/transactions?kind=both")
+    assert led["kind"] == "both" and sorted(t["side"] for t in led["transactions"]) == ["customer", "supplier"]
+    st = api("GET", f"/parties/{ids['customer_id']}/statement/filtered?kind=both")
+    assert st["closing_balance"] == round(inv["total"] - 400, 2)
+    assert api("GET", f"/parties/{ids['customer_id']}/statement/filtered?kind=supplier")["closing_balance"] == -400
+
+
+def test_sales_can_change_customers_but_not_suppliers(api, erp):
+    ids = api("POST", "/parties", role="both", name="Role Test", phone="1")
+    key = erp.get_current_user
+    admin = erp.app.dependency_overrides[key]
+    erp.app.dependency_overrides[key] = lambda: {"id": "u2", "email": "s@example.com", "name": "Sales", "role": "sales"}
+    try:
+        both = {k: ids[k] for k in ("customer_id", "supplier_id")}
+        assert "supplier" in _refused(erp, 403, role="customer", name="Role Test", **both)
+        assert "change its name" in _refused(erp, 403, role="both", name="Role Test 2", **both)
+        api("POST", "/parties", role="both", name="Role Test", phone="2", **both)
+        assert api("POST", "/parties", role="customer", name="Sales Added")["customer_id"]
+        assert "supplier" in _refused(erp, 403, role="supplier", name="Sales Added 2")
+    finally:
+        erp.app.dependency_overrides[key] = admin
+    (cust,), (supp,) = _sides(api, "Role Test")
+    assert (cust["phone"], supp["phone"]) == ("2", "1")

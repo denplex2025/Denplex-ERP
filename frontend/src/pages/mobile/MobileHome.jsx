@@ -17,9 +17,9 @@ const QUICK_LINKS_TXN = [
   { label: "Txn Settings", icon: SlidersHorizontal, to: "/app/settings" },
 ];
 const QUICK_LINKS_PARTY = [
-  { label: "Network", icon: Network, to: "/app/customers" },
-  { label: "Party Statement", icon: FileText, to: "/app/statements" },
-  { label: "Party Settings", icon: Settings2, to: "/app/settings" },
+  { label: "Companies", icon: Network, to: "/app/customers" },
+  { label: "Statement", icon: FileText, to: "/app/statements" },
+  { label: "Settings", icon: Settings2, to: "/app/settings" },
 ];
 
 // Where "Open in ERP" goes for each kind of transaction. Only sales have a page of their own.
@@ -44,6 +44,7 @@ const PARTY_FILTERS = {
   give: (p) => p.balance < -0.01,
   customer: (p) => p.type === "customer",
   supplier: (p) => p.type === "supplier",
+  both: (p) => p.both,
 };
 
 export default function MobileHome() {
@@ -140,7 +141,7 @@ export default function MobileHome() {
             Transactions
           </button>
           <button onClick={() => switchTab("party")} className={`relative z-10 py-2 text-sm font-semibold transition-colors ${tab === "party" ? "text-white" : "text-neutral-600"}`}>
-            Parties
+            Companies
           </button>
         </div>
 
@@ -180,7 +181,7 @@ export default function MobileHome() {
           </div>
         </div>
 
-        <SearchBox value={q} onChange={setQ} placeholder={tab === "txn" ? "Search party or bill number" : "Search party name or phone"} />
+        <SearchBox value={q} onChange={setQ} placeholder={tab === "txn" ? "Search company or bill number" : "Search name or phone"} />
 
         {tab === "txn" ? (
           <Chips
@@ -208,6 +209,7 @@ export default function MobileHome() {
                   { key: "give", label: "You'll Give", count: partyCounts.give },
                   { key: "customer", label: "Customers", count: partyCounts.customer },
                   { key: "supplier", label: "Suppliers", count: partyCounts.supplier },
+                  { key: "both", label: "Both", count: partyCounts.both },
                 ]}
               />
             </div>
@@ -237,7 +239,7 @@ export default function MobileHome() {
         {data && tab === "party" && (
           <>
             {parties.length === 0 ? (
-              <Empty text={q || partyFilter !== "all" ? "Nothing matches. Try another filter." : "No parties yet."} />
+              <Empty text={q || partyFilter !== "all" ? "Nothing matches. Try another filter." : "No companies yet."} />
             ) : (
               <div className="bg-white rounded-lg border border-neutral-200 divide-y divide-neutral-100 shadow-sm overflow-hidden">
                 {parties.slice(0, partyShown).map((p) => (
@@ -250,7 +252,7 @@ export default function MobileHome() {
                       <Initials name={p.name} type={p.type} />
                       <div className="min-w-0">
                         <div className="font-semibold text-neutral-900 text-sm truncate">{p.name}</div>
-                        <div className="text-[11px] text-neutral-400">{p.phone || (p.type === "supplier" ? "Supplier" : "Customer")}</div>
+                        <div className="text-[11px] text-neutral-400">{[p.phone, (p.both || !p.phone) && (p.type === "supplier" ? "Supplier" : "Customer")].filter(Boolean).join(" · ")}</div>
                       </div>
                     </div>
                     <div className="text-right flex-shrink-0">
@@ -270,11 +272,11 @@ export default function MobileHome() {
         {/* FAB */}
         <button
           onClick={() => { haptic(); nav(tab === "txn" ? "/app/invoices/new" : "/app/customers"); }}
-          aria-label={tab === "txn" ? "Add New Sale" : "Add New Party"}
+          aria-label={tab === "txn" ? "Add New Sale" : "Add Company"}
           className={`fixed bottom-20 right-4 z-20 bg-red-600 text-white rounded-full shadow-lg flex items-center gap-2 active:bg-red-700 active:scale-95 transition-all duration-200 text-sm font-semibold ${compactFab ? "p-3.5" : "pl-4 pr-5 py-3"}`}
         >
           {tab === "txn" ? <FilePlus2 className="h-5 w-5" /> : <UserPlus className="h-5 w-5" />}
-          {!compactFab && (tab === "txn" ? "Add New Sale" : "Add New Party")}
+          {!compactFab && (tab === "txn" ? "Add New Sale" : "Add Company")}
         </button>
       </div>
 
@@ -386,12 +388,12 @@ function PartySheet({ p, txns, money, onClose, onOpenTxn }) {
     <Sheet
       open={open}
       onOpenChange={(o) => !o && onClose()}
-      title={p?.name || "Party"}
+      title={p?.name || "Company"}
       subtitle={p ? `${p.type === "supplier" ? "Supplier" : "Customer"}${p.phone ? ` · ${p.phone}` : ""}` : undefined}
       footer={p && (
         <div className="grid grid-cols-2 gap-2">
           <button
-            onClick={() => { onClose(); nav(`/app/statements?party=${encodeURIComponent(p.id)}`); }}
+            onClick={() => { onClose(); nav(`/app/statements?party=${encodeURIComponent(p.id)}&show=${p.type}`); }}
             className="flex items-center justify-center gap-1.5 rounded-lg bg-[#171717] text-white py-2.5 text-sm font-semibold active:opacity-80"
           >
             <FileText className="h-4 w-4" /> Statement
@@ -417,7 +419,7 @@ function PartySheet({ p, txns, money, onClose, onOpenTxn }) {
           <div>
             <div className="text-xs font-semibold text-neutral-500 mb-1.5">Transactions ({txns.length})</div>
             {txns.length === 0 ? (
-              <div className="text-xs text-neutral-400 py-4 text-center bg-white rounded-xl border border-neutral-200">No transactions with this party yet.</div>
+              <div className="text-xs text-neutral-400 py-4 text-center bg-white rounded-xl border border-neutral-200">No transactions with this company yet.</div>
             ) : (
               <div className="bg-white rounded-xl border border-neutral-200 divide-y divide-neutral-100 overflow-hidden">
                 {txns.slice(0, shown).map((t) => (

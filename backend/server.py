@@ -2853,6 +2853,120 @@ async def del_supplier(sid: str, user=Depends(require_roles("admin", "manager", 
     await db.suppliers.delete_one({"id": sid})
     return {"ok": True}
 
+# ---------------- Companies: a customer, a supplier, or both ----------------
+# A company we both sell to and buy from (job work, mostly) has a record in customers AND in
+# suppliers, under the same id where possible and always under the same name. That is how the Vyapar
+# import has always stored them, and it keeps every sales and purchase screen working as it is. So
+# "Both" is not a flag: it means both records exist.
+class PartySave(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    role: Literal["customer", "supplier", "both"]
+    customer_id: Optional[str] = ""
+    supplier_id: Optional[str] = ""
+    name: str
+    contact_person: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    gstin: Optional[str] = None
+    address: Optional[str] = None
+    customer_type: Optional[Literal["repeat", "one_time"]] = None
+    contract_expiry: Optional[str] = None
+
+PARTY_SHARED_FIELDS = ("contact_person", "phone", "email", "gstin", "address")
+PARTY_SIDES = {
+    "customer": {"coll": "customers", "label": "Customer", "write": {"admin", "manager", "sales", "accountant", "trial"},
+                 "docs": (("invoices", "sale invoice"), ("quotations", "quotation"), ("proforma_invoices", "proforma"),
+                          ("sale_orders", "sale order"), ("delivery_challans", "challan"), ("credit_notes", "credit note"),
+                          ("payments_in", "payment received"), ("work_orders", "work order"), ("parts", "part"))},
+    "supplier": {"coll": "suppliers", "label": "Supplier", "write": {"admin", "manager", "accountant", "trial"},
+                 "docs": (("vendor_bills", "purchase bill"), ("purchase_orders", "purchase order"), ("goods_receipts", "goods receipt"),
+                          ("purchase_returns", "purchase return"), ("payments_out", "payment made"), ("job_work_out", "job work challan"))},
+}
+
+def _same_name(name: str) -> dict:
+    return {"$regex": f"^\\s*{re.escape((name or '').strip())}\\s*$", "$options": "i"}
+
+async def _party_sides(pid: str) -> tuple:
+    """(customer record, supplier record) of one company, by id and then by name. Either can be None."""
+    cust = await db.customers.find_one({"id": pid}, {"_id": 0})
+    supp = await db.suppliers.find_one({"id": pid}, {"_id": 0})
+    name = ((cust or supp or {}).get("name") or "").strip()
+    if name and not cust:
+        cust = await db.customers.find_one({"name": _same_name(name)}, {"_id": 0})
+    if name and not supp:
+        supp = await db.suppliers.find_one({"name": _same_name(name)}, {"_id": 0})
+    return cust, supp
+
+async def _party_in_use(side: str, doc: dict) -> str:
+    """What this side still holds, in words ("12 purchase bills, 3 payments made"), or an empty string."""
+    held = []
+    for coll, word in PARTY_SIDES[side]["docs"]:
+        key = "party" if coll.startswith("payments_") else side
+        n = await db[coll].count_documents({"$or": [{f"{key}_id": doc["id"]}, {f"{key}_name": _same_name(doc["name"])}]})
+        if n:
+            held.append(f"{n} {word if n == 1 else ('payments' + word[7:] if word.startswith('payment') else word + 's')}")
+    if float(doc.get("opening_balance") or 0):
+        held.append("an opening balance")
+    return ", ".join(held)
+
+@api.post("/parties")
+async def save_party(p: PartySave, user=Depends(require_roles("admin", "manager", "sales", "accountant", "trial"))):
+    """Create or change a company, and set whether it is a customer, a supplier or both. A side is only
+    taken away while nothing hangs on it, and then goes to the Recycle Bin."""
+    name = p.name.strip()
+    if not name:
+        raise HTTPException(400, "Enter a name")
+    want = {"customer": p.role != "supplier", "supplier": p.role != "customer"}
+    now = {}
+    for side, pid in (("customer", p.customer_id), ("supplier", p.supplier_id)):
+        now[side] = await db[PARTY_SIDES[side]["coll"]].find_one({"id": pid}, {"_id": 0}) if pid else None
+        if pid and not now[side]:
+            raise HTTPException(404, "This record has been deleted. Reload the page.")
+    for side, s in PARTY_SIDES.items():
+        known = {(d["name"] or "").strip().lower() for d in now.values() if d}
+        if name.lower() not in known or (want[side] and not now[side]):   # new, renamed, or gaining a side
+            twin = await db[s["coll"]].find_one({"name": _same_name(name)}, {"_id": 0, "id": 1, "name": 1})
+            if twin and twin["id"] != (now[side] or {}).get("id"):
+                raise HTTPException(409, f"{twin['name']} is already in the list as a {side}. Open it there and set its type.")
+        changes = want[side] != bool(now[side])
+        if changes and user.get("role") not in s["write"]:
+            raise HTTPException(403, f"Your sign-in can't change who is a {side}. Ask an admin or manager.")
+        if changes and user.get("role") == "trial" and any(now.values()):
+            raise HTTPException(403, "Insufficient permissions")
+        if now[side] and want[side] and user.get("role") not in s["write"] and name.lower() != now[side]["name"].strip().lower():
+            raise HTTPException(403, f"This company is also a {side}, so an admin or manager has to change its name.")   # one name on both sides
+        if now[side] and not want[side]:
+            held = await _party_in_use(side, now[side])
+            if held:
+                raise HTTPException(409, f"{now[side]['name']} has {held}, so it stays a {side}. Choose Both.")
+    given = p.model_dump(exclude_unset=True, exclude_none=True)
+    shared = {k: given[k] for k in PARTY_SHARED_FIELDS if k in given}
+    own = {"customer": {k: given[k] for k in ("customer_type",) if k in given}, "supplier": {k: given[k] for k in ("contract_expiry",) if k in given}}
+    ids = {}
+    for side, s in PARTY_SIDES.items():
+        coll, mine, other = db[s["coll"]], now[side], now["supplier" if side == "customer" else "customer"]
+        if not want[side]:
+            if mine:
+                await _delete_to_bin(s["coll"], s["label"], mine["id"], user)
+            continue
+        if mine:
+            ids[side] = mine["id"]
+            if user.get("role") in s["write"]:   # sales may keep a customer's details, not a supplier's
+                await coll.update_one({"id": mine["id"]}, {"$set": {"name": name, **shared, **own[side]}})
+            continue
+        base = {k: (other or {}).get(k) or "" for k in (*PARTY_SHARED_FIELDS, "state")}   # never the other side's opening balance
+        doc = (Customer if side == "customer" else Supplier)(**{**base, **shared, **own[side], "name": name}).model_dump()
+        if base["state"]:
+            doc["state"] = base["state"]
+        shared_id = (other or {}).get("id") or ids.get("customer")
+        if shared_id and not await coll.find_one({"id": shared_id}, {"_id": 1}):
+            doc["id"] = shared_id
+        if side == "customer":
+            doc["code"] = await gen_code("CUST", "customer")
+        await coll.insert_one(doc)
+        ids[side] = doc["id"]
+    return {"ok": True, "role": p.role, "customer_id": ids.get("customer", ""), "supplier_id": ids.get("supplier", "")}
+
 # ---------------- Inventory ----------------
 @api.post("/inventory/items")
 async def create_item(it: InventoryItem, user=Depends(require_roles("admin", "manager", "trial"))):
@@ -20365,6 +20479,15 @@ async def party_transactions(pid: str, kind: Optional[str] = None, user=Depends(
     always resolve those ids to "customer" and silently show the wrong side's ledger when clicked
     from the Suppliers page. If kind is omitted (e.g. old cached frontend) we fall back to the old
     customer-first auto-detect so the endpoint never 404s."""
+    if kind == "both":   # one list for a company we sell to and buy from; each row says which side it is
+        sides = [(k, d) for k, d in zip(("customer", "supplier"), await _party_sides(pid)) if d]
+        if not sides:
+            raise HTTPException(404, "Party not found")
+        parts = [await party_transactions(d["id"], k, user) for k, d in sides]
+        rows = [{**r, "side": part["kind"]} for part in parts for r in part["transactions"]]
+        rows.sort(key=lambda r: str(r.get("date") or ""), reverse=True)
+        party = {k: next((part["party"].get(k) for part in parts if part["party"].get(k)), None) for k in parts[0]["party"]}
+        return {"party": party, "kind": "both" if len(parts) == 2 else parts[0]["kind"], "transactions": rows}
     customer = await db.customers.find_one({"id": pid}, {"_id": 0})
     supplier = await db.suppliers.find_one({"id": pid}, {"_id": 0})
     if kind == "supplier" and supplier:
@@ -20430,7 +20553,7 @@ async def party_transactions(pid: str, kind: Optional[str] = None, user=Depends(
     return {
         "party": {"id": party.get("id"), "name": party.get("name"), "phone": party.get("phone"),
                   "email": party.get("email"), "gstin": party.get("gstin"), "address": party.get("address"),
-                  "contact_person": party.get("contact_person")},
+                  "contact_person": party.get("contact_person"), "contract_expiry": party.get("contract_expiry")},
         "kind": kind,
         "transactions": rows,
     }
@@ -21469,6 +21592,19 @@ async def _party_statement_full(pid: str, kind: Optional[str] = None) -> dict:
     'kind' ("customer"/"supplier") disambiguates the 8 real dual-role parties that exist under the
     same id in both collections; without it we fall back to customer-first, same as
     /parties/{pid}/transactions."""
+    if kind == "both":   # sales and purchases of one company in one running balance
+        sides = [(k, d) for k, d in zip(("customer", "supplier"), await _party_sides(pid)) if d]
+        if not sides:
+            raise HTTPException(404, "Party not found")
+        parts = [await _party_statement_full(d["id"], k) for k, d in sides]
+        opening = sum(x["opening_balance"] for x in parts)
+        txns = sorted((t for x in parts for t in x["transactions"]), key=lambda t: str(t.get("date") or "")[:10])
+        running = opening
+        for t in txns:
+            running += t["debit"] - t["credit"]
+            t["running"] = round(running, 2)
+        return {"party": parts[0]["party"], "kind": "both" if len(parts) == 2 else parts[0]["kind"], "opening_balance": round(opening, 2),
+                "transactions": txns, "closing_balance": round(running, 2)}
     customer = await db.customers.find_one({"id": pid}, {"_id": 0})
     supplier = await db.suppliers.find_one({"id": pid}, {"_id": 0})
     if kind == "supplier" and supplier:
@@ -21626,7 +21762,7 @@ def _party_stmt_pdf(stmt: dict, company: dict, date_from: str = "", date_to: str
     party = stmt.get("party") or {}
     el.append(Paragraph("<b>Account Statement</b>", ss["Title"]))
     period_line = f"{date_from or 'Beginning'} to {date_to or 'Today'}"
-    label = "Supplier" if stmt.get("kind") == "supplier" else "Customer"
+    label = {"supplier": "Supplier", "both": "Customer and supplier"}.get(stmt.get("kind"), "Customer")
     el.append(Paragraph(
         f"<b>{party.get('name','')}</b> &nbsp; {party.get('gstin','') or ''} &nbsp;({label})"
         f"<br/>Period: {period_line}", ss["Normal"]))
@@ -21675,7 +21811,7 @@ def _party_stmt_xlsx(stmt: dict, company: dict, date_from: str = "", date_to: st
     ws = wb.active
     ws.title = "Statement"
     party = stmt.get("party") or {}
-    label = "Supplier" if stmt.get("kind") == "supplier" else "Customer"
+    label = {"supplier": "Supplier", "both": "Customer and supplier"}.get(stmt.get("kind"), "Customer")
     ws["A1"] = company.get("company_name") or "Denplex Engineering Company"
     ws["A1"].font = Font(bold=True, size=14)
     ws["A2"] = f"Account Statement — {party.get('name','')} ({label})"
