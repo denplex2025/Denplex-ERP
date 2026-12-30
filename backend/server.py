@@ -1305,6 +1305,8 @@ class GoodsReceiptLine(BaseModel):
     rate: float = 0
     received_qty: float = 0
     quality_status: Literal["accepted", "rejected", "partial"] = "accepted"
+    accepted_qty: Optional[float] = None  # only read for "partial"; accepted = all, rejected = none
+    item_id: Optional[str] = None         # the stock item it goes into; blank = not kept in stock
     remarks: Optional[str] = ""
 
 class GoodsReceipt(BaseModel):
@@ -1320,8 +1322,12 @@ class GoodsReceipt(BaseModel):
     supplier_name: Optional[str] = ""
     date: str = Field(default_factory=now_iso)
     lines: List[GoodsReceiptLine] = []
+    location: Optional[str] = ""          # where the goods were put, one of the inventory locations
     notes: Optional[str] = ""
     created_at: str = Field(default_factory=now_iso)
+
+class GoodsReceiptIn(GoodsReceipt):
+    confirm_over: bool = False            # the user saw that more came than was ordered
 
 class InvoiceLine(BaseModel):
     description: str
@@ -2781,6 +2787,8 @@ async def restore_recycled(rid: str, user=Depends(require_roles("admin", "manage
     entries_backup = doc.pop("_entries_backup", None)
     await db[coll].insert_one(doc)
     await _refresh_paid_from(coll, doc)   # a payment coming back settles its invoices again
+    if coll == "goods_receipts":
+        await _grn_move_stock(doc, user, 1)   # and a goods receipt puts its goods back in stock
     if entries_backup:   # registers carry their rows along with the template
         clean = [{k: v for k, v in e.items() if k != "_id"} for e in entries_backup]
         if clean:
@@ -6437,6 +6445,70 @@ async def del_po(pid: str, user=Depends(require_roles("admin", "manager"))):
     await db.purchase_orders.delete_one({"id": pid})
     return {"ok": True}
 
+def _grn_accepted(line) -> float:
+    """How much of a receipt line passed: all of it, none of it, or the part that was entered."""
+    received = float(line.get("received_qty") or 0)
+    status = line.get("quality_status") or "accepted"
+    if status == "rejected":
+        return 0.0
+    if status == "partial" and line.get("accepted_qty") is not None:
+        return min(max(float(line["accepted_qty"]), 0.0), received)
+    return received   # receipts from before accepted_qty existed say only "partial"
+
+def _grn_accepted_by_line(grns) -> Dict[int, float]:
+    out: Dict[int, float] = {}
+    for g in grns:
+        for l in (g.get("lines") or []):
+            ln = int(l.get("line_no", -1))
+            out[ln] = out.get(ln, 0) + _grn_accepted(l)
+    return out
+
+async def _stock_item_for(line):
+    """The inventory item a PO line is about: its item code, else its exact name when only one item has it."""
+    code = (line.get("item_code") or "").strip()
+    if code:
+        found = await db.items.find({"sku": code}, {"_id": 0}).to_list(2)
+        if len(found) == 1:
+            return found[0]
+    name = (line.get("description") or "").strip()
+    if name:
+        found = await db.items.find({"name": name}, {"_id": 0}).to_list(2)
+        if len(found) == 1:
+            return found[0]
+    return None
+
+async def _grn_move_stock(doc, user, direction: int):
+    """Put a receipt's accepted goods into stock (+1), or take them off again when it is deleted (-1).
+    Receipts saved before stock was counted carry no stock_added flag and never move anything."""
+    if not doc or not doc.get("stock_added"):
+        return
+    loc = (doc.get("location") or "").strip()
+    name = user.get("name", "") if isinstance(user, dict) else ""
+    for l in doc.get("lines") or []:
+        qty = float(l.get("stock_qty") or 0)
+        item = await db.items.find_one({"id": l["item_id"]}, {"_id": 0}) if qty > 0 and l.get("item_id") else None
+        if not item:
+            continue
+        change: Dict[str, Any] = {"$inc": {"qty_on_hand": direction * qty}}
+        if loc:
+            by_loc = dict(item.get("qty_by_location") or {})
+            by_loc[loc] = round(float(by_loc.get(loc) or 0) + direction * qty, 6)
+            change["$set"] = {"qty_by_location": by_loc}
+        await db.items.update_one({"id": item["id"]}, change)
+        note = f"Goods received, {doc.get('po_code') or 'purchase order'}" if direction > 0 else "Goods receipt deleted"
+        await db.movements.insert_one(StockMovement(
+            item_id=item["id"], item_sku=item.get("sku") or "", item_name=item.get("name") or "",
+            type="in" if direction > 0 else "out", qty=qty, location=loc, ref=doc.get("code") or "",
+            notes=note, by_user=name).model_dump())
+        try:
+            await record_state_movement(
+                item_id=item["id"], item_sku=item.get("sku") or "", item_name=item.get("name") or "", qty=qty,
+                from_state="" if direction > 0 else "raw", to_state="raw" if direction > 0 else "",
+                ref_type="GoodsReceipt", ref_id=doc.get("id", ""), ref_code=doc.get("code") or "", location=loc,
+                note=note, user_email=user.get("email", "") if isinstance(user, dict) else "")
+        except Exception as e:   # the state trail is extra; the count above is what matters
+            logger.warning(f"Material state for {doc.get('code')} not recorded: {e}")
+
 @api.get("/purchase-orders/{pid}/receipts")
 async def po_receipts_summary(pid: str, user=Depends(get_current_user)):
     """PO lines annotated with cumulative received qty across all its Goods Receipts, plus the list
@@ -6451,26 +6523,69 @@ async def po_receipts_summary(pid: str, user=Depends(get_current_user)):
         for l in (g.get("lines") or []):
             ln = int(l.get("line_no", -1))
             received_by_line[ln] = received_by_line.get(ln, 0) + float(l.get("received_qty", 0) or 0)
+    accepted_by_line = _grn_accepted_by_line(grns)
     lines_out = []
     for i, l in enumerate(po.get("lines") or []):
         ordered = float(l.get("qty", 0) or 0)
         received = round(received_by_line.get(i, 0.0), 3)
+        accepted = round(accepted_by_line.get(i, 0.0), 3)
+        item = await _stock_item_for(l)
+        # Rejected goods are still owed, so they stay in what is left to come.
         lines_out.append({**l, "line_no": i, "ordered_qty": ordered, "received_qty": received,
-                           "remaining_qty": round(max(ordered - received, 0), 3)})
+                           "accepted_qty": accepted, "remaining_qty": round(max(ordered - accepted, 0), 3),
+                           "item_id": (item or {}).get("id", ""),
+                           "stock_item": {k: item.get(k) for k in ("id", "sku", "name", "uom", "qty_on_hand", "secondary_unit",
+                                                                   "conversion_factor")} if item else None})
     return {"po_id": pid, "po_code": po.get("code"), "supplier_id": po.get("supplier_id"),
             "supplier_name": po.get("supplier_name"), "lines": lines_out, "receipts": grns}
 
 @api.post("/goods-receipts")
-async def create_goods_receipt(g: GoodsReceipt, user=Depends(require_roles("admin", "manager", "accountant", "ca", "production", "trial"))):
+async def create_goods_receipt(g: GoodsReceiptIn, user=Depends(require_roles("admin", "manager", "accountant", "ca", "production", "trial"))):
+    """Save a delivery and add its accepted goods to stock. Saving the same receipt twice (a second
+    press, a retry) returns the first one, so nothing is counted twice."""
+    done = await db.goods_receipts.find_one({"id": g.id}, {"_id": 0})
+    if done:
+        return done
     po = await db.purchase_orders.find_one({"id": g.po_id}, {"_id": 0})
     if not po:
         raise HTTPException(404, "Purchase Order not found")
-    doc = g.model_dump()
+    doc = g.model_dump(exclude={"confirm_over"})
+    before = _grn_accepted_by_line(await db.goods_receipts.find({"po_id": g.po_id}, {"_id": 0, "lines": 1}).to_list(1000))
+    po_lines, over = po.get("lines") or [], []
+    for l in doc["lines"]:
+        name, received = l.get("description") or "Item", float(l["received_qty"] or 0)
+        if received < 0 or (l.get("accepted_qty") or 0) < 0:
+            raise HTTPException(400, f"{name}: a quantity cannot be below zero")
+        if l["quality_status"] == "partial" and l.get("accepted_qty") is None:
+            raise HTTPException(400, f"{name}: enter how many were accepted")
+        if l["quality_status"] == "partial" and l["accepted_qty"] > received:
+            raise HTTPException(400, f"{name}: accepted cannot be more than received")
+        l["accepted_qty"] = accepted = _grn_accepted(l)
+        if 0 <= l["line_no"] < len(po_lines):
+            ordered = float(po_lines[l["line_no"]].get("qty") or 0)
+            total = round(before.get(l["line_no"], 0) + received, 3)
+            if received > 0 and total > ordered + 0.0005:
+                over.append(f"{name}: {total:g} received against {ordered:g} ordered")
+        l["stock_qty"] = 0.0
+        if l.get("item_id") is None:   # not said, such as a screen still open from before: match it here
+            l["item_id"] = (await _stock_item_for(l) or {}).get("id", "")
+        if l["item_id"]:
+            item = await db.items.find_one({"id": l["item_id"]}, {"_id": 0})
+            if not item:
+                raise HTTPException(400, f"{name}: that stock item no longer exists")
+            unit, second = (l.get("unit") or "").strip().lower(), (item.get("secondary_unit") or "").strip().lower()
+            per = float(item.get("conversion_factor") or 0)
+            l["stock_qty"] = round(accepted * (per if second and unit == second and per > 0 else 1), 6)
+            l["item_name"], l["stock_unit"] = item.get("name") or "", item.get("uom") or ""
+    if over and not g.confirm_over:
+        raise HTTPException(409, "More arrived than was ordered. " + "; ".join(over))
+    doc["stock_added"] = True
     doc["code"] = (g.code or "").strip() or await gen_code("GRN", "goods_receipt")
     doc["po_code"] = po.get("code", "")
     doc["supplier_id"] = po.get("supplier_id", "")
     doc["supplier_name"] = po.get("supplier_name", "")
     await db.goods_receipts.insert_one(doc)
+    await _grn_move_stock(doc, user, 1)
     return serialize(doc)
 
 @api.get("/goods-receipts")
@@ -6487,8 +6602,12 @@ async def get_goods_receipt(gid: str, user=Depends(get_current_user)):
 @api.delete("/goods-receipts/{gid}")
 async def del_goods_receipt(gid: str, user=Depends(require_roles("admin", "manager", "accountant", "ca", "production"))):
     doc = await db.goods_receipts.find_one({"id": gid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Goods Receipt not found")
     await _recycle("goods_receipts", "Goods Receipt", doc, user)
-    await db.goods_receipts.delete_one({"id": gid})
+    gone = await db.goods_receipts.delete_one({"id": gid})
+    if gone.deleted_count:   # a second press finds nothing to delete, so stock comes off only once
+        await _grn_move_stock(doc, user, -1)
     return {"ok": True}
 
 @api.get("/reports/grir")
