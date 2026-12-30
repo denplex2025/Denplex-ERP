@@ -22282,12 +22282,16 @@ async def relink_allocations(dry_run: bool = True, limit_report: int = 40,
 # Media files live in GridFS (bucket "social_media") and are served at an unguessable public link
 # while the post exists, because every platform downloads the file from a URL.
 import social_publish as _sp
+import social_media_files as _smf
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 
 _SOCIAL_SETTINGS_KEY = "social_posting"
 _social_fs = AsyncIOMotorGridFSBucket(db, bucket_name="social_media")
 SOCIAL_MAX_VIDEO_MB = int(os.environ.get("SOCIAL_MAX_VIDEO_MB", "100") or 100)
 SOCIAL_MAX_IMAGE_MB = 8
+# What a phone may send in parts. The copy that is kept is always under SOCIAL_MAX_VIDEO_MB.
+SOCIAL_MAX_PHONE_VIDEO_MB = int(os.environ.get("SOCIAL_MAX_PHONE_VIDEO_MB", "600") or 600)
+SOCIAL_MAX_PHONE_PHOTO_MB = 40
 SOCIAL_KEEP_MEDIA_DAYS = int(os.environ.get("SOCIAL_KEEP_MEDIA_DAYS", "14") or 14)
 SOCIAL_METRICS_HOURS = int(os.environ.get("SOCIAL_METRICS_HOURS", "6") or 6)
 SOCIAL_CAPTION_MODEL = os.environ.get("SOCIAL_CAPTION_MODEL", "claude-sonnet-4-5")
@@ -22564,9 +22568,8 @@ async def _social_drop_file(m: Dict[str, Any]):
 def _social_prepare_image(content: bytes, name: str, mime: str) -> tuple:
     """Instagram takes JPEG only, at most 8 MB. Everything that isn't already a small JPEG is
     re-encoded; very large photos are scaled to 2160 px on the long side."""
-    from PIL import Image, ImageOps
-    img = Image.open(BytesIO(content))
-    img = ImageOps.exif_transpose(img)
+    from PIL import Image
+    img = _smf.open_image(content)
     w, h = img.size
     if mime == "image/jpeg" and len(content) <= SOCIAL_MAX_IMAGE_MB * 1024 * 1024 and max(w, h) <= 4000:
         return content, name, mime, w, h
@@ -22588,6 +22591,16 @@ def _social_prepare_image(content: bytes, name: str, mime: str) -> tuple:
     return out.getvalue(), base + ".jpg", "image/jpeg", img.size[0], img.size[1]
 
 
+def _social_check_room(doc: Dict[str, Any], mime: str):
+    """Whether this post can take one more file of this kind."""
+    live = [m for m in doc.get("media", []) if not m.get("removed")]
+    if mime.startswith("video/"):
+        if any((m.get("mime") or "").startswith("video/") for m in live):
+            raise HTTPException(400, "This post already has a video. One video per post.")
+    elif len(live) >= 10:
+        raise HTTPException(400, "A post can hold at most 10 photos.")
+
+
 async def _social_add_media(pid: str, content: bytes, name: str, mime: str, user_name: str) -> Dict[str, Any]:
     doc = await _social_get(pid)
     _social_editable(doc)
@@ -22599,21 +22612,24 @@ async def _social_add_media(pid: str, content: bytes, name: str, mime: str, user
             raise HTTPException(400, "Videos must be MP4 or MOV.")
         if len(content) > SOCIAL_MAX_VIDEO_MB * 1024 * 1024:
             raise HTTPException(400, f"The video is over {SOCIAL_MAX_VIDEO_MB} MB. Export a smaller copy (YouTube through Windsor takes up to 100 MB).")
-        if any((m.get("mime") or "").startswith("video/") and not m.get("removed") for m in doc.get("media", [])):
-            raise HTTPException(400, "This post already has a video. One video per post.")
+        _social_check_room(doc, mime)
     elif mime.startswith("image/"):
         try:
             content, name, mime, w, h = await asyncio.to_thread(_social_prepare_image, content, name, mime)
         except Exception:
             raise HTTPException(400, "That image couldn't be read. Use a JPG or PNG.")
-        if len([m for m in doc.get("media", []) if not m.get("removed")]) >= 10:
-            raise HTTPException(400, "A post can hold at most 10 photos.")
+        _social_check_room(doc, mime)
     else:
         raise HTTPException(400, "Only videos (MP4, MOV) and photos (JPG, PNG) can be posted.")
-    fid = await _social_fs.upload_from_stream(name, BytesIO(content), metadata={"post_id": pid, "mime": mime})
-    m = {"file_id": str(fid), "name": name, "mime": mime, "size": len(content), "token": secrets.token_urlsafe(24),
+    return await _social_store_media(pid, BytesIO(content), len(content), name, mime, w, h, user_name)
+
+
+async def _social_store_media(pid: str, source, size: int, name: str, mime: str, w: int, h: int, user_name: str) -> Dict[str, Any]:
+    """Keep a checked file (anything with read()) and put it on the post."""
+    fid = await _social_fs.upload_from_stream(name, source, metadata={"post_id": pid, "mime": mime})
+    m = {"file_id": str(fid), "name": name, "mime": mime, "size": size, "token": secrets.token_urlsafe(24),
          "width": w, "height": h, "added_by": user_name, "added_at": now_iso()}
-    media = [x for x in doc.get("media", []) if not x.get("removed")] + [m]
+    media = [x for x in (await _social_get(pid)).get("media", []) if not x.get("removed")] + [m]
     await db.social_posts.update_one({"id": pid}, {"$push": {"media": m},
                                                     "$set": {"kind": _social_kind(media), "updated_at": now_iso()}})
     return _social_public(await _social_get(pid))
@@ -22626,6 +22642,127 @@ async def upload_social_media(pid: str, file: UploadFile = File(...), user=Depen
     if len(content) >= limit:
         raise HTTPException(400, f"The file is over {SOCIAL_MAX_VIDEO_MB} MB.")
     return await _social_add_media(pid, content, file.filename or "file", file.content_type or "", user["name"])
+
+
+# ---------------- Upload in parts (the phone app) ----------------
+# start -> one PUT per part, any of them again if the connection drops -> finish -> ask until done.
+# Parts wait on the server's own disk, so this needs the single server process the ERP runs as.
+
+_social_uploads = _smf.Uploads()
+_social_convert_one = asyncio.Semaphore(1)     # one video conversion at a time
+_social_upload_jobs: set = set()
+
+
+class SocialUploadIn(BaseModel):
+    name: str = "file"
+    mime: str = ""
+    size: int
+
+
+def _social_upload_of(uid: str, user: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        meta = _social_uploads.get(uid)
+    except KeyError:
+        meta = None
+    if not meta or meta["owner"] != str(user.get("id") or user.get("email")):
+        raise HTTPException(404, "The server no longer has this upload. Send the file again.")
+    return meta
+
+
+@api.post("/marketing/posts/{pid}/uploads")
+async def start_social_upload(pid: str, body: SocialUploadIn, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    doc = await _social_get(pid)
+    _social_editable(doc)
+    mime = _smf.guess_mime(body.name, body.mime)
+    if mime.startswith("video/"):
+        if mime not in _smf.VIDEO_TYPES:
+            raise HTTPException(400, "That kind of video can't be used. Save it as MP4 and try again.")
+        limit = SOCIAL_MAX_PHONE_VIDEO_MB if _smf.ffmpeg_path() else SOCIAL_MAX_VIDEO_MB
+    elif mime.startswith("image/"):
+        limit = SOCIAL_MAX_PHONE_PHOTO_MB
+    else:
+        raise HTTPException(400, "Only videos and photos can be posted.")
+    if body.size < 1:
+        raise HTTPException(400, "That file is empty.")
+    if body.size > limit * 1024 * 1024:
+        raise HTTPException(400, f"That file is {round(body.size / 1048576)} MB. The most is {limit} MB, so cut it shorter first.")
+    _social_check_room(doc, mime)
+    meta = await asyncio.to_thread(_social_uploads.start, pid, str(user.get("id") or user.get("email")), body.name[:200], mime, body.size)
+    return {k: meta[k] for k in ("id", "part_size", "parts")}
+
+
+@api.put("/marketing/uploads/{uid}/{part}")
+async def put_social_upload_part(uid: str, part: int, request: Request, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    _social_upload_of(uid, user)
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > _smf.PART_SIZE:
+            raise HTTPException(413, "That part is too large.")
+    try:
+        return {"received": await asyncio.to_thread(_social_uploads.put, uid, part, bytes(data))}
+    except _smf.FileProblem as e:
+        raise HTTPException(400, str(e))
+
+
+@api.post("/marketing/uploads/{uid}/finish")
+async def finish_social_upload(uid: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    meta = _social_upload_of(uid, user)
+    if meta["state"] == "receiving":     # pressing it twice starts the work once
+        missing = sorted(set(range(meta["parts"])) - set(_social_uploads.have(uid)))
+        if missing:
+            return {"state": "receiving", "missing": missing[:500], "error": ""}
+        _social_uploads.update(uid, state="preparing")
+        job = asyncio.create_task(_social_finish_upload(uid, user["name"]))
+        _social_upload_jobs.add(job)     # keep a reference, or Python may drop the task half way
+        job.add_done_callback(_social_upload_jobs.discard)
+    return await get_social_upload(uid, user)
+
+
+@api.get("/marketing/uploads/{uid}")
+async def get_social_upload(uid: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    meta = _social_upload_of(uid, user)
+    out = {"state": meta["state"], "error": meta["error"], "missing": []}
+    if meta["state"] == "done":
+        out["post"] = _social_public(await _social_get(meta["post_id"]))
+    return out
+
+
+@api.delete("/marketing/uploads/{uid}")
+async def cancel_social_upload(uid: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+    meta = _social_upload_of(uid, user)
+    if meta["state"] == "receiving":
+        await asyncio.to_thread(_social_uploads.drop, uid)
+    return {"ok": True}
+
+
+async def _social_finish_upload(uid: str, user_name: str):
+    """Join the parts, make the copy the platforms accept, and put it on the post."""
+    meta = _social_uploads.get(uid)
+    pid, name, mime = meta["post_id"], meta["name"], meta["mime"]
+    try:
+        whole = await asyncio.to_thread(_social_uploads.join, uid)
+        if mime.startswith("video/") and _smf.ffmpeg_path():
+            async with _social_convert_one:
+                path, info, _done = await asyncio.to_thread(_smf.prepare_video, whole, mime)
+            doc = await _social_get(pid)
+            _social_editable(doc)
+            _social_check_room(doc, mime)
+            name = re.sub(r"[^A-Za-z0-9._-]+", "-", re.sub(r"\.[A-Za-z0-9]+$", "", name))[:76].strip("-.") or "video"
+            with open(path, "rb") as f:
+                await _social_store_media(pid, f, os.path.getsize(path), name + ".mp4", "video/mp4",
+                                          info["width"], info["height"], user_name)
+        else:
+            content = await asyncio.to_thread(Path(whole).read_bytes)
+            await _social_add_media(pid, content, name, mime, user_name)
+        _social_uploads.update(uid, state="done")
+    except (HTTPException, _smf.FileProblem) as e:
+        _social_uploads.update(uid, state="failed", error=str(getattr(e, "detail", "") or e))
+    except Exception:
+        logging.exception("social upload %s failed", uid)
+        _social_uploads.update(uid, state="failed", error="Something went wrong while preparing the file. Try once more.")
+    finally:
+        await asyncio.to_thread(_social_uploads.drop_files, uid)
 
 
 class SocialLinkIn(BaseModel):
@@ -22703,7 +22840,7 @@ async def reorder_social_media(pid: str, body: SocialReorderIn, user=Depends(req
 
 
 @api.get("/public/social-media/{file_id}/{token}/{name}")
-async def public_social_media(file_id: str, token: str, name: str, request: Request):
+async def public_social_media(file_id: str, token: str, name: str, request: Request, fit: str = ""):
     """The link each platform downloads the file from. No login (Instagram, Facebook, LinkedIn,
     YouTube and Windsor fetch it themselves), so it answers only to the exact file id plus its
     random token, and only while the post still holds the file."""
@@ -22716,6 +22853,9 @@ async def public_social_media(file_id: str, token: str, name: str, request: Requ
         grid = await _social_fs.open_download_stream(ObjectId(file_id))
     except Exception:
         raise HTTPException(404, "Not found")
+    if fit == "instagram" and (m.get("mime") or "").startswith("image/"):
+        photo = await asyncio.to_thread(_smf.fit_for_instagram, await grid.read())
+        return Response(photo, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600", "X-Robots-Tag": "noindex"})
     total = grid.length
     start, end = 0, total - 1
     status_code = 200
@@ -22752,11 +22892,13 @@ async def public_social_media(file_id: str, token: str, name: str, request: Requ
 # ---------------- Captions ----------------
 
 @api.post("/marketing/posts/{pid}/captions/generate")
-async def generate_social_captions(pid: str, user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
+async def generate_social_captions(pid: str, kind: str = "", user=Depends(require_roles(*_SOCIAL_WRITE_ROLES))):
     doc = await _social_get(pid)
     _social_editable(doc)
     st = await _social_settings()
-    kind = _social_kind(doc.get("media", []))
+    # `kind` says what is still on its way up, so the text can be written while a phone uploads.
+    if kind not in _sp.KINDS or any(not m.get("removed") for m in doc.get("media", [])):
+        kind = _social_kind(doc.get("media", []))
     caps: Optional[Dict[str, Any]] = None
     by = "template"
     note = ""
@@ -22802,7 +22944,10 @@ async def approve_social_post(pid: str, body: SocialApproveIn, request: Request,
     st = await _social_settings()
     kind = _social_kind(doc.get("media", []))
     targets = doc.get("targets") or {}
-    chosen = [p for p in _sp.PLATFORMS if (targets.get(p) or {}).get("enabled") and (targets.get(p) or {}).get("status") != "published"]
+    waiting = [p for p in _sp.PLATFORMS if (targets.get(p) or {}).get("enabled") and (targets.get(p) or {}).get("status") != "published"]
+    # YouTube is ticked by default but takes no photos, and Google Business takes no videos. Such a
+    # platform is left out of this post; it must not stop the others.
+    chosen = [p for p in waiting if _sp.supports(p, kind)]
     if not chosen:
         raise HTTPException(400, "Tick at least one platform that this post hasn't gone to yet.")
     problems = []
@@ -22827,6 +22972,7 @@ async def approve_social_post(pid: str, body: SocialApproveIn, request: Request,
         if fixed < now - timedelta(minutes=1) or fixed > now + timedelta(days=60):
             raise HTTPException(400, "Pick a time between now and 60 days ahead.")
     upd: Dict[str, Any] = {"approved_at": now_iso(), "approved_by": user["name"], "kind": kind, "updated_at": now_iso()}
+    upd.update({f"targets.{p}.enabled": False for p in waiting if p not in chosen})
     when_by_platform = {}
     for p in chosen:
         t = now if body.when == "now" else fixed if body.when == "at" else _sp.next_slot(p, st["slots"], now)
@@ -22889,6 +23035,10 @@ async def _social_publish_one(doc: Dict[str, Any], platform: str, st: Dict[str, 
     t = doc["targets"][platform]
     media = [m for m in doc.get("media", []) if not m.get("removed")]
     media_urls = [{"url": _social_media_url(m), "mime": m.get("mime", "")} for m in media]
+    if platform == "instagram":     # it refuses photos taller than 4:5 or wider than 1.91:1
+        for m, u in zip(media, media_urls):
+            if u["mime"].startswith("image/") and not _smf.fits_instagram(m.get("width") or 0, m.get("height") or 0):
+                u["url"] += "?fit=instagram"
     kind = doc.get("kind") or _social_kind(media)
     caps = doc.get("captions") or {}
     route = t.get("route") or st["routes"][platform]

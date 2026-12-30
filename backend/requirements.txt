@@ -137,3 +137,5 @@ websockets==16.0
 yarl==1.23.0
 zipp==3.23.1
 pdfplumber==0.11.4
+imageio-ffmpeg==0.8.2
+pillow-heif==1.8.0

@@ -11,46 +11,13 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   Plus, Upload, Link2, Trash2, ChevronLeft, ChevronRight, Sparkles, Save, Send, X, RefreshCw,
-  Facebook, Instagram, Linkedin, Youtube, MapPin, Film, Image as ImageIcon, Images, ExternalLink,
-  CheckCircle2, Clock, AlertTriangle, CircleDashed, Loader2,
+  ExternalLink, AlertTriangle, Loader2,
 } from "lucide-react";
+import { PLATFORM, ORDER, TOPIC_LABEL, KIND, STATUS, LIMITS, supports, n, when } from "@/lib/socialPosts";
 
 // Marketing > Posts. One video, photo or carousel goes in; the text is written for each platform;
 // an admin approves it here; the server posts it to every ticked platform at the chosen time and
 // reads the results back. See backend/social_publish.py for how each platform is reached.
-
-const PLATFORM = {
-  instagram: { label: "Instagram", icon: Instagram, color: "#C13584" },
-  facebook: { label: "Facebook", icon: Facebook, color: "#1877F2" },
-  linkedin: { label: "LinkedIn", icon: Linkedin, color: "#0A66C2" },
-  youtube: { label: "YouTube", icon: Youtube, color: "#FF0000" },
-  google_business: { label: "Google Business", icon: MapPin, color: "#34A853" },
-};
-const ORDER = ["instagram", "facebook", "linkedin", "youtube", "google_business"];
-const TOPIC_LABEL = { fixtures: "Jigs and fixtures", machining: "Machining", industries: "Industries served" };
-const KIND = { video: { label: "Video", icon: Film }, image: { label: "Photo", icon: ImageIcon }, carousel: { label: "Carousel", icon: Images } };
-
-const STATUS = {
-  draft: { label: "Draft", cls: "text-slate-500", icon: CircleDashed },
-  scheduled: { label: "Scheduled", cls: "text-sky-700", icon: Clock },
-  publishing: { label: "Posting", cls: "text-amber-700", icon: Loader2 },
-  processing: { label: "Processing", cls: "text-amber-700", icon: Loader2 },
-  published: { label: "Posted", cls: "text-emerald-700", icon: CheckCircle2 },
-  partly_published: { label: "Partly posted", cls: "text-amber-700", icon: AlertTriangle },
-  failed: { label: "Failed", cls: "text-red-700", icon: AlertTriangle },
-  cancelled: { label: "Cancelled", cls: "text-slate-500", icon: X },
-};
-
-const n = (v) => (v === null || v === undefined ? "—" : new Intl.NumberFormat("en-IN").format(Math.round(v)));
-const when = (iso) => (iso ? new Date(iso).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
-
-function supports(platform, kind) {
-  if (platform === "youtube") return kind === "video";
-  if (platform === "google_business") return kind === "image" || kind === "carousel";
-  return true;
-}
-
-const LIMITS = { instagram: 2200, facebook: 5000, linkedin: 3000, google_business: 1500, youtube_title: 100, youtube_description: 5000 };
 
 function StatusLabel({ status }) {
   const s = STATUS[status] || STATUS.draft;
@@ -398,7 +365,7 @@ function PostEditor({ id, canApprove, connections, onClose, onChanged }) {
                         </div>
                       ) : null}
                       {m.width && m.height && (m.width / m.height < 0.8 || m.width / m.height > 1.91) && !(m.mime || "").startsWith("video/") ? (
-                        <p className="text-[11px] text-amber-700 mt-0.5">Instagram crops photos outside 4:5 to 1.91:1</p>
+                        <p className="text-[11px] text-amber-700 mt-0.5">Instagram shows this shape with a white border</p>
                       ) : null}
                     </div>
                   ))}

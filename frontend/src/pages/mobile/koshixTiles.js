@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   FilePlus2, Wallet, HandCoins, Receipt, FileText, UserPlus, Factory, LayoutList,
-  ClipboardCheck, Boxes, ClipboardList, FileBarChart, Users, Truck, Cog, Gauge,
+  ClipboardCheck, Boxes, ClipboardList, FileBarChart, Users, Truck, Cog, Gauge, Megaphone,
 } from "lucide-react";
 
 // The Koshix menu's "daily jobs" tiles.
@@ -17,6 +17,7 @@ export const TILES = [
   { key: "new-sale", label: "New Sale", icon: FilePlus2, to: "/app/invoices/new", moduleKey: "sales", roles: ["manager", "sales", "accountant", "ca"] },
   { key: "payment-in", label: "Payment In", icon: HandCoins, to: "/app/payments-in", moduleKey: "accounts", roles: ["manager", "accountant", "ca"] },
   { key: "leads", label: "Leads", icon: UserPlus, to: "/app/leads", moduleKey: "sales", roles: ["manager", "sales"] },
+  { key: "marketing", label: "Marketing", icon: Megaphone, to: "/m/marketing", moduleKey: "marketing", roles: ["manager", "marketing"] },
   { key: "quotation", label: "Quotation", icon: FileText, to: "/app/quotations", moduleKey: "sales", roles: ["manager", "sales"] },
   { key: "work-orders", label: "Work Orders", icon: Factory, to: "/app/work-orders", moduleKey: "production", roles: ["manager", "production", "design"] },
   { key: "job-cards", label: "Job Cards", icon: LayoutList, to: "/app/job-cards", moduleKey: "production", roles: ["manager", "production", "design"] },
@@ -43,7 +44,7 @@ export function canUse(tile, user) {
   return tile.roles.includes(role);
 }
 
-const DEFAULT_TAB = ["leads", "work-orders", "qc", "new-sale", "stock"];
+const DEFAULT_TAB = ["leads", "work-orders", "qc", "new-sale", "marketing", "stock"];
 const EVENT = "koshix-tiles-changed";
 const keyFor = (user) => `koshix_tiles_${user?.id || user?.email || "anon"}`;
 
