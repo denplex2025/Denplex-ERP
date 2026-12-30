@@ -158,6 +158,10 @@ const beforeClosing = (e) => { if (busyUploads().length) { e.preventDefault(); e
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", beforeClosing);
   document.addEventListener("visibilitychange", keepScreenOn);
+  // Say so at once, not when the parts already on their way give up.
+  const swap = (from, to) => jobs.forEach((j) => { if (j.state === from) set(j.id, { state: to }); });
+  window.addEventListener("offline", () => swap("sending", "offline"));
+  window.addEventListener("online", () => swap("offline", "sending"));
 }
 
 function queue(id) {

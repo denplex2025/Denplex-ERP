@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { Camera, ChevronRight, Film, Images, Loader2, Video } from "lucide-react";
 import api from "@/lib/api";
-import { KIND, ORDER, PLATFORM, STATUS, n, when } from "@/lib/socialPosts";
+import { KIND, ORDER, PLATFORM, STATUS, n, supports, when } from "@/lib/socialPosts";
 import { addUploads, pickable, uploadLabel } from "@/lib/mediaUpload";
 import { haptic } from "./mobileKit";
 
@@ -91,8 +91,9 @@ export function Thumb({ post, job, className = "h-14 w-14" }) {
 /** One post in a list: picture, title, where it goes and how it stands. */
 export function PostRow({ post, job }) {
   const nav = useNavigate();
-  const K = KIND[!post.media?.length && job?.isVideo ? "video" : post.kind] || KIND.image;
-  const targets = ORDER.filter((k) => post.targets?.[k]?.enabled);
+  const kind = !post.media?.length && job?.isVideo ? "video" : post.kind;
+  const K = KIND[kind] || KIND.image;
+  const targets = ORDER.filter((k) => post.targets?.[k]?.enabled && supports(k, kind));
   const next = targets.map((k) => post.targets[k]).filter((t) => t.status === "scheduled").map((t) => t.scheduled_for).sort()[0];
   const views = targets.reduce((a, k) => a + (post.targets[k].metrics?.views || 0), 0);
   const title = post.title && post.title !== "Untitled post" ? post.title : "No title yet";
