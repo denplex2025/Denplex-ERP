@@ -17,6 +17,12 @@ the main Railway service. The ERP calls it over HTTP.
   or a turned part, plus machined features (holes, tapped holes, counterbores/countersinks, pockets,
   slots, bosses, cut blocks, chamfers, fillets, grooves, cross holes, flats, keyways, patterns).
   Used by the ERP's **Drawing → 3D CAD** page. The spec format is documented at the top of `part_builder.py`.
+- `POST /machinability` body `{ "step_base64": "...", "material": "Aluminium", "axes": 3, "min_tool_mm": 3 }`
+  → `{ "status": "cannot|hard|clear|not_checked", "findings": [...], "rules": [...], "pictures": [...] }`.
+  The machining check on the ERP's **Machining Quote** page: sharp inside corners, small radii, narrow gaps, deep
+  cuts and holes, thin walls, tall ribs, undercuts, angled faces and closed hollows. The rules, and the limits to
+  tune for the shop, are at the top of `machinability.py`. It runs in its own process, one check at a time, and a
+  part it can't judge is `not_checked` with a reason, never a pass. Tests: `python -m pytest tests/test_machinability.py`.
 - `POST /dxf-render` body `{ "dxf_base64": "..." }` → `{ "png_base64": "...", "dimensions": [...], "texts": [...], "units": 4 }`.
   Renders a DXF drawing to PNG and lists its exact dimension values for the AI reader.
 
