@@ -7,7 +7,7 @@ import {
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, FileSearch, Wallet, Sparkles, BookOpen,
   Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, Send,
-  UserCog, Factory, Gauge, Box, PiggyBank, FileSpreadsheet, ClipboardPen, FilePlus2, Files, FileCheck2, RotateCcw, Smartphone, Award, Microscope, Ruler, Network, Contact
+  UserCog, Factory, Gauge, Box, PiggyBank, FileSpreadsheet, ClipboardPen, FilePlus2, Files, FileCheck2, RotateCcw, Smartphone, Award, Microscope, Ruler, Network, Contact, MessageSquare
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
 import api from "@/lib/api";
@@ -238,6 +238,7 @@ const NAV_GROUPS = [
     items: [
       { to: "/app/marketing", label: "Marketing Dashboard", icon: BarChart3, end: true, testid: "nav-marketing" },
       { to: "/app/marketing/posts", label: "Posts", icon: Send, testid: "nav-marketing-posts" },
+      { to: "/app/marketing/comments", label: "Comments", icon: MessageSquare, testid: "nav-marketing-comments" },
       { to: "/app/marketing/content", label: "Content Plan", icon: Megaphone, testid: "nav-marketing-content" },
       { to: "/app/marketing/connections", label: "Connections", icon: Plug, testid: "nav-marketing-connections" },
     ],

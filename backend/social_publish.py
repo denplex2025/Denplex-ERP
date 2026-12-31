@@ -101,6 +101,7 @@ DEFAULT_PROFILE = {
     "website": "denplex.co",
     "whatsapp": "",
     "cta_line": "Contact Denplex Engineering for engineering solutions.",
+    "email": "contact@denplex.co",      # given in comment replies to people who ask how to reach us
 }
 
 

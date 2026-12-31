@@ -22294,8 +22294,19 @@ SOCIAL_MAX_PHONE_VIDEO_MB = int(os.environ.get("SOCIAL_MAX_PHONE_VIDEO_MB", "600
 SOCIAL_MAX_PHONE_PHOTO_MB = 40
 SOCIAL_KEEP_MEDIA_DAYS = int(os.environ.get("SOCIAL_KEEP_MEDIA_DAYS", "14") or 14)
 SOCIAL_METRICS_HOURS = int(os.environ.get("SOCIAL_METRICS_HOURS", "6") or 6)
-SOCIAL_CAPTION_MODEL = os.environ.get("SOCIAL_CAPTION_MODEL", "claude-sonnet-4-5")
+# The caption and comment writer. Falls back to the model the rest of the ERP is set to use
+# (QC_VISION_MODEL), because Anthropic answered 404 for the old fixed default (claude-sonnet-4-5).
+SOCIAL_CAPTION_MODEL = (os.environ.get("SOCIAL_CAPTION_MODEL", "").strip()
+                        or os.environ.get("QC_VISION_MODEL", "").strip() or "claude-sonnet-5-5")
 _SOCIAL_WRITE_ROLES = ("manager", "marketing")
+
+
+def _ai_err_detail(e: Exception) -> str:
+    """Anthropic's own error message (for example an unknown model), never the request or key."""
+    try:
+        return str(((e.response.json() or {}).get("error") or {}).get("message") or "")[:200]   # type: ignore[attr-defined]
+    except Exception:
+        return ""
 _SOCIAL_STATUSES_OPEN = ("scheduled", "publishing", "processing")
 
 
@@ -22915,7 +22926,7 @@ async def generate_social_captions(pid: str, kind: str = "", user=Depends(requir
             caps = _sp.parse_caption_json(raw)
             by = "ai"
         except Exception as e:
-            logging.warning("social caption AI failed: %s", e)
+            logging.warning("social caption AI failed (model %s): %s %s", SOCIAL_CAPTION_MODEL, e, _ai_err_detail(e))
             note = "The AI writer didn't answer, so these are plain templates to edit."
     else:
         note = "No AI key is set on the server, so these are plain templates to edit."
@@ -23246,6 +23257,359 @@ async def social_posts_summary(days: int = 28, user=Depends(get_current_user)):
     return {"days": days, "platforms": per, "posts": rows[:20], "top": top, "labels": _sp.PLATFORM_LABEL,
             "metrics_at": state.get("at", ""), "metrics_errors": state.get("errors", [])}
 # ==================== End Marketing: social posts ====================
+
+# ==================== Marketing: comments (read and reply on four platforms) ====================
+# Added Dec 2026. Reads recent comments on Facebook and Instagram (Meta, with the Page token from
+# Settings, Facebook & Instagram) and on LinkedIn and YouTube (Windsor.ai key from Settings, Social
+# posting). The AI writes a reply for every unanswered comment and sorts it into a kind.
+#
+# Replies go out in one of two ways:
+#   - A person presses Reply, then "Yes, post it" on Marketing, Comments.
+#   - Automatic mode, off until an admin switches it on in Settings, Social posting: the loop posts
+#     replies by itself, but only for thanks, praise and contact asks on comments made after it was
+#     switched on. Complaints, prices, delivery times, technical and other questions are held for a
+#     person; spam gets no reply.
+#
+# db.social_comment_drafts, one per comment: key (platform:id), platform, comment_id, kind, text,
+#   status (drafted|held|skipped|sending|auto_sent|sent|failed), error, comment_at, created_at, updated_at
+# db.social_replies, one per reply sent: id, platform, comment_id, reply_id, text, author,
+#   comment_text, post_link, by (ERP user name, or "Automatic"), auto, at
+import social_comments as _sc
+
+_COMMENT_ROLES = ("manager", "marketing")
+_comments_cache: Dict[str, Any] = {"at": 0.0, "data": None}
+_comments_lock = asyncio.Lock()
+COMMENT_AI_PER_RUN = int(os.environ.get("COMMENT_AI_PER_RUN", "20") or 20)
+COMMENT_RUN_MINUTES = int(os.environ.get("COMMENT_RUN_MINUTES", "15") or 15)
+COMMENT_MAX_AGE_DAYS = 14
+
+
+async def _comment_settings() -> Dict[str, Any]:
+    cfg = (await get_setting(_SOCIAL_SETTINGS_KEY) or {}).get("comments") or {}
+    plats = [p for p in (cfg.get("auto_platforms") or list(_sc.PLATFORMS)) if p in _sc.PLATFORMS]
+    return {"auto": bool(cfg.get("auto")), "auto_platforms": plats, "enabled_at": cfg.get("enabled_at", ""),
+            "enabled_by": cfg.get("enabled_by", "")}
+
+
+async def _comment_access(st: Dict[str, Any]) -> Dict[str, Any]:
+    """Per platform: "" when comments can be read and answered, else what to do about it."""
+    env = await _meta_env()
+    out: Dict[str, Any] = {"env": env, "meta": _meta_connected(env)}
+    if not out["meta"]:
+        why = "Facebook and Instagram aren't connected. Connect them in Settings, Facebook & Instagram."
+        out["facebook"] = out["instagram"] = why
+    else:
+        cfg = await get_setting(_META_SETTINGS_KEY) or {}
+        missing = {m.get("permission") for m in (cfg.get("missing_permissions") or [])}
+        for plat in _sc.META_PLATFORMS:
+            need = [p for p in _sc.NEEDS[plat] if p in missing]
+            out[plat] = (f"The Meta connection is missing {', '.join(need)}. Add {'it' if len(need) == 1 else 'them'} "
+                         "in the Meta app under Use cases, then press Reconnect in Settings, Facebook & Instagram.") if need else ""
+    for plat in ("linkedin", "youtube"):
+        if not st["windsor_key"]:
+            out[plat] = "Windsor.ai isn't connected. Paste its API key in Settings, Social posting."
+        elif not st["accounts"].get(plat):
+            out[plat] = f"No Windsor.ai account is saved for {_sc.LABEL[plat]} in Settings, Social posting."
+        else:
+            out[plat] = ""
+    return out
+
+
+async def _gather_comments() -> Dict[str, Any]:
+    """Reads every platform fresh and merges what the ERP knows (drafts, replies sent here)."""
+    import time as _time
+    st = await _social_settings()
+    acc = await _comment_access(st)
+    problems: Dict[str, str] = {p: acc.get(p, "") for p in _sc.PLATFORMS}
+    rows: List[Dict[str, Any]] = []
+    async with httpx.AsyncClient(timeout=60) as cl:
+        if acc["meta"] and not (problems["facebook"] and problems["instagram"]):
+            try:
+                ids = await _mm.resolve_ids(cl, acc["env"])
+                if ids.get("page_id") and not problems["facebook"]:
+                    try:
+                        rows += await _sc.facebook_comments(cl, ids["page_id"], ids["page_token"])
+                    except _mm.GraphError as e:
+                        problems["facebook"] = f"Facebook said: {e}"
+                if not problems["instagram"]:
+                    if ids.get("ig_user_id"):
+                        try:
+                            rows += await _sc.instagram_comments(cl, ids["ig_user_id"], ids["page_token"])
+                        except _mm.GraphError as e:
+                            problems["instagram"] = f"Instagram said: {e}"
+                    else:
+                        problems["instagram"] = "No Instagram account is linked to the Page."
+            except _mm.GraphError as e:
+                for p in _sc.META_PLATFORMS:
+                    problems[p] = problems[p] or f"Meta said: {e}"
+        for plat, fn in (("linkedin", _sc.linkedin_comments), ("youtube", _sc.youtube_comments)):
+            if problems[plat]:
+                continue
+            try:
+                rows += await fn(cl, st["windsor_key"], st["accounts"][plat])
+            except (_sp.PublishError, httpx.HTTPError) as e:
+                problems[plat] = str(e)[:300]
+    ids_all = [r["id"] for r in rows]
+    sent = await db.social_replies.find({"comment_id": {"$in": ids_all}}, {"_id": 0}).to_list(5000)
+    drafts = await db.social_comment_drafts.find({"comment_id": {"$in": ids_all}}, {"_id": 0}).to_list(5000)
+    by_comment: Dict[str, List[Dict[str, Any]]] = {}
+    for s_ in sent:
+        by_comment.setdefault(f'{s_["platform"]}:{s_["comment_id"]}', []).append(s_)
+    dmap = {d["key"]: d for d in drafts}
+    for r in rows:
+        key = f'{r["platform"]}:{r["id"]}'
+        mine = by_comment.get(key) or []
+        known = {x["id"] for x in r["replies"]}
+        for s_ in mine:                       # a reply sent here may not be readable back yet
+            if s_.get("reply_id") not in known:
+                r["replies"].append({"id": s_.get("reply_id", ""), "author": "Denplex", "text": s_["text"], "at": s_["at"], "by_us": True})
+        if mine:
+            r["answered"] = True
+            r["replied_by"] = mine[-1].get("by", "")
+        d = dmap.get(key)
+        if d:
+            r["draft"] = {"text": d.get("text", ""), "kind": d.get("kind", ""), "kind_label": _sc.KIND_LABEL.get(d.get("kind", ""), ""),
+                          "status": d.get("status", ""), "error": d.get("error", "")}
+    data = {"comments": _sc.sort_rows(rows), "problems": problems, "fetched_at": now_iso()}
+    _comments_cache.update(at=_time.time(), data=data)
+    return data
+
+
+async def _comments_data(refresh: bool = False) -> Dict[str, Any]:
+    import time as _time
+    if not refresh and _comments_cache["data"] is not None and _time.time() - _comments_cache["at"] < 120:
+        return _comments_cache["data"]
+    async with _comments_lock:
+        if not refresh and _comments_cache["data"] is not None and _time.time() - _comments_cache["at"] < 120:
+            return _comments_cache["data"]
+        return await _gather_comments()
+
+
+def _find_comment(data: Dict[str, Any], platform: str, comment_id: str) -> Optional[Dict[str, Any]]:
+    for r in (data or {}).get("comments") or []:
+        if r["platform"] == platform and r["id"] == comment_id:
+            return r
+    return None
+
+
+async def _ai_draft(row: Dict[str, Any], st: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """{"kind", "reply"} from the AI, or None when no AI is set up or it didn't answer."""
+    if not ANTHROPIC_API_KEY:
+        return None
+    email = st["profile"].get("email", "")
+    prompt = _sc.reply_prompt(row, st["profile"], email)
+    payload = {"model": SOCIAL_CAPTION_MODEL, "max_tokens": 400, "messages": [{"role": "user", "content": prompt}]}
+    headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=60) as cx:
+            r = await cx.post(f"{ANTHROPIC_BASE_URL}/v1/messages", json=payload, headers=headers)
+        r.raise_for_status()
+        raw = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+    except Exception as e:
+        logging.warning("comment reply AI failed (model %s): %s %s", SOCIAL_CAPTION_MODEL, e, _ai_err_detail(e))
+        return None
+    out = _sc.parse_ai_reply(raw)
+    out["reply"] = _sc.sanitize_reply(out["reply"], st["profile"], email, row["platform"])
+    return out
+
+
+async def _save_draft(row: Dict[str, Any], ai: Dict[str, str], status: str) -> Dict[str, Any]:
+    key = f'{row["platform"]}:{row["id"]}'
+    doc = {"key": key, "platform": row["platform"], "comment_id": row["id"], "kind": ai["kind"], "text": ai["reply"],
+           "status": status, "error": "", "comment_at": row.get("at", ""), "updated_at": now_iso()}
+    await db.social_comment_drafts.update_one({"key": key}, {"$set": doc, "$setOnInsert": {"created_at": now_iso()}}, upsert=True)
+    row["draft"] = {"text": doc["text"], "kind": doc["kind"], "kind_label": _sc.KIND_LABEL.get(doc["kind"], ""), "status": status, "error": ""}
+    return doc
+
+
+async def _send_reply(row: Dict[str, Any], text: str, by: str, auto: bool = False) -> str:
+    st = await _social_settings()
+    plat = row["platform"]
+    async with httpx.AsyncClient(timeout=60) as cl:
+        if plat in _sc.META_PLATFORMS:
+            ids = await _mm.resolve_ids(cl, await _meta_env())
+            reply_id = await _sc.post_reply(cl, row, text, page_token=ids["page_token"])
+        else:
+            reply_id = await _sc.post_reply(cl, row, text, windsor_key=st["windsor_key"], account=st["accounts"].get(plat, ""))
+    at = now_iso()
+    await db.social_replies.insert_one({"id": new_id(), "platform": plat, "comment_id": row["id"], "reply_id": reply_id,
+                                        "text": text, "author": row.get("author", ""), "comment_text": row.get("text", ""),
+                                        "post_link": row.get("post_link", ""), "by": by, "auto": auto, "at": at})
+    row.setdefault("replies", []).append({"id": reply_id, "author": "Denplex", "text": text, "at": at, "by_us": True})
+    row["answered"] = True
+    row["replied_by"] = by
+    return reply_id
+
+
+@api.get("/marketing/comments")
+async def list_social_comments(refresh: bool = False, user=Depends(require_roles(*_COMMENT_ROLES))):
+    """Recent comments on all four platforms, unanswered first, each with its AI draft if one is written."""
+    data = await _comments_data(refresh)
+    cs = await _comment_settings()
+    return {**data, "open": sum(1 for r in data["comments"] if not r.get("answered")),
+            "auto": cs, "labels": _sc.LABEL, "kinds": _sc.KIND_LABEL, "auto_kinds": list(_sc.AUTO_KINDS),
+            "can_switch_auto": user.get("role") == "admin"}
+
+
+class CommentSuggestIn(BaseModel):
+    platform: Literal["facebook", "instagram", "linkedin", "youtube"]
+    comment_id: str
+
+
+@api.post("/marketing/comments/suggest")
+async def suggest_comment_reply(body: CommentSuggestIn, user=Depends(require_roles(*_COMMENT_ROLES))):
+    """Writes (or writes again) the AI reply for one comment. Posts nothing."""
+    data = await _comments_data()
+    row = _find_comment(data, body.platform, body.comment_id) or _find_comment(await _comments_data(True), body.platform, body.comment_id)
+    if row is None:
+        raise HTTPException(404, "That comment isn't in the latest comments any more. Refresh the list.")
+    if not ANTHROPIC_API_KEY:
+        return {"text": "", "kind": "", "note": "No AI key is set on the server, so write the reply yourself."}
+    ai = await _ai_draft(row, await _social_settings())
+    if ai is None:
+        return {"text": "", "kind": "", "note": "The AI writer didn't answer. Write the reply yourself or try again."}
+    status = "skipped" if ai["kind"] in _sc.SKIP_KINDS else ("drafted" if _sc.auto_ok(ai["kind"], ai["reply"]) else "held")
+    await _save_draft(row, ai, status)
+    note = "This one looks like spam, so no reply is suggested." if ai["kind"] in _sc.SKIP_KINDS else ""
+    return {"text": ai["reply"], "kind": ai["kind"], "kind_label": _sc.KIND_LABEL.get(ai["kind"], ""), "note": note}
+
+
+class CommentReplyIn(BaseModel):
+    platform: Literal["facebook", "instagram", "linkedin", "youtube"]
+    comment_id: str
+    text: str
+
+
+@api.post("/marketing/comments/reply")
+async def reply_to_social_comment(body: CommentReplyIn, user=Depends(require_roles(*_COMMENT_ROLES))):
+    """Posts the reply publicly as Denplex. A person presses this."""
+    try:
+        text = _sc.clean_reply(body.text, body.platform)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    st = await _social_settings()
+    acc = await _comment_access(st)
+    if acc.get(body.platform):
+        raise HTTPException(400, acc[body.platform])
+    # Only a comment the ERP has just read can be answered, so the id and the post are real.
+    row = _find_comment(await _comments_data(), body.platform, body.comment_id) \
+        or _find_comment(await _comments_data(True), body.platform, body.comment_id)
+    if row is None:
+        raise HTTPException(404, "That comment isn't in the latest comments any more. Refresh the list.")
+    key = f"{body.platform}:{body.comment_id}"
+    busy = await db.social_comment_drafts.find_one({"key": key, "status": "sending"}, {"_id": 0})
+    if busy:
+        raise HTTPException(409, "An automatic reply to this comment is going out right now. Refresh in a minute.")
+    try:
+        reply_id = await _send_reply(row, text, user["name"])
+    except (_mm.GraphError, _sp.PublishError, ValueError, httpx.HTTPError) as e:
+        raise HTTPException(502, f"{_sc.LABEL[body.platform]} didn't take the reply: {str(e)[:300]}")
+    await db.social_comment_drafts.update_one({"key": key}, {"$set": {"status": "sent", "updated_at": now_iso()}})
+    if row.get("draft"):
+        row["draft"]["status"] = "sent"
+    return {"ok": True, "reply_id": reply_id}
+
+
+# ---------------- Automatic mode ----------------
+
+class CommentAutoIn(BaseModel):
+    auto: bool
+    auto_platforms: Optional[List[str]] = None
+
+
+@api.put("/settings/comment-replies")
+async def set_comment_replies(body: CommentAutoIn, request: Request, user=Depends(require_roles("admin"))):
+    """Switches automatic replies on or off. Only an admin can. While on, replies to thanks, praise and
+    contact asks go out publicly without anyone checking them."""
+    cfg = await get_setting(_SOCIAL_SETTINGS_KEY) or {}
+    cur = cfg.get("comments") or {}
+    plats = [p for p in (body.auto_platforms if body.auto_platforms is not None else cur.get("auto_platforms") or list(_sc.PLATFORMS))
+             if p in _sc.PLATFORMS]
+    new = {**cur, "auto": bool(body.auto), "auto_platforms": plats}
+    if body.auto and not cur.get("auto"):
+        new.update(enabled_at=now_iso(), enabled_by=user["name"])     # only comments from now on
+    if not body.auto:
+        new.update(disabled_at=now_iso(), disabled_by=user["name"])
+    await db.settings.update_one({"_id": _SOCIAL_SETTINGS_KEY}, {"$set": {"comments": new}}, upsert=True)
+    return await _comment_settings()
+
+
+@api.get("/settings/comment-replies")
+async def get_comment_replies(user=Depends(require_roles("admin"))):
+    cs = await _comment_settings()
+    sent = await db.social_replies.count_documents({"auto": True})
+    return {**cs, "platforms": list(_sc.PLATFORMS), "labels": _sc.LABEL, "auto_kinds": list(_sc.AUTO_KINDS),
+            "kinds": _sc.KIND_LABEL, "auto_sent": sent}
+
+
+async def _comments_run() -> Dict[str, int]:
+    """Writes AI drafts for new unanswered comments, and in automatic mode posts the safe ones."""
+    if not ANTHROPIC_API_KEY:
+        return {"drafted": 0, "sent": 0}
+    data = await _comments_data(True)
+    st = await _social_settings()
+    cs = await _comment_settings()
+    since = (datetime.now(timezone.utc) - timedelta(days=COMMENT_MAX_AGE_DAYS)).isoformat()
+    drafted = sent = 0
+    for row in data["comments"]:
+        if row.get("answered") or (row.get("at") or "") < since:
+            continue
+        d = row.get("draft")
+        if d is None:
+            if drafted >= COMMENT_AI_PER_RUN:
+                continue
+            ai = await _ai_draft(row, st)
+            if ai is None:
+                break                                # the AI is down; try again next run
+            drafted += 1
+            status = "skipped" if ai["kind"] in _sc.SKIP_KINDS else ("drafted" if _sc.auto_ok(ai["kind"], ai["reply"]) else "held")
+            await _save_draft(row, ai, status)
+            d = row["draft"]
+        if not (cs["auto"] and d.get("status") == "drafted" and row["platform"] in cs["auto_platforms"]
+                and cs["enabled_at"] and (row.get("at") or "") >= cs["enabled_at"] and _sc.auto_ok(d.get("kind", ""), d.get("text", ""))):
+            continue
+        key = f'{row["platform"]}:{row["id"]}'
+        claimed = await db.social_comment_drafts.find_one_and_update({"key": key, "status": "drafted"},
+                                                                     {"$set": {"status": "sending", "updated_at": now_iso()}})
+        if claimed is None:
+            continue
+        if await db.social_replies.find_one({"platform": row["platform"], "comment_id": row["id"]}, {"_id": 1}):
+            await db.social_comment_drafts.update_one({"key": key}, {"$set": {"status": "sent", "updated_at": now_iso()}})
+            continue
+        try:
+            await _send_reply(row, d["text"], "Automatic", auto=True)
+            await db.social_comment_drafts.update_one({"key": key}, {"$set": {"status": "auto_sent", "updated_at": now_iso()}})
+            d["status"] = "auto_sent"
+            sent += 1
+        except Exception as e:                       # not retried by itself: a person can press Reply
+            msg = str(e)[:300]
+            await db.social_comment_drafts.update_one({"key": key}, {"$set": {"status": "failed", "error": msg, "updated_at": now_iso()}})
+            d.update(status="failed", error=msg)
+            logging.warning("automatic comment reply failed on %s: %s", row["platform"], msg)
+    return {"drafted": drafted, "sent": sent}
+
+
+async def _comments_loop():
+    await asyncio.sleep(90)
+    while True:
+        try:
+            await _comments_run()
+        except Exception as e:
+            logging.warning("comments loop error: %s", e)
+        await asyncio.sleep(max(5, COMMENT_RUN_MINUTES) * 60)
+
+
+@app.on_event("startup")
+async def _start_comments_loop():
+    try:
+        await db.social_comment_drafts.create_index("key", unique=True)
+        await db.social_comment_drafts.create_index("comment_id")
+        await db.social_replies.create_index("comment_id")
+    except Exception as e:
+        logging.warning("comment indexes failed: %s", e)
+    asyncio.create_task(_comments_loop())
+# ==================== End Marketing: comments ====================
+
 
 
 # ---------------- App config ----------------

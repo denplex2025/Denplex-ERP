@@ -180,8 +180,8 @@ export default function MetaSettings() {
           <summary className="cursor-pointer text-slate-700">Permissions the app needs before you connect</summary>
           <p className="mt-2">In the Meta app, open Use cases and press Customize on each one below, then Add next to each permission. If Facebook shows "Invalid Scopes" when you connect, one of these is missing.</p>
           <ul className="mt-2 space-y-1">
-            <li><b>Manage everything on your Page:</b> pages_show_list, pages_read_engagement, read_insights, pages_manage_metadata, business_management</li>
-            <li><b>Manage messaging &amp; content on Instagram</b>, under API setup with Facebook Login: instagram_basic, instagram_manage_insights, instagram_manage_comments</li>
+            <li><b>Manage everything on your Page:</b> pages_show_list, pages_read_engagement, read_insights, pages_manage_metadata, business_management, pages_manage_posts, pages_read_user_content, pages_manage_engagement</li>
+            <li><b>Manage messaging &amp; content on Instagram</b>, under API setup with Facebook Login: instagram_basic, instagram_manage_insights, instagram_manage_comments, instagram_content_publish</li>
             <li><b>Capture &amp; manage ad leads with Marketing API:</b> leads_retrieval</li>
           </ul>
         </details>
