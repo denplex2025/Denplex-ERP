@@ -89,6 +89,14 @@ export function MobileDataProvider({ children }) {
 
 export const useMobileData = () => useContext(MobileDataContext);
 
+/** The last copy of one screen's data, for screens that load their own (Marketing). Cleared on log out with the rest. */
+export function readSaved(user, name) {
+  try { return JSON.parse(localStorage.getItem(`${cacheKey(user)}_${name}`)) || null; } catch { return null; }
+}
+export function writeSaved(user, name, value) {
+  try { localStorage.setItem(`${cacheKey(user)}_${name}`, JSON.stringify(value)); } catch { /* full: just no instant reopen */ }
+}
+
 /** Forget every saved Koshix copy on this phone (used on log out, so a shared phone keeps nothing). */
 export function clearMobileCache() {
   try {

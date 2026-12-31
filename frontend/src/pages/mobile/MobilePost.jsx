@@ -180,7 +180,7 @@ export default function MobilePost() {
     <div className="px-3 pt-2 pb-28" data-testid="m-post">
       <div className="flex items-center gap-1 mb-2">
         <button type="button" aria-label="Back to Marketing" onClick={() => { haptic(); nav("/m/marketing"); }} className="h-11 w-9 -ml-2 flex items-center justify-center text-neutral-700"><ChevronLeft className="h-5 w-5" /></button>
-        <h1 className="font-display text-lg font-bold text-neutral-900 flex-1 truncate">{form?.title || "New post"}</h1>
+        <h1 className="font-display text-lg font-bold text-neutral-900 flex-1 truncate">{p ? form?.title || "New post" : "Post"}</h1>
         {p ? <Status status={p.status} /> : null}
       </div>
       {error && !p ? <p className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-3 text-sm text-red-800">{error} <button type="button" onClick={load} className="font-semibold underline">Try again</button></p> : null}
