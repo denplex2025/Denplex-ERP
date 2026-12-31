@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ChevronLeft } from "lucide-react";
 import api from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { useUploads } from "@/lib/mediaUpload";
 import { Chips, PullToRefresh, SkeletonList, haptic } from "./mobileKit";
+import { readSaved } from "./MobileDataContext";
 import { PickMedia, PostRow, useNewPost } from "./marketingKit";
 
 const GROUPS = {
@@ -18,7 +20,8 @@ const LABEL = { "": "All", draft: "Drafts", scheduled: "Scheduled", published: "
 /** Every post made in the ERP, newest first. */
 export default function MobilePosts() {
   const nav = useNavigate();
-  const [data, setData] = useState(null);
+  const { user } = useAuth();
+  const [data, setData] = useState(() => readSaved(user, "marketing_posts"));   // the last copy at once, then the fresh one
   const [error, setError] = useState("");
   const [f, setF] = useState("");
   const [busy, setBusy] = useState(false);

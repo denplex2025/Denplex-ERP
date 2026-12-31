@@ -3,9 +3,11 @@ import { useNavigate } from "react-router-dom";
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
 import { ChevronRight, Heart, MessageSquare, TriangleAlert } from "lucide-react";
 import api from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { ORDER, PLATFORM, n } from "@/lib/socialPosts";
 import { useUploads } from "@/lib/mediaUpload";
 import { PullToRefresh, SkeletonList, haptic, timeAgo, useTick } from "./mobileKit";
+import { readSaved, writeSaved } from "./MobileDataContext";
 import { PickMedia, PostRow, useNewPost } from "./marketingKit";
 
 // Marketing on the phone: post something first, then how things are going. The same numbers as the
@@ -55,8 +57,12 @@ function Figure({ color, label, value, hint }) {
 
 export default function MobileMarketing() {
   const nav = useNavigate();
-  const [data, setData] = useState(null);
-  const [posts, setPosts] = useState(null);
+  const { user } = useAuth();
+  const who = useRef(user);
+  who.current = user;
+  // The last copy shows at once; Meta can take many seconds to answer.
+  const [data, setData] = useState(() => readSaved(user, "marketing_28"));
+  const [posts, setPosts] = useState(() => readSaved(user, "marketing_posts"));
   const [error, setError] = useState("");
   const [days, setDays] = useState(28);
   const [busy, setBusy] = useState(false);
@@ -69,15 +75,20 @@ export default function MobileMarketing() {
   const load = useCallback(async (fresh = false) => {
     asked.current += 1;
     const mine = asked.current;
-    const [d, p] = await Promise.allSettled([
-      api.get("/marketing/dashboard", { params: { days, refresh: fresh }, silent: true }),
-      api.get("/marketing/posts", { params: { limit: 50 }, silent: true }),
-    ]);
-    if (mine !== asked.current) return;                 // the period was changed meanwhile
-    if (d.status === "fulfilled") { setData({ ...d.value.data, at: Date.now() }); setError(""); }
-    else setError(d.reason?.response?.data?.detail || "Couldn't load the numbers. Pull down to try again.");
-    if (p.status === "fulfilled") setPosts(p.value.data);
-    else setPosts((x) => x || { posts: [], failed: true });
+    const latest = () => mine === asked.current;         // false once the period was changed meanwhile
+    // Each part shows as it arrives: the posts are the ERP's own and don't wait for Meta.
+    const figures = api.get("/marketing/dashboard", { params: { days, refresh: fresh }, silent: true }).then((r) => {
+      if (!latest()) return;
+      const got = { ...r.data, at: Date.now() };
+      setData(got); setError("");
+      writeSaved(who.current, `marketing_${days}`, got);
+    }).catch((e) => { if (latest()) setError(e?.response?.data?.detail || "Couldn't load the numbers. Pull down to try again."); });
+    const list = api.get("/marketing/posts", { params: { limit: 50 }, silent: true }).then((r) => {
+      if (!latest()) return;
+      setPosts(r.data);
+      writeSaved(who.current, "marketing_posts", r.data);
+    }).catch(() => { if (latest()) setPosts((x) => x || { posts: [], failed: true }); });
+    await Promise.all([figures, list]);
   }, [days]);
   useEffect(() => { load(); const t = setInterval(() => { if (!document.hidden) load(); }, POLL_MS); return () => clearInterval(t); }, [load]);
   const refresh = async () => { setBusy(true); await load(true); setBusy(false); };
