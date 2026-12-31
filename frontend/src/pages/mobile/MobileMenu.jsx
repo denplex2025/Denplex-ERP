@@ -9,6 +9,7 @@ import {
   BarChart3, FileBarChart, History,
   Settings, Users, FolderOpen, LifeBuoy, LogOut, ChevronRight, Clock,
   ArrowUp, ArrowDown, Eye, EyeOff, Pencil, RotateCcw,
+  Megaphone, Send, CalendarDays, Plug,
 } from "lucide-react";
 import { clearMobileCache } from "./MobileDataContext";
 import { SearchBox, Sheet, haptic } from "./mobileKit";
@@ -33,6 +34,17 @@ const GROUPS = [
       { label: "Quotations", icon: FileText, to: "/app/quotations" },
       { label: "Purchase Orders", icon: ClipboardList, to: "/app/purchase-orders" },
       { label: "Items", icon: Boxes, to: "/app/inventory" },
+    ],
+  },
+  {
+    title: "Marketing",
+    moduleKey: "marketing",
+    roles: ["manager", "marketing"],
+    items: [
+      { label: "Marketing Dashboard", icon: Megaphone, to: "/m/marketing" },
+      { label: "Posts", icon: Send, to: "/m/marketing/posts" },
+      { label: "Content Plan", icon: CalendarDays, to: "/app/marketing/content" },
+      { label: "Connections", icon: Plug, to: "/app/marketing/connections" },
     ],
   },
   {

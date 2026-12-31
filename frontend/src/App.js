@@ -87,6 +87,9 @@ const WorkerProduction = lazy(() => import("./pages/worker/WorkerProduction"));
 const WorkerQC = lazy(() => import("./pages/worker/WorkerQC"));
 const DocMasters = lazy(() => import("./pages/DocMasters"));
 const Assistant = lazy(() => import("./pages/Assistant"));
+const MobileMarketing = lazy(() => import("./pages/mobile/MobileMarketing"));
+const MobilePosts = lazy(() => import("./pages/mobile/MobilePosts"));
+const MobilePost = lazy(() => import("./pages/mobile/MobilePost"));
 const PurchaseRequisitions = lazy(() => import("./pages/PurchaseRequisitions"));
 const SourcingTendering = lazy(() => import("./pages/SourcingTendering"));
 const GoodsReceipt = lazy(() => import("./pages/GoodsReceipt"));
@@ -227,6 +230,9 @@ function App() {
               <Route path="dashboard" element={<MobileDashboard />} />
               <Route path="items" element={<MobileItems />} />
               <Route path="menu" element={<MobileMenu />} />
+              <Route path="marketing" element={page(MobileMarketing)} />
+              <Route path="marketing/posts" element={page(MobilePosts)} />
+              <Route path="marketing/posts/:id" element={page(MobilePost)} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
