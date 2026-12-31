@@ -9,11 +9,23 @@ import { Textarea } from "@/components/ui/textarea";
 import { RefreshCw, Sparkles, Send, ExternalLink, AlertTriangle, CheckCircle2, Loader2, CornerDownRight } from "lucide-react";
 import { PLATFORM, when } from "@/lib/socialPosts";
 
-// Marketing > Comments. Comments on the last 15 Facebook and Instagram posts, unanswered first.
-// "Suggest a reply" writes one; nothing is posted until someone presses Reply. The reply goes up
-// publicly as the Denplex Page or Instagram account. See backend/social_comments.py.
+// Marketing > Comments. Comments on the latest Facebook, Instagram, LinkedIn and YouTube posts,
+// unanswered first. The ERP writes an AI reply for each one in the background ("Suggest again"
+// rewrites it). A person presses Reply, then "Yes, post it", unless an admin has switched on
+// automatic replies in Settings, Social posting, which then answer thanks, praise and contact asks
+// by themselves. See backend/social_comments.py.
 
-const REPLY_MAX = 2000;
+const REPLY_MAX = { facebook: 2000, instagram: 2000, linkedin: 1250, youtube: 2000 };
+const ORDER4 = ["facebook", "instagram", "linkedin", "youtube"];
+const DRAFT_STATUS = {
+  drafted: { label: "Reply written", cls: "text-slate-600" },
+  held: { label: "Waiting for you", cls: "text-amber-700" },
+  skipped: { label: "Looks like spam, no reply", cls: "text-slate-500" },
+  sending: { label: "Going out now", cls: "text-slate-600" },
+  auto_sent: { label: "Answered automatically", cls: "text-emerald-700" },
+  sent: { label: "Answered", cls: "text-emerald-700" },
+  failed: { label: "Automatic reply failed", cls: "text-red-700" },
+};
 
 export default function MarketingComments() {
   const { user } = useAuth();
@@ -21,6 +33,7 @@ export default function MarketingComments() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [show, setShow] = useState("open");
+  const [plat, setPlat] = useState("");
 
   const load = useCallback(async (refresh = false) => {
     setBusy(true);
@@ -31,7 +44,8 @@ export default function MarketingComments() {
   useEffect(() => { load(); }, [load]);
 
   const all = data?.comments || [];
-  const rows = show === "open" ? all.filter((c) => !c.answered) : all;
+  const rows = (show === "open" ? all.filter((c) => !c.answered) : all).filter((c) => !plat || c.platform === plat);
+  const auto = data?.auto;
   const problems = Object.entries(data?.problems || {}).filter(([, v]) => v);
 
   return (
@@ -39,7 +53,7 @@ export default function MarketingComments() {
       <PageHeader
         overline="Marketing"
         title="Comments"
-        subtitle="Comments on your latest Facebook and Instagram posts. Check or edit the suggested reply, then press Reply to post it as Denplex."
+        subtitle="Comments on your latest Facebook, Instagram, LinkedIn and YouTube posts. Each one gets an AI reply; check or edit it, then press Reply to post it as Denplex."
         actions={<Button variant="outline" className="rounded-sm" onClick={() => load(true)} disabled={busy}><RefreshCw className={`w-4 h-4 mr-1.5 ${busy ? "animate-spin" : ""}`} /> Refresh</Button>}
       />
 
@@ -50,13 +64,26 @@ export default function MarketingComments() {
         </p>
       ))}
       {error ? <p className="mb-3 text-sm text-red-800 bg-red-50 border-l-2 border-red-400 px-3 py-2">{error}</p> : null}
+      {auto ? (
+        <p className={`mb-3 text-sm px-3 py-2 border-l-2 ${auto.auto ? "bg-emerald-50 border-emerald-500 text-emerald-900" : "bg-slate-50 border-slate-300 text-slate-700"}`} data-testid="comments-auto-state">
+          {auto.auto
+            ? <>Automatic replies are on for {auto.auto_platforms.map((p) => PLATFORM[p]?.label).join(", ")}: thanks, praise and contact asks are answered by themselves. Everything else waits here for you.</>
+            : <>Automatic replies are off, so nothing goes out until someone presses Reply.</>}
+          {data?.can_switch_auto ? <> <Link to="/app/settings?tab=social" className="text-red-700 hover:underline">Change in Settings</Link></> : null}
+        </p>
+      ) : null}
 
       <div className="flex gap-1 mb-3 text-sm items-center">
         {[["open", `Not answered${data ? ` (${data.open})` : ""}`], ["all", `All${data ? ` (${all.length})` : ""}`]].map(([k, label]) => (
           <button key={k} type="button" onClick={() => setShow(k)}
             className={`px-2.5 py-1 rounded-sm ${show === k ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}</button>
         ))}
-        {data?.fetched_at ? <span className="ml-auto text-xs text-slate-500">Read from Meta {when(data.fetched_at)}</span> : null}
+        <span className="mx-2 h-4 w-px bg-slate-200" />
+        {["", ...ORDER4].map((k) => (
+          <button key={k || "every"} type="button" onClick={() => setPlat(k)}
+            className={`px-2.5 py-1 rounded-sm ${plat === k ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{k ? PLATFORM[k].label : "Every platform"}</button>
+        ))}
+        {data?.fetched_at ? <span className="ml-auto text-xs text-slate-500">Read {when(data.fetched_at)}</span> : null}
       </div>
 
       {!data && !error ? <Card className="p-6 text-sm text-slate-500"><Loader2 className="w-4 h-4 inline animate-spin mr-2" />Reading comments…</Card> : null}
@@ -64,7 +91,7 @@ export default function MarketingComments() {
         <Card className="p-6 text-sm text-slate-500">{show === "open" ? "Every comment has a reply. Nothing waits on you." : "No comments on the latest posts."}</Card>
       ) : null}
       <div className="space-y-3">
-        {rows.map((c) => <CommentCard key={`${c.platform}${c.id}`} c={c} onSent={() => load(false)} />)}
+        {rows.map((c) => <CommentCard key={`${c.platform}${c.id}${c.draft?.status || ""}`} c={c} onSent={() => load(false)} />)}
       </div>
     </div>
   );
@@ -72,17 +99,23 @@ export default function MarketingComments() {
 
 function CommentCard({ c, onSent }) {
   const P = PLATFORM[c.platform];
-  const [text, setText] = useState("");
+  const draft = c.draft || {};
+  const [text, setText] = useState(c.answered ? "" : draft.text || "");
+  const [kind, setKind] = useState(draft.kind_label || "");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState("");
   const [confirm, setConfirm] = useState(false);
+  const max = REPLY_MAX[c.platform] || 2000;
+  const ds = DRAFT_STATUS[draft.status];
 
   const suggest = async () => {
     setBusy("suggest"); setNote("");
     try {
       const r = (await api.post("/marketing/comments/suggest", { platform: c.platform, comment_id: c.id })).data;
-      if (r.text) setText(r.text);
+      setText(r.text || "");
+      setKind(r.kind_label || "");
       setNote(r.note || "");
+      setConfirm(false);
     } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't write a reply"); }
     finally { setBusy(""); }
   };
@@ -114,16 +147,21 @@ function CommentCard({ c, onSent }) {
             </div>
           ))}
           {c.answered ? (
-            <p className="mt-2 text-xs text-emerald-700 inline-flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Answered{c.replied_by ? ` by ${c.replied_by}` : ""}</p>
+            <p className="mt-2 text-xs text-emerald-700 inline-flex items-center gap-1"><CheckCircle2 className="w-3.5 h-3.5" /> Answered{c.replied_by ? ` by ${c.replied_by === "Automatic" ? "automatic reply" : c.replied_by}` : ""}</p>
+          ) : (kind || ds) ? (
+            <p className="mt-2 text-xs flex flex-wrap gap-x-3">
+              {kind ? <span className="text-slate-600">Kind: {kind}</span> : null}
+              {ds ? <span className={ds.cls}>{ds.label}{draft.status === "failed" && draft.error ? `: ${draft.error}` : ""}</span> : null}
+            </p>
           ) : null}
 
           <div className="mt-3">
-            <Textarea rows={2} value={text} maxLength={REPLY_MAX} onChange={(e) => { setText(e.target.value); setConfirm(false); }}
+            <Textarea rows={2} value={text} maxLength={max} onChange={(e) => { setText(e.target.value); setConfirm(false); }}
               placeholder={c.answered ? "Write another reply…" : "Write a reply, or press Suggest a reply"} className="rounded-sm text-sm" data-testid="comment-reply-text" />
             {note ? <p className="mt-1 text-xs text-slate-500">{note}</p> : null}
             <div className="mt-2 flex flex-wrap gap-2 items-center">
               <Button variant="outline" size="sm" className="rounded-sm" onClick={suggest} disabled={!!busy} data-testid="comment-suggest">
-                {busy === "suggest" ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Sparkles className="w-4 h-4 mr-1.5" />} Suggest a reply
+                {busy === "suggest" ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Sparkles className="w-4 h-4 mr-1.5" />} {text ? "Suggest again" : "Suggest a reply"}
               </Button>
               {!confirm ? (
                 <Button size="sm" className="rounded-sm bg-red-600 hover:bg-red-700" disabled={!text.trim() || !!busy} onClick={() => setConfirm(true)} data-testid="comment-reply">

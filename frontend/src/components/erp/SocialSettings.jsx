@@ -226,6 +226,84 @@ export default function SocialSettings() {
 
         <Button className="rounded-sm bg-red-600 hover:bg-red-700 mt-5" disabled={!!busy} onClick={() => save()}><Save className="w-4 h-4 mr-1.5" /> Save</Button>
       </Card>
+
+      <CommentReplies />
     </div>
+  );
+}
+
+const REPLY_PLATFORMS = ["facebook", "instagram", "linkedin", "youtube"];
+
+/** Automatic comment replies. Off until an admin switches it on; switching on needs a second press. */
+function CommentReplies() {
+  const [c, setC] = useState(null);
+  const [plats, setPlats] = useState(REPLY_PLATFORMS);
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const load = async () => {
+    try { const d = (await api.get("/settings/comment-replies")).data; setC(d); setPlats(d.auto_platforms); } catch { setC(false); }
+  };
+  useEffect(() => { load(); }, []);
+  const put = async (auto) => {
+    setBusy(true);
+    try {
+      const d = (await api.put("/settings/comment-replies", { auto, auto_platforms: plats })).data;
+      setC((x) => ({ ...x, ...d })); setConfirm(false);
+      toast.success(auto ? "Automatic replies are on" : "Automatic replies are off");
+    } catch (e) { toast.error(e?.response?.data?.detail || "Couldn't save"); }
+    finally { setBusy(false); }
+  };
+  if (c === false) return null;
+  return (
+    <Card className="p-5 mt-4" data-testid="comment-replies-settings">
+      <h3 className="font-display text-lg font-semibold text-slate-900">Comment replies</h3>
+      <p className="text-sm text-slate-600 mt-1">
+        Every new comment on Facebook, Instagram, LinkedIn and YouTube gets an AI reply, ready on <Link to="/app/marketing/comments" className="text-red-700 hover:underline">Marketing, Comments</Link>.
+        With automatic replies off, nothing goes out until someone presses Reply there.
+      </p>
+      {c ? (
+        <>
+          <p className={`mt-3 text-sm px-3 py-2 border-l-2 ${c.auto ? "bg-emerald-50 border-emerald-500 text-emerald-900" : "bg-slate-50 border-slate-300 text-slate-700"}`}>
+            {c.auto ? `Automatic replies are on, since ${new Date(c.enabled_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}${c.enabled_by ? ` (switched on by ${c.enabled_by})` : ""}. ${c.auto_sent} sent so far.` : "Automatic replies are off."}
+          </p>
+          <div className="mt-3 text-sm text-slate-700">
+            <p>When on, the ERP checks for new comments every 15 minutes and posts replies by itself, publicly, with no one checking them first, for:</p>
+            <ul className="list-disc ml-5 mt-1">
+              <li>thanks and praise</li>
+              <li>people asking how to get in touch or describing a job (they get the enquiry email)</li>
+            </ul>
+            <p className="mt-1">Complaints, prices, delivery times, technical and other questions always wait for a person. Spam gets no reply. Only comments made after you switch it on are answered.</p>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-4">
+            {REPLY_PLATFORMS.map((p) => {
+              const P = PLATFORM[p];
+              return (
+                <label key={p} className="inline-flex items-center gap-1.5 text-sm">
+                  <input type="checkbox" className="accent-red-600" checked={plats.includes(p)} disabled={busy}
+                    onChange={(e) => setPlats((x) => (e.target.checked ? [...x, p] : x.filter((y) => y !== p)))} />
+                  <P.icon className="w-4 h-4" style={{ color: P.color }} />{P.label}
+                </label>
+              );
+            })}
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            {c.auto ? (
+              <>
+                <Button variant="outline" className="rounded-sm" disabled={busy} onClick={() => put(true)}>Save platforms</Button>
+                <Button variant="outline" className="rounded-sm" disabled={busy} onClick={() => put(false)} data-testid="comment-auto-off">Switch off</Button>
+              </>
+            ) : !confirm ? (
+              <Button className="rounded-sm bg-red-600 hover:bg-red-700" disabled={busy || !plats.length} onClick={() => setConfirm(true)} data-testid="comment-auto-on">Switch on automatic replies</Button>
+            ) : (
+              <>
+                <span className="text-sm text-slate-700">Replies will go out publicly as Denplex without anyone checking them.</span>
+                <Button className="rounded-sm bg-red-600 hover:bg-red-700" disabled={busy} onClick={() => put(true)} data-testid="comment-auto-confirm">Yes, switch on</Button>
+                <Button variant="ghost" className="rounded-sm" disabled={busy} onClick={() => setConfirm(false)}>Not yet</Button>
+              </>
+            )}
+          </div>
+        </>
+      ) : <p className="mt-3 text-sm text-slate-500">Loading…</p>}
+    </Card>
   );
 }
