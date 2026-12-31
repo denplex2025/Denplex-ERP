@@ -23247,6 +23247,158 @@ async def social_posts_summary(days: int = 28, user=Depends(get_current_user)):
             "metrics_at": state.get("at", ""), "metrics_errors": state.get("errors", [])}
 # ==================== End Marketing: social posts ====================
 
+# ==================== Marketing: comments (read and reply on Facebook and Instagram) ====================
+# Added Dec 2026. Reads recent comments on the Page's and the Instagram account's posts with the
+# Page token from Settings, Facebook & Instagram, writes a suggested reply, and posts a reply only
+# when a person presses Reply here. Nothing is posted by itself.
+#
+# db.social_replies, one document per reply sent from here:
+#   id, platform, comment_id, reply_id, text, author (who commented), comment_text, post_link,
+#   by (ERP user), at
+import social_comments as _sc
+
+_COMMENT_ROLES = ("manager", "marketing")
+_comments_cache: Dict[str, Any] = {"at": 0.0, "data": None}
+
+
+async def _comment_access() -> Dict[str, Any]:
+    env = await _meta_env()
+    if not _meta_connected(env):
+        why = "Facebook and Instagram aren't connected. Connect them in Settings, Facebook & Instagram."
+        return {"connected": False, "env": env, "facebook": why, "instagram": why}
+    cfg = await get_setting(_META_SETTINGS_KEY) or {}
+    missing = {m.get("permission") for m in (cfg.get("missing_permissions") or [])}
+    out: Dict[str, Any] = {"connected": True, "env": env}
+    for plat in _sc.PLATFORMS:
+        need = [p for p in _sc.NEEDS[plat] if p in missing]
+        out[plat] = (f"The Meta connection is missing {', '.join(need)}. Add {'it' if len(need) == 1 else 'them'} "
+                     "in the Meta app under Use cases, then press Reconnect in Settings, Facebook & Instagram.") if need else ""
+    return out
+
+
+@api.get("/marketing/comments")
+async def list_social_comments(refresh: bool = False, user=Depends(require_roles(*_COMMENT_ROLES))):
+    """Recent comments on the last 15 Facebook and Instagram posts, unanswered first."""
+    import time as _time
+    fresh = _comments_cache["data"] is not None and _time.time() - _comments_cache["at"] < 120
+    if fresh and not refresh:
+        data = _comments_cache["data"]
+    else:
+        acc = await _comment_access()
+        rows: List[Dict[str, Any]] = []
+        problems: Dict[str, str] = {p: acc.get(p, "") for p in _sc.PLATFORMS}
+        if acc["connected"]:
+            try:
+                async with httpx.AsyncClient(timeout=40) as cl:
+                    ids = await _mm.resolve_ids(cl, acc["env"])
+                    if ids.get("page_id"):
+                        try:
+                            rows += await _sc.facebook_comments(cl, ids["page_id"], ids["page_token"])
+                        except _mm.GraphError as e:
+                            problems["facebook"] = problems["facebook"] or f"Facebook said: {e}"
+                    if ids.get("ig_user_id"):
+                        try:
+                            rows += await _sc.instagram_comments(cl, ids["ig_user_id"], ids["page_token"])
+                        except _mm.GraphError as e:
+                            problems["instagram"] = problems["instagram"] or f"Instagram said: {e}"
+                    else:
+                        problems["instagram"] = problems["instagram"] or "No Instagram account is linked to the Page."
+            except _mm.GraphError as e:
+                for p in _sc.PLATFORMS:
+                    problems[p] = problems[p] or f"Meta said: {e}"
+        sent = await db.social_replies.find({"comment_id": {"$in": [r["id"] for r in rows]}}, {"_id": 0}).to_list(2000)
+        by_comment: Dict[str, List[Dict[str, Any]]] = {}
+        for s in sent:
+            by_comment.setdefault(s["comment_id"], []).append(s)
+        for r in rows:
+            mine = by_comment.get(r["id"]) or []
+            known = {x["id"] for x in r["replies"]}
+            for s in mine:                       # a reply sent here may not be readable back yet
+                if s.get("reply_id") not in known:
+                    r["replies"].append({"id": s.get("reply_id", ""), "author": "You", "text": s["text"], "at": s["at"], "by_us": True})
+            if mine:
+                r["answered"] = True
+                r["replied_by"] = mine[-1].get("by", "")
+        data = {"comments": _sc.sort_rows(rows), "problems": problems, "fetched_at": now_iso()}
+        _comments_cache.update(at=_time.time(), data=data)
+    return {**data, "open": sum(1 for r in data["comments"] if not r.get("answered"))}
+
+
+class CommentSuggestIn(BaseModel):
+    platform: Literal["facebook", "instagram"]
+    comment_id: str
+
+
+def _find_cached_comment(platform: str, comment_id: str) -> Optional[Dict[str, Any]]:
+    for r in ((_comments_cache.get("data") or {}).get("comments") or []):
+        if r["platform"] == platform and r["id"] == comment_id:
+            return r
+    return None
+
+
+@api.post("/marketing/comments/suggest")
+async def suggest_comment_reply(body: CommentSuggestIn, user=Depends(require_roles(*_COMMENT_ROLES))):
+    row = _find_cached_comment(body.platform, body.comment_id)
+    if row is None:
+        await list_social_comments(refresh=True, user=user)
+        row = _find_cached_comment(body.platform, body.comment_id)
+    if row is None:
+        raise HTTPException(404, "That comment isn't in the latest comments any more. Refresh the list.")
+    if not ANTHROPIC_API_KEY:
+        return {"text": "", "note": "No AI key is set on the server, so write the reply yourself."}
+    st = await _social_settings()
+    prompt = _sc.reply_prompt(row, st["profile"], st["profile"].get("email", ""))
+    payload = {"model": SOCIAL_CAPTION_MODEL, "max_tokens": 400, "messages": [{"role": "user", "content": prompt}]}
+    headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=60) as cx:
+            r = await cx.post(f"{ANTHROPIC_BASE_URL}/v1/messages", json=payload, headers=headers)
+        r.raise_for_status()
+        raw = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+    except Exception as e:
+        logging.warning("comment reply AI failed: %s", e)
+        return {"text": "", "note": "The AI writer didn't answer. Write the reply yourself or try again."}
+    text = _sc.parse_reply(raw)
+    return {"text": text, "note": "" if text else "This one looks like it needs no reply (spam or just an emoji)."}
+
+
+class CommentReplyIn(BaseModel):
+    platform: Literal["facebook", "instagram"]
+    comment_id: str
+    text: str
+
+
+@api.post("/marketing/comments/reply")
+async def reply_to_social_comment(body: CommentReplyIn, user=Depends(require_roles(*_COMMENT_ROLES))):
+    """Posts the reply publicly, as the Denplex Page or Instagram account. A person presses this."""
+    try:
+        text = _sc.clean_reply(body.text)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not re.fullmatch(r"[0-9][0-9_]{0,79}", body.comment_id or ""):
+        raise HTTPException(400, "That isn't a comment id.")
+    acc = await _comment_access()
+    if acc.get(body.platform):
+        raise HTTPException(400, acc[body.platform])
+    row = _find_cached_comment(body.platform, body.comment_id) or {}
+    try:
+        async with httpx.AsyncClient(timeout=40) as cl:
+            ids = await _mm.resolve_ids(cl, acc["env"])
+            reply_id = await _sc.post_reply(cl, body.platform, body.comment_id, ids["page_token"], text)
+    except _mm.GraphError as e:
+        raise HTTPException(502, f"{body.platform.title()} didn't take the reply: {e}")
+    doc = {"id": new_id(), "platform": body.platform, "comment_id": body.comment_id, "reply_id": reply_id,
+           "text": text, "author": row.get("author", ""), "comment_text": row.get("text", ""),
+           "post_link": row.get("post_link", ""), "by": user["name"], "at": now_iso()}
+    await db.social_replies.insert_one(dict(doc))
+    if row:
+        row.setdefault("replies", []).append({"id": reply_id, "author": "You", "text": text, "at": doc["at"], "by_us": True})
+        row["answered"] = True
+        row["replied_by"] = user["name"]
+    return {"ok": True, "reply_id": reply_id}
+# ==================== End Marketing: comments ====================
+
+
 
 # ---------------- App config ----------------
 app.include_router(api)

@@ -196,9 +196,14 @@ export default function SocialSettings() {
           <Field label="WhatsApp number shown in captions"><Input className="rounded-sm" value={f.profile.whatsapp || ""} onChange={(e) => setProf("whatsapp", e.target.value)} placeholder="+91 …" /></Field>
           <Field label="Company name"><Input className="rounded-sm" value={f.profile.company || ""} onChange={(e) => setProf("company", e.target.value)} /></Field>
         </div>
-        <div className="mt-4">
-          <Field label="Closing line" hint="Every caption ends with this.">
-            <Input className="rounded-sm" value={f.profile.cta_line || ""} onChange={(e) => setProf("cta_line", e.target.value)} />
+        <div className="grid md:grid-cols-3 gap-4 mt-4">
+          <div className="md:col-span-2">
+            <Field label="Closing line" hint="Every caption ends with this.">
+              <Input className="rounded-sm" value={f.profile.cta_line || ""} onChange={(e) => setProf("cta_line", e.target.value)} />
+            </Field>
+          </div>
+          <Field label="Email for enquiries" hint="Suggested comment replies give it to people who ask how to reach Denplex.">
+            <Input className="rounded-sm" type="email" value={f.profile.email || ""} onChange={(e) => setProf("email", e.target.value)} placeholder="contact@denplex.co" data-testid="social-profile-email" />
           </Field>
         </div>
 
