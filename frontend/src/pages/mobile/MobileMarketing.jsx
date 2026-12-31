@@ -186,6 +186,7 @@ export default function MobileMarketing() {
                   })}
                 </ul>
               ) : <Nothing>Nothing yet. Comments, chats and ad forms show here as they arrive.</Nothing>}
+              <div className="border-t border-neutral-100 px-3.5 py-2.5"><More onClick={() => nav("/m/marketing/comments")}>Reply to comments</More></div>
             </Card>
 
             <Card

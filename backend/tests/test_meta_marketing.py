@@ -188,7 +188,8 @@ def test_missing_permissions_lists_what_meta_left_out():
     names = [m["permission"] for m in missing]
     assert names == ["read_insights", "pages_manage_metadata", "instagram_basic",
                      "instagram_manage_insights", "instagram_manage_comments",
-                     "pages_manage_posts", "instagram_content_publish"]
+                     "pages_manage_posts", "instagram_content_publish",
+                     "pages_read_user_content", "pages_manage_engagement"]
     assert missing[0]["use_case"] == "Manage everything on your Page"
     assert "Facebook Login" in missing[2]["use_case"]
     assert mm.missing_permissions([{"permission": p, "status": "granted"} for p in mm.OAUTH_SCOPES]) == []

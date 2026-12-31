@@ -137,6 +137,7 @@ export default function MarketingConnections() {
           <li>In the app's Webhooks settings, point the Page and Instagram products at the same callback URL the WhatsApp capture uses, then press "Switch on live Page events" above.</li>
           <li>Under Lead Access in Business Settings, allow the app to read Lead Ad leads.</li>
           <li>To post from Marketing, Posts: add the permissions pages_manage_posts and instagram_content_publish in the app's use cases (and in the Facebook Login for Business configuration, if one is used), then press Reconnect in Settings, Facebook & Instagram.</li>
+          <li>To reply to Facebook comments from Marketing, Comments: add pages_read_user_content and pages_manage_engagement in the use case "Manage everything on your Page", then press Reconnect. Instagram replies use instagram_manage_comments, which is already asked for.</li>
         </ol>
       </Card>
     </div>

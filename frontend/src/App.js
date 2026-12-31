@@ -42,6 +42,7 @@ const Marketing = lazy(() => import("@/pages/Marketing"));
 const MarketingDashboard = lazy(() => import("@/pages/MarketingDashboard"));
 const MarketingConnections = lazy(() => import("@/pages/MarketingConnections"));
 const MarketingPosts = lazy(() => import("@/pages/MarketingPosts"));
+const MarketingComments = lazy(() => import("@/pages/MarketingComments"));
 const Settings = lazy(() => import("@/pages/Settings"));
 const Profile = lazy(() => import("@/pages/Profile"));
 const AuditLog = lazy(() => import("@/pages/AuditLog"));
@@ -90,6 +91,7 @@ const Assistant = lazy(() => import("./pages/Assistant"));
 const MobileMarketing = lazy(() => import("./pages/mobile/MobileMarketing"));
 const MobilePosts = lazy(() => import("./pages/mobile/MobilePosts"));
 const MobilePost = lazy(() => import("./pages/mobile/MobilePost"));
+const MobileComments = lazy(() => import("./pages/mobile/MobileComments"));
 const PurchaseRequisitions = lazy(() => import("./pages/PurchaseRequisitions"));
 const SourcingTendering = lazy(() => import("./pages/SourcingTendering"));
 const GoodsReceipt = lazy(() => import("./pages/GoodsReceipt"));
@@ -184,6 +186,7 @@ function App() {
               <Route path="hr" element={page(HR)} />
               <Route path="marketing" element={page(MarketingDashboard)} />
               <Route path="marketing/posts" element={page(MarketingPosts)} />
+              <Route path="marketing/comments" element={page(MarketingComments)} />
               <Route path="marketing/content" element={page(Marketing)} />
               <Route path="marketing/connections" element={page(MarketingConnections)} />
               <Route path="settings" element={page(Settings)} />
@@ -233,6 +236,7 @@ function App() {
               <Route path="marketing" element={page(MobileMarketing)} />
               <Route path="marketing/posts" element={page(MobilePosts)} />
               <Route path="marketing/posts/:id" element={page(MobilePost)} />
+              <Route path="marketing/comments" element={page(MobileComments)} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
