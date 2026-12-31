@@ -429,7 +429,7 @@ export default function MachiningQuote() {
           </CardContent>
         </Card>
 
-        <div className="space-y-4 min-w-0">
+        <div className="flex flex-col gap-4 min-w-0">
         <div ref={checkRef} className="scroll-mt-20 empty:hidden">
           <MachiningCheck busy={checking} result={check} minTool={minTool} onMinTool={changeMinTool} />
         </div>
