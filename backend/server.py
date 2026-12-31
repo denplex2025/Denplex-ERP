@@ -22294,8 +22294,19 @@ SOCIAL_MAX_PHONE_VIDEO_MB = int(os.environ.get("SOCIAL_MAX_PHONE_VIDEO_MB", "600
 SOCIAL_MAX_PHONE_PHOTO_MB = 40
 SOCIAL_KEEP_MEDIA_DAYS = int(os.environ.get("SOCIAL_KEEP_MEDIA_DAYS", "14") or 14)
 SOCIAL_METRICS_HOURS = int(os.environ.get("SOCIAL_METRICS_HOURS", "6") or 6)
-SOCIAL_CAPTION_MODEL = os.environ.get("SOCIAL_CAPTION_MODEL", "claude-sonnet-4-5")
+# The caption and comment writer. Falls back to the model the rest of the ERP is set to use
+# (QC_VISION_MODEL), because Anthropic answered 404 for the old fixed default (claude-sonnet-4-5).
+SOCIAL_CAPTION_MODEL = (os.environ.get("SOCIAL_CAPTION_MODEL", "").strip()
+                        or os.environ.get("QC_VISION_MODEL", "").strip() or "claude-sonnet-5-5")
 _SOCIAL_WRITE_ROLES = ("manager", "marketing")
+
+
+def _ai_err_detail(e: Exception) -> str:
+    """Anthropic's own error message (for example an unknown model), never the request or key."""
+    try:
+        return str(((e.response.json() or {}).get("error") or {}).get("message") or "")[:200]   # type: ignore[attr-defined]
+    except Exception:
+        return ""
 _SOCIAL_STATUSES_OPEN = ("scheduled", "publishing", "processing")
 
 
@@ -22915,7 +22926,7 @@ async def generate_social_captions(pid: str, kind: str = "", user=Depends(requir
             caps = _sp.parse_caption_json(raw)
             by = "ai"
         except Exception as e:
-            logging.warning("social caption AI failed: %s", e)
+            logging.warning("social caption AI failed (model %s): %s %s", SOCIAL_CAPTION_MODEL, e, _ai_err_detail(e))
             note = "The AI writer didn't answer, so these are plain templates to edit."
     else:
         note = "No AI key is set on the server, so these are plain templates to edit."
@@ -23395,7 +23406,7 @@ async def _ai_draft(row: Dict[str, Any], st: Dict[str, Any]) -> Optional[Dict[st
         r.raise_for_status()
         raw = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
     except Exception as e:
-        logging.warning("comment reply AI failed: %s", e)
+        logging.warning("comment reply AI failed (model %s): %s %s", SOCIAL_CAPTION_MODEL, e, _ai_err_detail(e))
         return None
     out = _sc.parse_ai_reply(raw)
     out["reply"] = _sc.sanitize_reply(out["reply"], st["profile"], email, row["platform"])
