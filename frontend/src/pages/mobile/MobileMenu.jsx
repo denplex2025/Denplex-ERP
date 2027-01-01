@@ -9,7 +9,7 @@ import {
   BarChart3, FileBarChart, History,
   Settings, Users, FolderOpen, LifeBuoy, LogOut, ChevronRight, Clock,
   ArrowUp, ArrowDown, Eye, EyeOff, Pencil, RotateCcw,
-  Megaphone, Send, CalendarDays, Plug,
+  PackageSearch, Megaphone, Send, CalendarDays, Plug,
 } from "lucide-react";
 import { clearMobileCache } from "./MobileDataContext";
 import { SearchBox, Sheet, haptic } from "./mobileKit";
@@ -32,6 +32,7 @@ const GROUPS = [
       { label: "Purchase", icon: Truck, to: "/app/purchase-bills" },
       { label: "Expenses", icon: Receipt, to: "/app/expenses" },
       { label: "Quotations", icon: FileText, to: "/app/quotations" },
+      { label: "PO Tracker", icon: PackageSearch, to: "/app/po-tracker" },
       { label: "Purchase Orders", icon: ClipboardList, to: "/app/purchase-orders" },
       { label: "Items", icon: Boxes, to: "/app/inventory" },
     ],
