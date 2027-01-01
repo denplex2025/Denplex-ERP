@@ -6,7 +6,7 @@ import {
   ShoppingCart, Users, UserPlus, Truck, ShieldCheck,
   FileBox, Settings as SettingsIcon, LogOut, Menu, Calculator, UsersRound, Megaphone, Wrench, ScrollText,
   ArrowDownToLine, ArrowUpFromLine, Banknote, Undo2, Cog, CalendarRange, Search, Trash2, SlidersHorizontal, AlarmClock, Webhook, Library, Landmark, FileSearch, Wallet, Sparkles, BookOpen,
-  Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, Send,
+  Gavel, PackageCheck, BarChart3, ChevronLeft, ChevronRight, Wand2, X, Plug, MailCheck, PackageSearch, Send,
   UserCog, Factory, Gauge, Box, PiggyBank, FileSpreadsheet, ClipboardPen, FilePlus2, Files, FileCheck2, RotateCcw, Smartphone, Award, Microscope, Ruler, Network, Contact, MessageSquare
 } from "lucide-react";
 import { useState, useEffect, useRef, useCallback } from "react";
@@ -152,6 +152,7 @@ const NAV_GROUPS = [
       { to: "/app/docs/sale-orders", label: "Sale Orders", icon: Files, testid: "nav-sale-orders" },
       { to: "/app/sale-orders/new", label: "New Sale Order", icon: FilePlus2, testid: "nav-so-new", end: true },
       { to: "/app/email-docs", label: "POs & Payments Email", icon: MailCheck, testid: "nav-email-docs" },
+      { to: "/app/po-tracker", label: "PO Tracker", icon: PackageSearch, testid: "nav-po-tracker" },
       { to: "/app/tenders", label: "Tenders", icon: FileSearch, testid: "nav-tenders" },
       { to: "/app/people", label: "People Directory", icon: Contact, testid: "nav-people" },
       { to: "/app/docs/delivery-challans", label: "Delivery Challans", icon: Truck, testid: "nav-delivery-challans" },
