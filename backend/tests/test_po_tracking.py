@@ -251,3 +251,11 @@ def test_lookups_stay_out_of_the_audit_log(api, web, erp):  # noqa: F811
     import asyncio
     web("anything")
     assert asyncio.run(erp.db.audit_logs.count_documents({"entity_id": "/api/portal/po-status"})) == 0
+
+
+def test_an_older_po_with_no_news_is_told_from_one_with_news():
+    assert pt.no_news(_t(90)) and not pt.no_news(_t(2))
+    part = [{"status": "sent", "date": "2026-11-01", "lines": [{"description": "Shaft", "qty": 4, "rate": 5}]}]
+    whole = [{"status": "sent", "date": "2026-11-01", "lines": [{"description": "Shaft", "qty": 10, "rate": 5}]}]
+    assert pt.no_news(_t(90, invoices=part)) and not pt.no_news(_t(90, invoices=whole))
+    assert not pt.no_news(_t(90, manual={"stage": "production"})) and not pt.no_news(_t(90, work_orders=[{"status": "in_progress"}]))

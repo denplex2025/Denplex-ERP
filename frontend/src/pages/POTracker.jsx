@@ -33,6 +33,7 @@ const closed = (r) => ["dispatched", "delivered", "cancelled"].includes(r.stage)
 
 function Sees({ r }) {
   if (r.hidden) return <span className="text-slate-500">Hidden from the website</span>;
+  if (r.off_site) return <span className="text-slate-500">Not shown: an older PO with no news. Set its stage to show it.</span>;
   if (r.shared) return <span className="text-amber-700">Not shown: two customers use this number</span>;
   return (
     <div className="min-w-[11rem]">
@@ -158,9 +159,10 @@ export default function POTracker() {
     text: (r) => `${r.po_number} ${r.customer_name} ${r.sale_order_code} ${r.items.join(" ")}`,
     date: (r) => r.ordered, sort: "-ordered",
     quick: [
-      { key: "late", label: "Needs a date", test: (r) => r.late && !r.hidden },
-      { key: "open", label: "Open", test: (r) => !closed(r) },
+      { key: "late", label: "Needs a date", test: (r) => r.late && !r.hidden && !r.off_site },
+      { key: "open", label: "Open", test: (r) => !closed(r) && !r.off_site },
       { key: "closed", label: "Dispatched or closed", test: closed },
+      { key: "older", label: "Older, no news", test: (r) => r.off_site },
     ],
     sorts: { ordered: (r) => r.ordered, customer: (r) => r.customer_name, po: (r) => r.po_number, expected: (r) => r.expected_to },
     csv: [
