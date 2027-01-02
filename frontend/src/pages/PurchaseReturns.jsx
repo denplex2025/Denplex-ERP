@@ -12,6 +12,7 @@ import { PageHeader, Card, Th, Td, Empty, fmtDate, inr } from "@/components/erp/
 import ExportMenu from "@/components/erp/ExportMenu";
 import { Plus, Undo2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { netRate } from "@/lib/gstState";
 import { todayISO } from "@/lib/dates";
 
 export default function PurchaseReturns() {
@@ -45,7 +46,8 @@ export default function PurchaseReturns() {
       supplier_id: inv.supplier_id,
       supplier_name: inv.supplier_name,
       supplier_gstin: inv.supplier_gstin || "",
-      lines: (inv.lines || []).map(l => ({ ...l, reason: "" })),
+      // After discount, so the credit is what was actually charged.
+      lines: (inv.lines || []).map(l => ({ ...l, rate: netRate(l), discount_pct: 0, discount_amount: 0, reason: "" })),
     }));
   };
 

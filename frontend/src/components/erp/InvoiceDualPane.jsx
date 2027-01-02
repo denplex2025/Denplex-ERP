@@ -6,8 +6,9 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PageHeader, Card, Th, Td, Empty, inr, fmtDate } from "@/components/erp/Primitives";
 import { StatusBadge } from "@/components/erp/CrudPage";
+import { downloadCopies } from "@/lib/docCopies";
 import { openWhatsAppForDoc, findParty } from "@/lib/whatsapp";
-import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Download as DLIcon } from "lucide-react";
+import { Plus, Search, Eye, FileDown, Mail, MessageCircle, Edit, Trash2, Copy, Download as DLIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
@@ -216,6 +217,7 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
                 <div className="flex gap-1 shrink-0 flex-wrap">
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => previewPdf(selectedRow)} title="Preview PDF" data-testid="inv-preview"><Eye className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => downloadPdf(selectedRow)} title="Download PDF" data-testid="inv-pdf"><FileDown className="h-4 w-4 text-slate-700" /></Button>
+                  <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => downloadCopies(endpoint, selectedRow).catch(() => toast.error("PDF failed"))} title="3 copies: buyer, transporter, us" data-testid="inv-copies"><Copy className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => emailRow(selectedRow)} title="Email"><Mail className="h-4 w-4 text-slate-700" /></Button>
                   <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => sendWhatsApp(selectedRow)} title="WhatsApp web"><MessageCircle className="h-4 w-4 text-emerald-600" /></Button>
                   {editTo && <Button size="icon" variant="ghost" className="rounded-sm h-8 w-8" onClick={() => navigate(editTo(selectedRow))} data-testid="inv-edit"><Edit className="h-4 w-4" /></Button>}
@@ -229,6 +231,8 @@ export function InvoiceDualPane({ testid, overline, title, subtitle, endpoint, p
                 <div><span className="text-slate-500">GSTIN:</span> {inv.customer_gstin || "—"}</div>
                 <div><span className="text-slate-500">Place of Supply:</span> {inv.place_of_supply || "—"}</div>
                 <div><span className="text-slate-500">GST Type:</span> {inv.is_interstate ? "Inter-state (IGST)" : "Intra-state (CGST+SGST)"}</div>
+                <div><span className="text-slate-500">Reverse Charge:</span> {inv.reverse_charge ? "Yes" : "No"}</div>
+                {inv.export_country && <div><span className="text-slate-500">Export To:</span> {inv.export_country}</div>}
                 <div><span className="text-slate-500">Payment Mode:</span> {inv.payment_mode || "—"}</div>
                 {inv.po_number && <div><span className="text-slate-500">PO Number:</span> {inv.po_number}</div>}
                 {inv.eway_bill_no && <div><span className="text-slate-500">E-way Bill:</span> {inv.eway_bill_no}</div>}

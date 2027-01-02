@@ -176,6 +176,18 @@ def test_opening_balance_is_not_copied_to_the_other_side(api, erp):
     assert st["opening_balance"] == 700.0
 
 
+def test_the_state_typed_for_a_company_reaches_both_records(api):
+    """The state decides IGST or CGST+SGST for a company with no GSTIN."""
+    ids = api("POST", "/parties", role="both", name="State Test", state="Tamil Nadu")
+    assert [side[0]["state"] for side in _sides(api, "State Test")] == ["Tamil Nadu"] * 2
+    api("POST", "/parties", role="both", name="State Test", state="Kerala", **ids_only(ids))
+    assert [side[0]["state"] for side in _sides(api, "State Test")] == ["Kerala"] * 2
+
+
+def ids_only(ids):
+    return {k: ids[k] for k in ("customer_id", "supplier_id")}
+
+
 def test_ledger_and_statement_of_a_company_that_is_both(api):
     ids = api("POST", "/parties", role="both", name="Contra Test")
     inv = _invoice(api, {"id": ids["customer_id"], "name": "Contra Test"}, total=1000)

@@ -2,8 +2,11 @@
 
 Nothing here is a real customer, price or measurement. The company details come from Settings, so a
 preview shows the real letterhead around invented contents. Three scenarios: "typical", "long" (many
-items, several pages) and "interstate" (another state's buyer, IGST, discounts, long names)."""
+items, several pages) and "interstate" (another state's buyer, IGST, discounts, long names).
+sample_trade also makes "export" and "reverse_charge" invoices, for the tests; they aren't offered in Settings."""
 from typing import Any, Callable, Dict, List
+
+import gst_docs
 
 SCENARIOS = {"typical": "Typical", "long": "Long list", "interstate": "Other state (IGST)"}
 
@@ -47,19 +50,24 @@ def sample_trade(doc_type: str, scenario: str, company: Dict[str, Any], compute:
         addr, state, gst = "Survey No. 000, Sample Industrial Park, Phase 2, Near the Transport Office, Hosur, Krishnagiri District, Tamil Nadu 635126", "33-Tamil Nadu", "33AAAAA0000A1Z0"
     else:
         name, addr, state, gst = f"Sample {word} Pvt. Ltd.", "Plot 000, Sample Industrial Estate, Phase 1, Ahmedabad 380000", "24-Gujarat", "24AAAAA0000A1Z0"
+    if scenario == "export":
+        name, addr, state, gst = "Sample Customer GmbH", "Musterstrasse 00, 00000 Musterstadt, Germany", "", ""
     charges = [] if doc_type in ("delivery_challan", "credit_note", "job_work_out") else \
         [{"name": "Packing & forwarding", "pct": 2, "amount": 0, "gst_rate": 18}, {"name": "Freight", "amount": 1200, "gst_rate": 0}]
     record: Dict[str, Any] = {}
-    meta: Dict[str, Any] = {"is_interstate": inter}
+    meta: Dict[str, Any] = {}
+    doc: Dict[str, Any] = {"is_interstate": inter, "extra_charges": charges}
     if doc_type == "job_work_out":
         lines = [{"description": l["description"], "item_code": l["item_code"], "hsn": l["hsn"], "process": ["Zinc plating", "Surface grinding", "Hardening"][i % 3],
                   "qty_sent": l["qty"], "unit": l["unit"], "rate": 45.0, "material_value": l["rate"]} for i, l in enumerate(lines)]
-        total = sum(l["qty_sent"] * l["rate"] for l in lines)
-        totals: Dict[str, Any] = {"subtotal": total, "total": total, "gst_total": 0}
+        totals: Dict[str, Any] = {"subtotal": 0, "total": 0, "gst_total": 0}      # the route finds no totals on a challan
         breakup = {"cgst": 0, "sgst": 0, "igst": 0}
         record = {"expected_return_date": "2027-01-15", "reference": "WO-SAMPLE-12"}
     else:
-        t = compute(lines, inter, 0, 0, charges, 0)
+        if scenario == "export":
+            doc.update(invoice_type="export", export_country="Germany", lut_no="AD240000000000X")
+        doc.update(lines=lines, reverse_charge=scenario == "reverse_charge")
+        t = gst_docs.apply_totals(doc, compute)
         totals = {"subtotal": t["subtotal"], "total": t["total"], "gst_total": t["cgst"] + t["sgst"] + t["igst"], "charges_total": t["charges_total"], "extra_charges": charges}
         breakup = {k: t[k] for k in ("cgst", "sgst", "igst")}
     ship = None
@@ -67,22 +75,29 @@ def sample_trade(doc_type: str, scenario: str, company: Dict[str, Any], compute:
         meta.update({"due_date": "2027-01-25", "place_of_supply": state, "payment_mode": "Bank transfer", "po_number": "SAMPLE-4500", "po_date": "2026-12-10",
                      "purchaser_name": "Sample Buyer", "purchaser_phone": "+91 00000 00000"})
     if doc_type == "invoice":
+        if scenario == "export":
+            title = "Export Invoice"
         ship = {"name": name, "address": addr, "gstin": gst}
         meta["custom_fields"] = {"Vehicle No.": "GJ00XX0000"}
     elif doc_type == "quotation":
         record = {"valid_until": "2027-01-25", "contact_person": "Sample Buyer"}
     elif doc_type in ("purchase_order", "sale_order"):
-        record = {"delivery_date": "2027-01-20", "reference": "SAMPLE-REF-7", "place_of_supply": state, "is_interstate": inter}
+        # What we buy is delivered to us, so a purchase's place of supply is our own state.
+        record = {"delivery_date": "2027-01-20", "reference": "SAMPLE-REF-7", "place_of_supply": state if doc_type == "sale_order" else gst_docs.state_label("24"), "is_interstate": inter}
     elif doc_type == "vendor_bill":
-        meta.update({"due_date": "2027-01-25", "place_of_supply": state})
+        meta.update({"due_date": "2027-01-25", "place_of_supply": gst_docs.state_label("24")})
     elif doc_type == "credit_note":
         record = {"original_invoice_code": "SAMPLE/26-27/0101", "original_invoice_date": "2026-12-01"}
     elif doc_type == "delivery_challan":
         meta["place_of_supply"] = state
+    doc.update(place_of_supply=meta.get("place_of_supply") or record.get("place_of_supply"))
+    party = {"address": addr, "phone": "+91 00000 00000", "gstin": gst, "state": state}
+    g = gst_docs.print_meta(doc_type, doc, party, company)
+    meta.update({k: v for k, v in g.items() if k not in ("party_state", "party_gstin")})
     return dict(title=title, code="SAMPLE/26-27/0187", party_label=party_label, party_name=name, date_s="2026-12-26", lines=lines, totals=totals,
                 gst_breakup=breakup, company=company, notes="Sample document. Not a real transaction.", tpl={},
-                party_extra={"address": addr, "phone": "+91 00000 00000", "gstin": gst, "state": state}, ship_to=ship, doc_meta=meta,
-                copy_label={"invoice": "ORIGINAL FOR RECIPIENT", "proforma": "PROFORMA INVOICE"}.get(doc_type, ""), record=record)
+                party_extra={**party, "state": g["party_state"]}, ship_to=ship, doc_meta=meta,
+                copy_label={"invoice": "ORIGINAL FOR RECIPIENT", "proforma": "PROFORMA INVOICE", "delivery_challan": "ORIGINAL FOR CONSIGNEE", "job_work_out": "ORIGINAL FOR CONSIGNEE"}.get(doc_type, ""), record=record)
 
 
 def sample_statement(scenario: str) -> Dict[str, Any]:

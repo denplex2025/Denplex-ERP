@@ -11,12 +11,14 @@ import { PartyPicker } from "@/components/erp/DocumentForm";
 import { ListBar, ListFoot, SortTh, useListTools } from "@/components/erp/ListTools";
 import { Plus, FileText, ArrowRightCircle, Download, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { isInterstate, partyState } from "@/lib/gstState";
 import { todayISO } from "@/lib/dates";
 
 export default function ProformaInvoices() {
   const [rows, setRows] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [open, setOpen] = useState(false);
+  const [company, setCompany] = useState({});
   const [form, setForm] = useState({ date: todayISO(), lines: [{ description: "", hsn: "", qty: 1, rate: 0, gst_rate: 18, unit: "Nos" }] });
 
   const load = async () => {
@@ -26,6 +28,7 @@ export default function ProformaInvoices() {
     } catch (e) { toast.error("Failed to load"); }
   };
   useEffect(() => { load(); }, []);
+  useEffect(() => { api.get("/settings/company-gst", { silent: true }).then(r => setCompany(r.data || {})).catch(() => {}); }, []);
 
   const setLine = (i, k, v) => {
     setForm(p => {
@@ -45,8 +48,8 @@ export default function ProformaInvoices() {
         customer_name: cust?.name || "",
         customer_gstin: cust?.gstin || "",
         date: form.date, valid_until: form.valid_until || "",
-        place_of_supply: form.place_of_supply || "",
-        is_interstate: false,
+        place_of_supply: form.place_of_supply || partyState(cust),
+        is_interstate: isInterstate(company.state, form.place_of_supply || partyState(cust)) === true,
         lines: (form.lines || []).map(l => ({ ...l, qty: Number(l.qty || 0), rate: Number(l.rate || 0), gst_rate: Number(l.gst_rate || 0) })),
         notes: form.notes || "",
       };

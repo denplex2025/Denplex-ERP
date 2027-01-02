@@ -293,6 +293,7 @@ export default function Settings() {
               <Fld label="Phone"><Input value={s.company_phone || ""} onChange={e=>setF("company_phone", e.target.value)} className="rounded-sm" placeholder="9033338999" /></Fld>
               <Fld label="Email"><Input value={s.company_email || ""} onChange={e=>setF("company_email", e.target.value)} className="rounded-sm" placeholder="denplexengineering@gmail.com" /></Fld>
               <Fld label="UDYAM / MSME Registration"><Input value={s.company_udyam || ""} onChange={e=>setF("company_udyam", e.target.value)} className="rounded-sm" placeholder="UDYAM-GJ-09-0005351" /></Fld>
+              <Fld label="LUT Number (exports)"><Input value={s.company_lut_no || ""} onChange={e=>setF("company_lut_no", e.target.value)} className="rounded-sm" placeholder="AD24..." /></Fld>
               <Fld label="Address (single — fallback if no units below)"><Textarea rows={3} value={s.company_address || ""} onChange={e=>setF("company_address", e.target.value)} className="rounded-sm" /></Fld>
             </div>
 

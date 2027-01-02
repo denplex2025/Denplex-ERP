@@ -48,6 +48,7 @@ import threading
 from cryptography.fernet import Fernet, InvalidToken
 import pdf_layouts as _pl      # the layouts offered in Settings > PDF layouts
 import pdf_samples as _ps      # made-up documents for their previews
+import gst_docs as _gst        # the GST particulars each document has to carry
 import eway as _ew             # e-way bill rules: what is sent, what stops it, what an answer means
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
@@ -830,6 +831,7 @@ class Customer(BaseModel):
     phone: Optional[str] = ""
     email: Optional[str] = ""
     gstin: Optional[str] = ""
+    state: Optional[str] = ""
     address: Optional[str] = ""
     customer_type: Literal["repeat", "one_time"] = "one_time"
     orders_count: int = 0
@@ -862,6 +864,7 @@ class Supplier(BaseModel):
     phone: Optional[str] = ""
     email: Optional[str] = ""
     gstin: Optional[str] = ""
+    state: Optional[str] = ""
     address: Optional[str] = ""
     contract_expiry: Optional[str] = ""  # Vendor & Supplier Management (Procurement tab) — contract renewal date
     created_at: str = Field(default_factory=now_iso)
@@ -1279,6 +1282,10 @@ class VendorBill(BaseModel):
     po_id: Optional[str] = ""  # real link to PurchaseOrder.id (Goods Receipt / GRIR 3-way matching) — `reference` above stays free-text for manual PO No. entry
     place_of_supply: Optional[str] = ""
     is_interstate: bool = False
+    reverse_charge: bool = False         # the supplier charged no GST; Denplex owes it to the government
+    rcm_cgst: float = 0                  # that tax, kept out of the total (see gst_docs.apply_totals)
+    rcm_sgst: float = 0
+    rcm_igst: float = 0
     terms_text: Optional[str] = ""
     round_off: float = 0
     tds: float = 0
@@ -1446,6 +1453,15 @@ class Invoice(BaseModel):
     einvoice_status: Optional[str] = ""         # ""/"generated"/"cancelled"
     einvoice_details: dict = Field(default_factory=dict)
     invoice_type: Literal["gst", "non_gst", "export"] = "gst"
+    # ---- GST particulars (gst_docs.py says which rule asks for each) ----
+    reverse_charge: bool = False            # the customer pays the GST to the government, not to us
+    rcm_cgst: float = 0                     # that tax, kept out of the total
+    rcm_sgst: float = 0
+    rcm_igst: float = 0
+    export_tax: Literal["lut", "igst"] = "lut"            # export invoices: no tax under LUT/bond, or IGST paid
+    export_to: Literal["overseas", "sez"] = "overseas"
+    export_country: Optional[str] = ""
+    lut_no: Optional[str] = ""              # blank = the one in Settings
     payment_terms: Optional[str] = ""       # e.g. "Net 30"
     godown: Optional[str] = ""              # dispatch location (Vatva / Santej)
     custom_fields: dict = Field(default_factory=dict)   # configurable doc fields (Transport Name, Vehicle No, etc.)
@@ -2759,6 +2775,8 @@ async def list_customers(user=Depends(get_current_user)):
 @api.put("/customers/{cid}")
 async def update_customer(cid: str, c: Customer, user=Depends(require_roles("admin", "manager", "sales", "accountant"))):
     data = c.model_dump(); data.pop("id", None); data.pop("created_at", None)
+    if "state" not in c.model_fields_set:
+        data.pop("state", None)          # a caller that doesn't know the field must not blank it
     await db.customers.update_one({"id": cid}, {"$set": data})
     return {"ok": True}
 
@@ -2856,6 +2874,8 @@ async def list_suppliers(user=Depends(get_current_user)):
 @api.put("/suppliers/{sid}")
 async def update_supplier(sid: str, s: Supplier, user=Depends(require_roles("admin", "manager", "accountant"))):
     data = s.model_dump(); data.pop("id", None); data.pop("created_at", None)
+    if "state" not in s.model_fields_set:
+        data.pop("state", None)          # a caller that doesn't know the field must not blank it
     await db.suppliers.update_one({"id": sid}, {"$set": data})
     return {"ok": True}
 
@@ -2881,11 +2901,12 @@ class PartySave(BaseModel):
     phone: Optional[str] = None
     email: Optional[str] = None
     gstin: Optional[str] = None
+    state: Optional[str] = None
     address: Optional[str] = None
     customer_type: Optional[Literal["repeat", "one_time"]] = None
     contract_expiry: Optional[str] = None
 
-PARTY_SHARED_FIELDS = ("contact_person", "phone", "email", "gstin", "address")
+PARTY_SHARED_FIELDS = ("contact_person", "phone", "email", "gstin", "state", "address")
 PARTY_SIDES = {
     "customer": {"coll": "customers", "label": "Customer", "write": {"admin", "manager", "sales", "accountant", "trial"},
                  "docs": (("invoices", "sale invoice"), ("quotations", "quotation"), ("proforma_invoices", "proforma"),
@@ -2967,10 +2988,8 @@ async def save_party(p: PartySave, user=Depends(require_roles("admin", "manager"
             if user.get("role") in s["write"]:   # sales may keep a customer's details, not a supplier's
                 await coll.update_one({"id": mine["id"]}, {"$set": {"name": name, **shared, **own[side]}})
             continue
-        base = {k: (other or {}).get(k) or "" for k in (*PARTY_SHARED_FIELDS, "state")}   # never the other side's opening balance
+        base = {k: (other or {}).get(k) or "" for k in PARTY_SHARED_FIELDS}   # never the other side's opening balance
         doc = (Customer if side == "customer" else Supplier)(**{**base, **shared, **own[side], "name": name}).model_dump()
-        if base["state"]:
-            doc["state"] = base["state"]
         shared_id = (other or {}).get("id") or ids.get("customer")
         if shared_id and not await coll.find_one({"id": shared_id}, {"_id": 1}):
             doc["id"] = shared_id
@@ -6722,7 +6741,7 @@ async def create_invoice(inv: Invoice, user=Depends(require_roles("admin", "mana
     from datetime import timedelta
     doc = inv.model_dump()
     doc["code"] = (inv.code or "").strip() or await gen_code("INV", "invoice")
-    doc.update(compute_invoice_totals(doc["lines"], doc.get("is_interstate", False), doc.get("round_off", 0), doc.get("tds", 0), doc.get("extra_charges"), doc.get("tcs", 0)))
+    _gst.apply_totals(doc, compute_invoice_totals)
     # If an e-way bill number is entered at creation, compute its validity window.
     if doc.get("eway_bill_no") and not doc.get("eway_valid_until"):
         gen = (doc.get("eway_generated_at") or str(doc.get("date", ""))[:10] or datetime.utcnow().date().isoformat())[:10]
@@ -7350,6 +7369,9 @@ async def file_einvoice(iid: str, user=Depends(require_roles("admin", "manager",
         raise HTTPException(400, "e-Invoice applies to GST invoices only.")
     if inv.get("irn"):
         raise HTTPException(400, "This invoice already has an IRN. Cancel it first to regenerate.")
+    if inv.get("reverse_charge"):
+        # The payload below always says RegRev "N". A wrong IRN can only be cancelled for 24 hours.
+        raise HTTPException(400, "Reverse charge invoices can't be e-invoiced from the ERP yet. Make it on the e-invoice portal and record the IRN here.")
     if c["mode"] != "live":
         # A test IRN would be saved and printed on the real invoice.
         raise HTTPException(400, "E-invoices can be made only in live mode. Settings, E-way bills is in test mode.")
@@ -8337,11 +8359,12 @@ async def receive_webhook(source: str, token: str, request: Request, background_
 async def update_invoice(iid: str, inv: Invoice, user=Depends(require_roles("admin", "accountant"))):
     existing = await db.invoices.find_one({"id": iid}, {"_id": 0})
     data = inv.model_dump(); data.pop("id", None); data.pop("created_at", None)
+    # First, so an untaxed invoice's rates compare as they are stored, not as the form sends them.
+    _gst.apply_totals(data, compute_invoice_totals)
     if existing and _ew.edit_block(existing, data):
         raise HTTPException(423, _ew.edit_block(existing, data))
     for k in _filed_fields(existing):
         data.pop(k, None)               # an old copy of the form must not blank or change a filed number
-    data.update(compute_invoice_totals(data["lines"], data.get("is_interstate", False), data.get("round_off", 0), data.get("tds", 0), data.get("extra_charges"), data.get("tcs", 0)))
     await db.invoices.update_one({"id": iid}, {"$set": data})
     return {"ok": True}
 
@@ -9165,6 +9188,7 @@ class IntegrationSettingsIn(BaseModel):
     company_phone: Optional[str] = ""
     company_email: Optional[str] = ""
     company_udyam: Optional[str] = ""  # UDYAM / MSME registration shown on letterhead
+    company_lut_no: Optional[str] = ""  # Letter of Undertaking number, printed on export invoices without IGST
     # Logo sizing (mm), editable in Settings > Invoice Template. Clamped to safe min/max at render
     # time in _build_doc_pdf so a bad value can never distort or blow out the header layout.
     # Denplex logo defaults preserve the source file's real 767x658 aspect ratio (was hardcoded
@@ -9217,6 +9241,13 @@ async def get_integrations(user=Depends(require_roles("admin"))):
     out.pop("system_smtp_app_password_encrypted", None)
     out.pop("indiamart_crm_key", None)
     return out
+
+@api.get("/settings/company-gst")
+async def get_company_gst(user=Depends(get_current_user)):
+    """What a document form needs to pick CGST+SGST or IGST. For everyone who can open the form:
+    /settings/integrations is for admins, so an accountant's form never knew our own state."""
+    s = await get_setting("integrations") or {}
+    return {"state": _gst.party_state({"gstin": s.get("company_gstin"), "state": s.get("company_state")}), "lut_no": s.get("company_lut_no") or ""}
 
 @api.put("/settings/integrations")
 async def update_integrations(payload: IntegrationSettingsIn, user=Depends(require_roles("admin"))):
@@ -11221,30 +11252,6 @@ async def register_export_pdf(tid: str, location: str = "", date_from: str = "",
         headers={"Content-Disposition": f'attachment; filename="{fn}.pdf"'})
 
 
-def _hsn_tax_summary(lines: List[Dict[str, Any]], is_interstate: bool) -> List[Dict[str, Any]]:
-    """Aggregate per-HSN tax breakup for the Tax Summary block."""
-    bucket: Dict[str, Dict[str, float]] = {}
-    for l in lines or []:
-        hsn = str(l.get("hsn") or "")
-        qty = float(l.get("qty", 0) or 0)
-        rate = float(l.get("rate", 0) or 0)
-        gst_rate = float(l.get("gst_rate", 0) or 0)
-        taxable = qty * rate
-        b = bucket.setdefault(hsn, {"taxable": 0.0, "cgst_amt": 0.0, "sgst_amt": 0.0, "igst_amt": 0.0, "cgst_rate": 0.0, "sgst_rate": 0.0, "igst_rate": 0.0})
-        b["taxable"] += taxable
-        if is_interstate:
-            b["igst_rate"] = gst_rate
-            b["igst_amt"] += taxable * gst_rate / 100
-        else:
-            b["cgst_rate"] = gst_rate / 2
-            b["sgst_rate"] = gst_rate / 2
-            b["cgst_amt"] += taxable * gst_rate / 200
-            b["sgst_amt"] += taxable * gst_rate / 200
-    rows = []
-    for hsn, v in bucket.items():
-        rows.append({"hsn": hsn, **v, "total_tax": v["cgst_amt"] + v["sgst_amt"] + v["igst_amt"]})
-    return rows
-
 def _clamp_mm(v, lo: float, hi: float, default: float) -> float:
     """Clamp a Settings-supplied logo width/height (mm) to a safe range so a bad value can
     never distort or blow out the PDF header layout. Falls back to `default` if missing/invalid."""
@@ -11321,7 +11328,24 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
     doc_meta = doc_meta or {}
     company = company or {}
     is_interstate = bool((doc_meta or {}).get("is_interstate")) or bool(gst_breakup and gst_breakup.get("igst"))
-    _taxable_doc = ((doc_meta or {}).get("invoice_type", "gst") == "gst")   # non_gst / export → no GST blocks
+    # non_gst and exports under LUT → no GST blocks. Reverse charge → the tax is shown, not charged.
+    _taxable_doc = bool(doc_meta.get("taxed", doc_meta.get("invoice_type", "gst") == "gst"))
+    _reverse = bool(doc_meta.get("reverse_charge"))
+    _jobwork = title == "Job Work Out Challan"
+    if _jobwork:
+        # A challan's lines hold qty_sent and the declared value of our material. That value is what
+        # rule 55 asks for; the job worker's labour rate goes under the description.
+        def _jw(l):
+            bits = [str(l["process"])] if l.get("process") else []
+            if float(l.get("rate") or 0):
+                bits.append(f"Labour ₹ {float(l['rate']):,.2f} each")
+            if l.get("remarks"):
+                bits.append(str(l["remarks"]))
+            return {**l, "description": l.get("description", "") + (f"<br/><font size=6.5>{' · '.join(bits)}</font>" if bits else ""),
+                    "qty": l.get("qty_sent", 0), "rate": l.get("material_value", 0), "gst_rate": 0}
+        lines = [_jw(l) for l in lines or []]
+        totals = {**totals, "total": sum(float(l.get("qty") or 0) * float(l.get("rate") or 0) for l in lines)}
+        _taxable_doc = False
 
     def _hex_or(v, default):
         """Parse a Settings-supplied hex color string ('#rrggbb' or '#rgb'); fall back to the
@@ -11549,6 +11573,13 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
             ("TOPPADDING", (0,0), (-1,-1), 4), ("BOTTOMPADDING", (0,0), (-1,-1), 4)]))
         flow.append(einv_tbl)
 
+    # ---------- GST wording that has to be on the document (export endorsement, reverse charge) ----------
+    if doc_meta.get("gst_notices"):
+        _nt = Table([[[Paragraph(x, smallb) for x in doc_meta["gst_notices"]]]], colWidths=[190*mm])
+        _nt.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.75, BORDER), ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                                 ("RIGHTPADDING", (0, 0), (-1, -1), 6), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        flow.append(_nt)
+
     # ---------- Bill To / Invoice Details (two-column box) ----------
     # Slightly looser line spacing than the default `tiny` style so multi-line addresses
     # don't look cramped underneath the (bold) party name.
@@ -11584,6 +11615,12 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
         meta_main.append(Paragraph(f"Place of Supply: <b>{doc_meta['place_of_supply']}</b>", smallb))
     if doc_meta.get("eway_bill_no"):
         meta_main.append(Paragraph(f"E-Way Bill No: <b>{doc_meta['eway_bill_no']}</b>", smallb))
+    for _gl, _gv in doc_meta.get("gst_facts") or []:
+        meta_main.append(Paragraph(f"{_gl}: <b>{_gv}</b>", smallb))
+    if (record or {}).get("original_invoice_code"):
+        meta_main.append(Paragraph(f"Against Invoice: <b>{record['original_invoice_code']}</b>", smallb))
+        if record.get("original_invoice_date"):
+            meta_main.append(Paragraph(f"Invoice Date: <b>{_fmt_ddmmyyyy(record['original_invoice_date'])}</b>", smallb))
     for _cfn, _cfv in (doc_meta.get("custom_fields") or {}).items():
         if str(_cfv or "").strip():
             meta_main.append(Paragraph(f"{_cfn}: <b>{_cfv}</b>", smallb))
@@ -11711,7 +11748,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
     cols.append("Qty"); widths.append(14*mm)
     if show_unit:
         cols.append("Unit"); widths.append(14*mm)
-    cols.append("Price/Unit"); widths.append(22*mm)
+    cols.append("Value/Unit" if _jobwork else "Price/Unit"); widths.append(22*mm)
     if show_disc:
         cols.append("Discount"); widths.append(22*mm)
     if show_inline_gst:
@@ -11720,6 +11757,9 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
 
     data = [cols]
     subtotal = 0.0; total_discount = 0.0; total_gst = 0.0; total_amount = 0.0
+    # GST charged on freight and packing. It is inside the document's total, so it has to be in the
+    # tax figures too, or the printed lines don't add up to the total.
+    charge_gst = sum(float(c.get("amount") or 0) * float(c.get("gst_rate") or 0) / 100 for c in (totals.get("extra_charges") or [])) if _taxable_doc else 0.0
     for i, l in enumerate(lines or [], 1):
         qty = float(l.get("qty", 0) or 0)
         rate = float(l.get("rate", 0) or 0)
@@ -11791,7 +11831,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
     # ---------- Tax Summary + Totals sidebar ----------
     bottom_left_blocks = []
     if show("show_tax_summary") and (lines or []) and _taxable_doc:
-        rows = _hsn_tax_summary(lines or [], is_interstate)
+        rows = _gst.tax_rows(lines or [], totals.get("extra_charges") or [], is_interstate)
         if rows:
             if is_interstate:
                 hdr = ["HSN/SAC", "Taxable Amount", "IGST Rate", "IGST Amount", "Total Tax Amount"]
@@ -11848,7 +11888,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
                     ("SPAN", (6,0), (6,1)),    # Total Tax
                 ]
             ts.setStyle(TableStyle(ts_style))
-            bottom_left_blocks.append(Paragraph("<b>Tax Summary:</b>", smallb))
+            bottom_left_blocks.append(Paragraph("<b>Tax Summary (payable by recipient):</b>" if _reverse else "<b>Tax Summary:</b>", smallb))
             bottom_left_blocks.append(ts)
 
     # Totals sidebar — single "Tax (X%)" line by default; can split via toggle
@@ -11861,30 +11901,22 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
         if total_discount:
             sd.append(["Discount", f"₹ {total_discount:,.2f}"])
         _split_tax = bool(tpl.get("show_split_tax_in_sidebar"))  # default off (combined Tax line)
-        if not _taxable_doc:
-            pass  # non-GST / export invoice: no tax line in totals
+        if not _taxable_doc or _reverse:
+            pass  # no tax is charged on this document, so none is added up here
         elif _split_tax:
             if is_interstate:
-                sd.append(["IGST", f"₹ {(gst_breakup or {}).get('igst', total_gst):,.2f}"])
+                sd.append(["IGST", f"₹ {(gst_breakup or {}).get('igst', total_gst + charge_gst):,.2f}"])
             else:
-                cg = (gst_breakup or {}).get("cgst", total_gst/2)
-                sg = (gst_breakup or {}).get("sgst", total_gst/2)
+                cg = (gst_breakup or {}).get("cgst", (total_gst + charge_gst)/2)
+                sg = (gst_breakup or {}).get("sgst", (total_gst + charge_gst)/2)
                 sd.append(["CGST", f"₹ {cg:,.2f}"])
                 sd.append(["SGST", f"₹ {sg:,.2f}"])
         else:
-            # Combined "Tax (X%)" — derive avg rate from line items
-            net_taxable = sum(float(l.get("qty",0) or 0) * float(l.get("rate",0) or 0) for l in (lines or []))
-            if net_taxable > 0:
-                avg_rate = (total_gst / net_taxable) * 100
-                # Round to common GST rates if close enough
-                for cand in (5, 12, 18, 28):
-                    if abs(avg_rate - cand) < 0.5:
-                        avg_rate = cand; break
-                label = f"Tax ({avg_rate:g}%)"
-            else:
-                label = "Tax"
-            sd.append([label, f"₹ {total_gst:,.2f}"])
+            _rates = {float(x.get("gst_rate") or 0) for x in list(lines or []) + [c for c in (totals.get("extra_charges") or []) if float(c.get("gst_rate") or 0)]}
+            label = f"Tax ({_rates.pop():g}%)" if len(_rates) == 1 else "Tax"
+            sd.append([label, f"₹ {total_gst + charge_gst:,.2f}"])
         # Additional charges (lump sum) + TDS (deducted) + TCS (collected)
+        _charge_style = ParagraphStyle("sidebar_charge", fontName=_FONT, fontSize=8, leading=9.5)
         _charges = totals.get("extra_charges") or []
         _ct = float(totals.get("charges_total") or 0)
         if _charges:
@@ -11903,7 +11935,8 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
                         _bits.append(f"+{_cg:g}% GST")
                     if _bits:
                         _nm = f"{_nm} ({', '.join(_bits)})"
-                    sd.append([_nm, f"₹ {float(_c.get('amount', 0) or 0):,.2f}"])
+                    # Wraps, so a long name can't run over its own amount.
+                    sd.append([Paragraph(_htmlmod.escape(_nm), _charge_style), f"₹ {float(_c.get('amount', 0) or 0):,.2f}"])
         elif _ct:
             sd.append(["Additional Charges", f"₹ {_ct:,.2f}"])
         _tds = float(totals.get("tds") or 0)
@@ -11922,7 +11955,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
         round_off = rounded_total - raw_total
         if abs(round_off) > 0.005:
             sd.append(["Round Off", f"{'+' if round_off > 0 else '-'} ₹ {abs(round_off):,.2f}"])
-        sd.append(["Total", f"₹ {rounded_total:,.2f}"])
+        sd.append(["Value" if _jobwork else "Total", f"₹ {rounded_total:,.2f}"])
         # Stash for amount-in-words
         totals["__rounded_total"] = rounded_total
         # A long name ("Packing & Forwarding (2%, +18% GST)") wraps in its cell instead of running into the amount.
@@ -11931,6 +11964,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
         side = Table(sd, colWidths=[28*mm, 30*mm])
         side.setStyle(TableStyle([
             ("FONTSIZE", (0,0), (-1,-1), 9),
+            ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
             ("ALIGN", (1,0), (1,-1), "RIGHT"),
             ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
             ("GRID", (0,0), (-1,-1), 0.4, BORDER),
@@ -11950,7 +11984,7 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
         words = _amount_in_words(round(words_value), tpl.get("amount_in_words_locale", "en_IN"))
         if words:
             sidebar.append(Spacer(1, 2*mm))
-            sidebar.append(Paragraph("<b>Invoice Amount In Words:</b>", tiny))
+            sidebar.append(Paragraph(f"<b>{'Value of Goods' if _jobwork else 'Invoice Amount'} In Words:</b>", tiny))
             sidebar.append(Paragraph(words, smallb))
 
     # Lay out [tax summary | sidebar]
@@ -12084,6 +12118,29 @@ def _build_doc_pdf(title: str, code: str, party_label: str, party_name: str, dat
         flow.append(bs_tbl)
 
     doc.build(flow, onFirstPage=_draw_repeating_header, onLaterPages=_draw_repeating_header)
+    return buf.getvalue()
+
+def _with_gst(kind: str, d: Dict[str, Any], party: Optional[Dict[str, Any]], company: Dict[str, Any],
+              doc_meta: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """(party_extra, doc_meta) for _build_doc_pdf, with the document's GST particulars filled in."""
+    g = _gst.print_meta(kind, d, party, company)
+    p = party or {}
+    return ({"address": p.get("address", ""), "phone": p.get("phone", ""), "gstin": g["party_gstin"], "state": g["party_state"]},
+            {**(doc_meta or {}), **{k: v for k, v in g.items() if k not in ("party_state", "party_gstin")}})
+
+def _pdf_copies(labels: List[str], build) -> bytes:
+    """One PDF holding a copy of the document for each marking (rules 48 and 55 ask for three)."""
+    pdfs = [build(x) for x in labels]
+    if len(pdfs) == 1:
+        return pdfs[0]
+    import pypdfium2 as pdfium
+    with _preview_lock:
+        out = pdfium.PdfDocument.new()
+        for b in pdfs:
+            src = pdfium.PdfDocument(b)
+            out.import_pages(src)
+            src.close()
+        buf = io.BytesIO(); out.save(buf); out.close()
     return buf.getvalue()
 
 async def _resolve_doc(coll, doc_id: str, party_id_key: str, party_name_key: str):
@@ -12308,10 +12365,8 @@ async def invoice_pdf(iid: str, copy: Optional[str] = "ORIGINAL FOR RECIPIENT", 
     if not inv: raise HTTPException(404, "Not found")
     company = await get_setting("integrations")
     tpl = await _tpl_for("invoice")
-    party_extra = {}
-    if inv.get("customer_id"):
-        c = await db.customers.find_one({"id": inv["customer_id"]}, {"_id": 0}) or {}
-        party_extra = {"address": c.get("address",""), "phone": c.get("phone",""), "gstin": c.get("gstin",""), "state": c.get("state","")}
+    c = (await db.customers.find_one({"id": inv["customer_id"]}, {"_id": 0}) if inv.get("customer_id") else None) or {}
+    party_extra, _g_meta = _with_gst("invoice", inv, c, company)
     # Build optional Ship To: explicit on invoice wins; else fall back to customer address
     ship_to = None
     if inv.get("ship_to_address") or inv.get("ship_to_name"):
@@ -12344,10 +12399,11 @@ async def invoice_pdf(iid: str, copy: Optional[str] = "ORIGINAL FOR RECIPIENT", 
         "invoice_type": inv.get("invoice_type", "gst"),
         "irn": inv.get("irn",""), "ack_no": inv.get("ack_no",""),
         "ack_date": inv.get("ack_date",""), "signed_qr": inv.get("signed_qr",""),
+        **_g_meta,
     }
     _itype = inv.get("invoice_type", "gst")
     _doc_title = "Export Invoice" if _itype == "export" else ("Bill of Supply" if _itype == "non_gst" else "Tax Invoice")
-    pdf = _build_doc_pdf(_doc_title, inv.get("code", ""), "Bill To", inv.get("customer_name", ""), str(inv.get("date", ""))[:10],
+    pdf = _pdf_copies(_gst.copy_labels("invoice", copy), lambda label: _build_doc_pdf(_doc_title, inv.get("code", ""), "Bill To", inv.get("customer_name", ""), str(inv.get("date", ""))[:10],
                          inv.get("lines", []),
                          {"subtotal": inv.get("subtotal", 0), "total": inv.get("total", 0), "gst_total": inv.get("cgst",0)+inv.get("sgst",0)+inv.get("igst",0),
                           "charges_total": inv.get("charges_total", 0), "extra_charges": inv.get("extra_charges", []),
@@ -12355,8 +12411,8 @@ async def invoice_pdf(iid: str, copy: Optional[str] = "ORIGINAL FOR RECIPIENT", 
                          gst_breakup={"cgst": inv.get("cgst", 0), "sgst": inv.get("sgst", 0), "igst": inv.get("igst", 0)},
                          company=company, notes=(inv.get("terms_text") or inv.get("notes", "")), tpl=tpl,
                          party_extra=party_extra, ship_to=ship_to, doc_meta=doc_meta,
-                         copy_label=copy or "ORIGINAL FOR RECIPIENT",
-                         bill_from=bill_from, ship_from=ship_from, record=inv)
+                         copy_label=label,
+                         bill_from=bill_from, ship_from=ship_from, record=inv))
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{inv.get("code","invoice")}.pdf"'})
 
@@ -12366,14 +12422,12 @@ async def quote_pdf(qid: str, user=Depends(get_current_user)):
     if not q: raise HTTPException(404, "Not found")
     company = await get_setting("integrations")
     tpl = await _tpl_for("quotation")
-    party_extra = {}
-    if q.get("customer_id"):
-        c = await db.customers.find_one({"id": q["customer_id"]}, {"_id": 0}) or {}
-        party_extra = {"address": c.get("address",""), "phone": c.get("phone",""), "gstin": c.get("gstin",""), "state": c.get("state","")}
+    c = (await db.customers.find_one({"id": q["customer_id"]}, {"_id": 0}) if q.get("customer_id") else None) or {}
+    party_extra, doc_meta = _with_gst("quotation", q, c, company)
     pdf = _build_doc_pdf("Quotation", q.get("code", ""), "To", q.get("customer_name", ""), str(q.get("date", ""))[:10],
                          q.get("lines", []), {"subtotal": q.get("subtotal", 0), "gst_total": q.get("gst_total", 0), "total": q.get("total", 0),
                           "charges_total": q.get("charges_total", 0), "extra_charges": q.get("extra_charges", []), },
-                         company=company, notes=q.get("notes", ""), tpl=tpl, party_extra=party_extra,
+                         company=company, notes=q.get("notes", ""), tpl=tpl, party_extra=party_extra, doc_meta=doc_meta,
                          copy_label="", record=q)
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{q.get("code","quote")}.pdf"'})
@@ -12384,31 +12438,26 @@ async def po_pdf(pid: str, user=Depends(get_current_user)):
     if not p: raise HTTPException(404, "Not found")
     company = await get_setting("integrations")
     tpl = await _tpl_for("purchase_order")
-    party_extra = {}
-    if p.get("supplier_id"):
-        c = await db.suppliers.find_one({"id": p["supplier_id"]}, {"_id": 0}) or {}
-        party_extra = {"address": c.get("address",""), "phone": c.get("phone",""), "gstin": c.get("gstin",""), "state": c.get("state","")}
+    c = (await db.suppliers.find_one({"id": p["supplier_id"]}, {"_id": 0}) if p.get("supplier_id") else None) or {}
+    party_extra, doc_meta = _with_gst("purchase_order", p, c, company)
     pdf = _build_doc_pdf("Purchase Order", p.get("code", ""), "Supplier", p.get("supplier_name", ""), str(p.get("date", ""))[:10],
                          p.get("lines", []), {"subtotal": p.get("subtotal", 0), "gst_total": p.get("gst_total", 0), "total": p.get("total", 0),
                           "charges_total": p.get("charges_total", 0), "extra_charges": p.get("extra_charges", []), },
-                         company=company, notes=p.get("notes", ""), tpl=tpl, party_extra=party_extra,
+                         company=company, notes=p.get("notes", ""), tpl=tpl, party_extra=party_extra, doc_meta=doc_meta,
                          copy_label="", record=p)
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{p.get("code","po")}.pdf"'})
 
 # ---------- New document types (imported from Vyapar) ----------
-def _party_extra_from(c: Dict[str, Any]) -> Dict[str, Any]:
-    return {"address": (c or {}).get("address",""), "phone": (c or {}).get("phone",""),
-            "gstin": (c or {}).get("gstin",""), "state": (c or {}).get("state","")}
-
-async def _generic_doc_pdf(coll, did: str, title: str, party_label: str, party_field: str, party_coll, doc_type: str, copy_label: str = ""):
+async def _generic_doc_pdf(coll, did: str, title: str, party_label: str, party_field: str, party_coll, doc_type: str, copies: Optional[List[str]] = None):
     d = await coll.find_one({"id": did}, {"_id": 0})
     if not d: raise HTTPException(404, "Not found")
     company = await get_setting("integrations")
     tpl = await _tpl_for(doc_type)
     party_id_key = f"{party_field}_id"
     party_name_key = f"{party_field}_name"
-    party_extra = _party_extra_from(await party_coll.find_one({"id": d.get(party_id_key)}, {"_id": 0}) if d.get(party_id_key) else {})
+    party = await party_coll.find_one({"id": d.get(party_id_key)}, {"_id": 0}) if d.get(party_id_key) else {}
+    party_extra, doc_meta = _with_gst(doc_type, d, party, company, {"due_date": str(d.get("due_date",""))[:10], "payment_mode": d.get("payment_mode","")})
     totals = {"subtotal": d.get("subtotal", 0), "gst_total": d.get("gst_total", 0), "total": d.get("total", 0),
               "charges_total": d.get("charges_total", 0), "extra_charges": d.get("extra_charges", []), }
     record = d
@@ -12416,18 +12465,13 @@ async def _generic_doc_pdf(coll, did: str, title: str, party_label: str, party_f
         # The invoice being credited is on the sale return, not on the note itself.
         sr = await db.sale_returns.find_one({"id": d.get("source_doc_id")}, {"_id": 0, "original_invoice_id": 1, "original_invoice_code": 1}) or {}
         oi = await db.invoices.find_one({"id": sr["original_invoice_id"]}, {"_id": 0, "code": 1, "date": 1}) if sr.get("original_invoice_id") else None
-        record = {**d, "original_invoice_code": (oi or {}).get("code") or sr.get("original_invoice_code") or "",
-                  "original_invoice_date": str((oi or {}).get("date") or "")[:10]}
-    pdf = _build_doc_pdf(title, d.get("code",""), party_label, d.get(party_name_key,""), str(d.get("date",""))[:10],
-                         d.get("lines", []), totals,
+        record = {**d, "original_invoice_code": (oi or {}).get("code") or sr.get("original_invoice_code") or d.get("original_invoice_code") or "",
+                  "original_invoice_date": str((oi or {}).get("date") or d.get("original_invoice_date") or "")[:10]}
+    pdf = _pdf_copies(copies or [""], lambda label: _build_doc_pdf(title, d.get("code",""), party_label, d.get(party_name_key,""), str(d.get("date",""))[:10],
+                         d.get("lines", []), dict(totals),
                          gst_breakup={"cgst": d.get("cgst",0), "sgst": d.get("sgst",0), "igst": d.get("igst",0)},
                          company=company, notes=d.get("notes",""), tpl=tpl,
-                         party_extra=party_extra,
-                         doc_meta={"due_date": str(d.get("due_date",""))[:10],
-                                   "place_of_supply": d.get("place_of_supply",""),
-                                   "payment_mode": d.get("payment_mode",""),
-                                   "is_interstate": bool(d.get("is_interstate"))},
-                         copy_label=copy_label, record=record)
+                         party_extra=party_extra, doc_meta=doc_meta, copy_label=label, record=record))
     return Response(content=pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'inline; filename="{d.get("code",doc_type)}.pdf"'})
 
@@ -12449,7 +12493,7 @@ async def create_sale_order(so: SaleOrder, user=Depends(require_roles("admin", "
 async def create_vendor_bill(vb: VendorBill, user=Depends(require_roles("admin", "manager", "accountant", "ca", "trial"))):
     doc = vb.model_dump()
     doc["code"] = (vb.code or "").strip() or await gen_code("PB", "vendor_bill")
-    doc.update(_doc_totals_with_gst(doc["lines"], doc.get("is_interstate", False), doc.get("round_off", 0), doc.get("tds", 0), doc.get("extra_charges"), doc.get("tcs", 0)))
+    _gst.apply_totals(doc, compute_invoice_totals, with_gst_total=True)
     await db.vendor_bills.insert_one(doc)
     return serialize(doc)
 
@@ -12550,8 +12594,8 @@ async def list_delivery_challans(user=Depends(get_current_user)):
     return await list_collection(db.delivery_challans, sort_key="date")
 
 @api.get("/delivery-challans/{did}/pdf")
-async def delivery_challan_pdf(did: str, user=Depends(get_current_user)):
-    return await _generic_doc_pdf(db.delivery_challans, did, "Delivery Challan", "Ship To", "customer", db.customers, "delivery_challan")
+async def delivery_challan_pdf(did: str, copy: Optional[str] = "original", user=Depends(get_current_user)):
+    return await _generic_doc_pdf(db.delivery_challans, did, "Delivery Challan", "Ship To", "customer", db.customers, "delivery_challan", _gst.copy_labels("challan", copy))
 
 def _job_work_totals(doc: Dict[str, Any]) -> Dict[str, Any]:
     """Roll up a job-work challan and derive its status from the quantities.
@@ -12671,10 +12715,10 @@ async def delete_job_work_out(did: str, user=Depends(require_roles("admin", "man
     return {"ok": True}
 
 @api.get("/job-work-out/{did}/pdf")
-async def job_work_out_pdf(did: str, user=Depends(get_current_user)):
+async def job_work_out_pdf(did: str, copy: Optional[str] = "original", user=Depends(get_current_user)):
     # Job worker is a SUPPLIER, not a customer — this route previously looked the party up in
     # db.customers, so the challan would have printed with a blank address for every job worker.
-    return await _generic_doc_pdf(db.job_work_out, did, "Job Work Out Challan", "Job Worker", "supplier", db.suppliers, "job_work_out")
+    return await _generic_doc_pdf(db.job_work_out, did, "Job Work Out Challan", "Job Worker", "supplier", db.suppliers, "job_work_out", _gst.copy_labels("challan", copy))
 
 @api.get("/credit-notes")
 async def list_credit_notes(user=Depends(get_current_user)):
@@ -14424,7 +14468,7 @@ async def gstr1_csv(period_from: Optional[str] = None, period_to: Optional[str] 
             rows.append([
                 i.get("customer_gstin", ""), i.get("customer_name", ""), i.get("code", ""),
                 str(i.get("date", ""))[:10], round(i.get("total", 0), 2), i.get("place_of_supply", ""),
-                "N", "", "Regular", "", rate, round(taxable, 2), 0,
+                "Y" if i.get("reverse_charge") else "N", "", "Regular", "", rate, round(taxable, 2), 0,
             ])
     return _csv_response(rows, f"GSTR1_{period_from or 'all'}_{period_to or 'all'}.csv")
 
@@ -20653,6 +20697,8 @@ def _build_gstr1(invs):
     b2b, b2c_map, hsn_map = [], {}, {}
     for inv in invs:
         itype = inv.get("invoice_type", "gst")
+        # Tax this invoice charged. None on non-GST sales, exports under LUT and reverse charge.
+        charged = _gst.is_taxed(inv) and not inv.get("reverse_charge")
         inter = bool(inv.get("is_interstate"))
         taxable = float(inv.get("subtotal", 0))
         cgst, sgst, igst = float(inv.get("cgst", 0)), float(inv.get("sgst", 0)), float(inv.get("igst", 0))
@@ -20660,6 +20706,7 @@ def _build_gstr1(invs):
             "invoice_no": inv.get("code", ""), "date": _date10(inv.get("date")),
             "party": inv.get("customer_name", ""), "gstin": inv.get("customer_gstin", "") or "",
             "place_of_supply": inv.get("place_of_supply", ""), "type": itype,
+            "reverse_charge": "Y" if inv.get("reverse_charge") else "N",
             "taxable": round(taxable, 2), "cgst": round(cgst, 2), "sgst": round(sgst, 2),
             "igst": round(igst, 2), "total": round(float(inv.get("total", 0)), 2),
         }
@@ -20674,7 +20721,7 @@ def _build_gstr1(invs):
         # HSN summary (skip non-gst/export tax)
         for l in (inv.get("lines") or []):
             tx = _line_taxable(l)
-            rate = float(l.get("gst_rate", 0)) if itype == "gst" else 0.0
+            rate = float(l.get("gst_rate", 0)) if charged else 0.0
             tax = tx * rate / 100.0
             hk = (l.get("hsn", "") or "", rate)
             h = hsn_map.setdefault(hk, {"hsn": hk[0], "rate": rate, "qty": 0, "taxable": 0, "cgst": 0, "sgst": 0, "igst": 0})
@@ -20711,17 +20758,25 @@ async def gst_summary(date_from: str = "", date_to: str = "", user=Depends(get_c
     gstr1 = _build_gstr1(invs)
     outward = _sum_docs(taxable_invs)
     inward = _sum_docs(bills)
-    out_tax = round(outward["cgst"] + outward["sgst"] + outward["igst"], 2)
+    export_igst = round(sum(float(i.get("igst", 0) or 0) for i in export_invs), 2)
+    rcm = {k: round(sum(float(b.get(f"rcm_{k}", 0) or 0) for b in bills), 2) for k in ("cgst", "sgst", "igst")}
+    rcm["taxable"] = round(sum(float(b.get("subtotal", 0) or 0) for b in bills if b.get("reverse_charge")), 2)
+    out_tax = round(outward["cgst"] + outward["sgst"] + outward["igst"] + export_igst, 2)
     itc = round(inward["cgst"] + inward["sgst"] + inward["igst"], 2)
     gstr3b = {
         "outward": outward, "export_value": round(sum(float(i.get("total", 0)) for i in export_invs), 2),
         "nongst_value": round(sum(float(i.get("total", 0)) for i in nongst_invs), 2),
+        "export_igst": export_igst,
+        # Purchases where Denplex owes the GST itself: 3.1(d). Paid in cash, then claimed back under
+        # 4(A)(3), so it doesn't change net_payable.
+        "reverse_charge": rcm, "reverse_charge_tax": round(rcm["cgst"] + rcm["sgst"] + rcm["igst"], 2),
         "inward_itc": inward, "output_tax": out_tax, "input_tax_credit": itc,
         "net_payable": round(out_tax - itc, 2),
     }
     gstr2 = [{
         "bill_no": b.get("code", ""), "date": _date10(b.get("date")), "party": b.get("supplier_name", ""),
-        "gstin": b.get("supplier_gstin", "") or "", "taxable": round(float(b.get("subtotal", 0)), 2),
+        "gstin": b.get("supplier_gstin", "") or "", "reverse_charge": "Y" if b.get("reverse_charge") else "N",
+        "taxable": round(float(b.get("subtotal", 0)), 2),
         "cgst": round(float(b.get("cgst", 0)), 2), "sgst": round(float(b.get("sgst", 0)), 2),
         "igst": round(float(b.get("igst", 0)), 2), "total": round(float(b.get("total", 0)), 2),
     } for b in bills]
@@ -20748,8 +20803,8 @@ async def gst_export_xlsx(date_from: str = "", date_to: str = "", user=Depends(g
                 ws.cell(r, c, v)
         return ws
     g1 = data["gstr1"]
-    sheet("GSTR-1 B2B", ["Invoice No", "Date", "Party", "GSTIN", "Place of Supply", "Type", "Taxable", "CGST", "SGST", "IGST", "Total"],
-          [[r["invoice_no"], r["date"], r["party"], r["gstin"], r["place_of_supply"], r["type"], r["taxable"], r["cgst"], r["sgst"], r["igst"], r["total"]] for r in g1["b2b"]])
+    sheet("GSTR-1 B2B", ["Invoice No", "Date", "Party", "GSTIN", "Place of Supply", "Reverse Charge", "Type", "Taxable", "CGST", "SGST", "IGST", "Total"],
+          [[r["invoice_no"], r["date"], r["party"], r["gstin"], r["place_of_supply"], r["reverse_charge"], r["type"], r["taxable"], r["cgst"], r["sgst"], r["igst"], r["total"]] for r in g1["b2b"]])
     sheet("GSTR-1 B2C", ["Rate%", "Place of Supply", "Invoices", "Taxable", "CGST", "SGST", "IGST", "Total"],
           [[r["rate"], r["place_of_supply"], r["count"], r["taxable"], r["cgst"], r["sgst"], r["igst"], r["total"]] for r in g1["b2c"]])
     sheet("HSN Summary", ["HSN/SAC", "Rate%", "Qty", "Taxable", "CGST", "SGST", "IGST"],
@@ -20757,14 +20812,16 @@ async def gst_export_xlsx(date_from: str = "", date_to: str = "", user=Depends(g
     b = data["gstr3b"]
     sheet("GSTR-3B", ["Section", "Taxable", "CGST", "SGST", "IGST"],
           [["Outward taxable (3.1a)", b["outward"]["taxable"], b["outward"]["cgst"], b["outward"]["sgst"], b["outward"]["igst"]],
-           ["Zero-rated/Export (3.1b)", b["export_value"], 0, 0, 0],
+           ["Zero-rated/Export (3.1b)", b["export_value"], 0, 0, b["export_igst"]],
+           ["Inward, reverse charge (3.1d)", b["reverse_charge"]["taxable"], b["reverse_charge"]["cgst"], b["reverse_charge"]["sgst"], b["reverse_charge"]["igst"]],
            ["Nil/Non-GST (3.1e)", b["nongst_value"], 0, 0, 0],
            ["Inward ITC (4a)", b["inward_itc"]["taxable"], b["inward_itc"]["cgst"], b["inward_itc"]["sgst"], b["inward_itc"]["igst"]],
            ["Output Tax", "", "", "", b["output_tax"]],
            ["Input Tax Credit", "", "", "", b["input_tax_credit"]],
+           ["Reverse charge tax (pay in cash, then claim)", "", "", "", b["reverse_charge_tax"]],
            ["NET PAYABLE", "", "", "", b["net_payable"]]])
-    sheet("GSTR-2 Purchases", ["Bill No", "Date", "Party", "GSTIN", "Taxable", "CGST", "SGST", "IGST", "Total"],
-          [[r["bill_no"], r["date"], r["party"], r["gstin"], r["taxable"], r["cgst"], r["sgst"], r["igst"], r["total"]] for r in data["gstr2"]])
+    sheet("GSTR-2 Purchases", ["Bill No", "Date", "Party", "GSTIN", "Reverse Charge", "Taxable", "CGST", "SGST", "IGST", "Total"],
+          [[r["bill_no"], r["date"], r["party"], r["gstin"], r["reverse_charge"], r["taxable"], r["cgst"], r["sgst"], r["igst"], r["total"]] for r in data["gstr2"]])
     buf = io.BytesIO(); wb.save(buf); buf.seek(0)
     return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                              headers={"Content-Disposition": f'attachment; filename="GST_Report_{frm}_to_{to}.xlsx"'})
@@ -21009,7 +21066,7 @@ async def convert_proforma(pid: str, user=Depends(require_roles("admin", "accoun
     inv_data["status"] = "draft"
     inv = Invoice(**inv_data).model_dump()
     inv["code"] = await gen_code("INV", "invoice")
-    inv.update(compute_invoice_totals(inv["lines"], inv.get("is_interstate", False)))
+    _gst.apply_totals(inv, compute_invoice_totals)
     await db.invoices.insert_one(inv)
     await db.proforma_invoices.update_one({"id": pid}, {"$set": {"status": "converted", "converted_invoice_id": inv["id"]}})
     await write_audit(user.get("name", ""), "proforma_converted", "proforma_invoice", pid, {"invoice_id": inv["id"]})
@@ -21021,10 +21078,8 @@ async def proforma_pdf(pid: str, user=Depends(get_current_user)):
     if not pf: raise HTTPException(404, "Not found")
     company = await get_setting("integrations")
     tpl = await _tpl_for("proforma")
-    party_extra = {}
-    if pf.get("customer_id"):
-        c = await db.customers.find_one({"id": pf["customer_id"]}, {"_id": 0}) or {}
-        party_extra = {"address": c.get("address",""), "phone": c.get("phone",""), "gstin": c.get("gstin",""), "state": c.get("state","")}
+    c = (await db.customers.find_one({"id": pf["customer_id"]}, {"_id": 0}) if pf.get("customer_id") else None) or {}
+    party_extra, _g_meta = _with_gst("proforma", pf, c, company)
     doc_meta = {
         "due_date": pf.get("valid_until", ""),
         "place_of_supply": pf.get("place_of_supply", ""),
@@ -21033,7 +21088,7 @@ async def proforma_pdf(pid: str, user=Depends(get_current_user)):
         "purchaser_name": pf.get("purchaser_name", ""),
         "purchaser_phone": pf.get("purchaser_phone", ""),
         "payment_mode": pf.get("payment_mode", ""),
-        "is_interstate": bool(pf.get("is_interstate")),
+        **_g_meta,
     }
     pdf = _build_doc_pdf("Proforma Invoice", pf.get("code", ""), "To", pf.get("customer_name", ""), str(pf.get("date", ""))[:10],
                          pf.get("lines", []),
@@ -21047,17 +21102,25 @@ async def proforma_pdf(pid: str, user=Depends(get_current_user)):
                     headers={"Content-Disposition": f'inline; filename="{pf.get("code","proforma")}.pdf"'})
 
 # ---------------- Sale Return / Purchase Return (Phase B.2) ----------------
+async def _return_interstate(orig: Dict[str, Any], party_coll, party_id, gstin) -> bool:
+    """IGST or CGST+SGST on a return: the original document's, or by the two states without one."""
+    if orig:
+        return bool(orig.get("is_interstate"))
+    party = await party_coll.find_one({"id": party_id}, {"_id": 0}) if party_id else {}
+    return _gst.interstate({}, party, await get_setting("integrations"), gstin or "")
+
 @api.post("/sale-returns")
 async def create_sale_return(r: SaleReturn, user=Depends(require_roles("admin", "manager", "accountant", "ca", "trial"))):
     doc = r.model_dump()
     doc["code"] = doc.get("code") or await gen_code("SR", "sale_return")
     subtotal = sum(float(l.get("qty", 0) or 0) * float(l.get("rate", 0) or 0) for l in doc["lines"])
+    orig = (await db.invoices.find_one({"id": doc["original_invoice_id"]}, {"_id": 0}) if doc.get("original_invoice_id") else None) or {}
+    if orig.get("reverse_charge"):
+        for l in doc["lines"]:
+            l["gst_rate"] = 0            # that invoice charged no tax, so there is none to give back
     gst_total = sum(float(l.get("qty", 0) or 0) * float(l.get("rate", 0) or 0) * float(l.get("gst_rate", 0) or 0) / 100 for l in doc["lines"])
     doc["subtotal"] = subtotal; doc["total"] = subtotal + gst_total
-    is_interstate = False
-    if doc.get("original_invoice_id"):
-        orig = await db.invoices.find_one({"id": doc["original_invoice_id"]}, {"_id": 0}) or {}
-        is_interstate = bool(orig.get("is_interstate"))
+    is_interstate = await _return_interstate(orig, db.customers, doc.get("customer_id"), doc.get("customer_gstin"))
     if is_interstate:
         doc["igst"] = gst_total; doc["cgst"] = 0; doc["sgst"] = 0
     else:
@@ -21072,8 +21135,13 @@ async def create_sale_return(r: SaleReturn, user=Depends(require_roles("admin", 
         "code": await gen_code("CN", "credit_note"),
         "customer_id": doc.get("customer_id"),
         "customer_name": doc.get("customer_name"),
+        "customer_gstin": doc.get("customer_gstin") or "",
+        "place_of_supply": orig.get("place_of_supply") or "", "is_interstate": is_interstate,
+        "original_invoice_code": orig.get("code") or doc.get("original_invoice_code") or "",
+        "original_invoice_date": str(orig.get("date") or "")[:10],
+        "subtotal": doc["subtotal"], "gst_total": round(gst_total, 2),
         "date": doc.get("date"),
-        "lines": [{"description": l.get("description"), "qty": l.get("qty"), "rate": l.get("rate"), "gst_rate": l.get("gst_rate")} for l in doc["lines"]],
+        "lines": [{k: l.get(k) for k in ("description", "item_code", "hsn", "qty", "unit", "rate", "gst_rate")} for l in doc["lines"]],
         "total": doc["total"],
         "cgst": doc.get("cgst"), "sgst": doc.get("sgst"), "igst": doc.get("igst"),
         "notes": f"Auto-generated from Sale Return {doc['code']}",
@@ -21103,10 +21171,16 @@ async def del_sale_return(rid: str, user=Depends(require_roles("admin", "manager
 async def create_purchase_return(r: PurchaseReturn, user=Depends(require_roles("admin", "manager", "accountant", "ca", "trial"))):
     doc = r.model_dump()
     doc["code"] = doc.get("code") or await gen_code("PR", "purchase_return")
+    orig = (await db.vendor_bills.find_one({"id": doc["original_bill_id"]}, {"_id": 0}) if doc.get("original_bill_id") else None) or {}
+    if orig.get("reverse_charge"):
+        for l in doc["lines"]:
+            l["gst_rate"] = 0            # the supplier charged no tax on that bill
     subtotal = sum(float(l.get("qty", 0) or 0) * float(l.get("rate", 0) or 0) for l in doc["lines"])
     gst_total = sum(float(l.get("qty", 0) or 0) * float(l.get("rate", 0) or 0) * float(l.get("gst_rate", 0) or 0) / 100 for l in doc["lines"])
     doc["subtotal"] = subtotal; doc["total"] = subtotal + gst_total
-    doc["cgst"] = gst_total / 2; doc["sgst"] = gst_total / 2; doc["igst"] = 0
+    is_interstate = await _return_interstate(orig, db.suppliers, doc.get("supplier_id"), doc.get("supplier_gstin"))
+    doc["cgst"] = doc["sgst"] = 0 if is_interstate else gst_total / 2
+    doc["igst"] = gst_total if is_interstate else 0
     if doc.get("reduce_inventory"):
         for line in doc["lines"]:
             code = (line.get("item_code") or "").strip()
@@ -21118,7 +21192,7 @@ async def create_purchase_return(r: PurchaseReturn, user=Depends(require_roles("
         "supplier_id": doc.get("supplier_id"),
         "supplier_name": doc.get("supplier_name"),
         "date": doc.get("date"),
-        "lines": [{"description": l.get("description"), "qty": l.get("qty"), "rate": l.get("rate"), "gst_rate": l.get("gst_rate")} for l in doc["lines"]],
+        "lines": [{k: l.get(k) for k in ("description", "item_code", "hsn", "qty", "unit", "rate", "gst_rate")} for l in doc["lines"]],
         "total": doc["total"],
         "notes": f"Auto-generated from Purchase Return {doc['code']}",
         "source_doc_id": doc["id"], "source_doc_type": "purchase_return",

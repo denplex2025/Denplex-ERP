@@ -5,8 +5,9 @@ import { PageHeader, Card, Th, fmtDate, inr } from "@/components/erp/Primitives"
 import StatusBadge from "@/components/erp/StatusBadge";
 import { ListBar, ListFoot, SortTh, useListTools } from "@/components/erp/ListTools";
 import { Button } from "@/components/ui/button";
-import { Eye, FileDown, Tag } from "lucide-react";
+import { Copy, Eye, FileDown, Tag } from "lucide-react";
 import { toast } from "sonner";
+import { downloadCopies } from "@/lib/docCopies";
 import PdfFrame from "@/components/erp/PdfFrame";
 
 const TYPE_CFG = {
@@ -101,6 +102,7 @@ function DocTypeList({ kind, cfg }) {
                       <td className="px-4 py-2 text-right whitespace-nowrap erp-actions">
                         <Button size="icon" variant="ghost" className="h-7 w-7" onClick={()=>preview_pdf(r)} title="Preview"><Eye className="h-4 w-4 text-slate-700" /></Button>
                         <Button size="icon" variant="ghost" className="h-7 w-7" onClick={()=>download_pdf(r)} title="Download"><FileDown className="h-4 w-4 text-slate-700" /></Button>
+                        {kind.includes("challan") && <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => downloadCopies(cfg.endpoint, r).catch(() => toast.error("PDF failed"))} title="3 copies: receiver, transporter, us"><Copy className="h-4 w-4 text-slate-700" /></Button>}
                       </td>
                     </tr>
                   ))}

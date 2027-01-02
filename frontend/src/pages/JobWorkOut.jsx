@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { PageHeader, Card, Th, Td, Empty, inr, fmtDate } from "@/components/erp/Primitives";
 import { Plus, Trash2, Eye, FileText, Hammer, PackageCheck } from "lucide-react";
 import { toast } from "sonner";
+import { downloadCopies } from "@/lib/docCopies";
 import { todayISO } from "@/lib/dates";
 
 /**
@@ -255,10 +256,10 @@ export default function JobWorkOut() {
                       <button onClick={() => setViewRow(r)} title="View" className="p-1 text-slate-400 hover:text-slate-700">
                         <Eye className="h-4 w-4" />
                       </button>
-                      <a href={`${api.defaults.baseURL}/job-work-out/${r.id}/pdf`} target="_blank" rel="noreferrer"
-                         title="Print challan" className="inline-block p-1 text-slate-400 hover:text-slate-700">
+                      <button onClick={() => downloadCopies("/job-work-out", r).catch(() => toast.error("PDF failed"))}
+                         title="Challan, 3 copies: job worker, transporter, us" className="p-1 text-slate-400 hover:text-slate-700">
                         <FileText className="h-4 w-4" />
-                      </a>
+                      </button>
                       <button onClick={() => openEdit(r)} title="Edit / record return"
                               className="px-1.5 text-xs font-medium text-red-700 hover:underline">
                         Edit
@@ -399,7 +400,7 @@ export default function JobWorkOut() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-[11px] uppercase tracking-wider text-slate-500">
-                  <Th>Item / description *</Th><Th>Process</Th>
+                  <Th>Item / description *</Th><Th>HSN</Th><Th>Process</Th>
                   <Th className="text-right">Sent *</Th><Th>Unit</Th>
                   <Th className="text-right">Rate ₹</Th><Th className="text-right">Material ₹</Th>
                   <Th className="text-right">Returned</Th><Th className="text-right">Rejected</Th>
@@ -411,6 +412,7 @@ export default function JobWorkOut() {
                   <tr key={i} className="border-t border-slate-100">
                     <Td><Input value={l.description} onChange={(e) => setLine(i, "description", e.target.value)}
                                className="h-8 min-w-[200px]" placeholder="SS304 ring 310 OD" /></Td>
+                    <Td><Input value={l.hsn || ""} onChange={(e) => setLine(i, "hsn", e.target.value)} className="h-8 w-24" /></Td>
                     <Td><Input list="jwo-processes" value={l.process} onChange={(e) => setLine(i, "process", e.target.value)}
                                className="h-8 w-32" placeholder={f.process || "—"} /></Td>
                     <Td><Input type="number" step="any" value={l.qty_sent} onChange={(e) => setLine(i, "qty_sent", e.target.value)}
