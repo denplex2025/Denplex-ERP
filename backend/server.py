@@ -280,6 +280,7 @@ async def audit_writes_mw(request: Request, call_next):
                 and path.startswith("/api/")
                 and not path.startswith("/api/auth/")
                 and not path.startswith("/api/audit")
+                and not path.startswith("/api/portal/")   # public lookups change nothing
                 and response.status_code < 400):
             auth = request.headers.get("authorization", "")
             user_name = "anonymous"
@@ -376,6 +377,7 @@ MODULE_PATHS = [
     ("/api/sale-returns", "sales"),
     ("/api/payments-in", "sales"),
     ("/api/email-docs", "sales"),
+    ("/api/po-tracker", "sales"),
     ("/api/tenders", "sales"),
     # accounts
     ("/api/accounting", "accounts"),
@@ -636,6 +638,9 @@ RATE_LIMITS = {
     "login_email":     (15, 900),    # FAILED logins per account — looser than the IP bucket
                                      # so locking someone out on purpose costs more effort
     "portal_track":    (30, 300),    # public, unauthenticated — stops code enumeration
+    "po_status":       (30, 300),    # public PO tracker: every lookup from one connection
+    "po_status_miss":  (8,  900),    # ...and the wrong ones, which is what guessing looks like
+    "po_status_po":    (10, 3600),   # wrong second details against one PO, from anywhere
 }
 
 
@@ -3151,7 +3156,7 @@ RESET_GROUPS = {
     "inventory":  {"label": "Inventory items & stock movements",
                    "cols": ["items", "movements", "material_state_movements"]},
     "sales":      {"label": "Sales (Quotations, Sale Orders, Invoices, Proforma, Sale Returns, Payments-In, Credit Notes, Delivery Challans)",
-                   "cols": ["quotations", "sale_orders", "invoices", "proforma_invoices", "sale_returns", "payments_in", "credit_notes", "delivery_challans"]},
+                   "cols": ["quotations", "sale_orders", "invoices", "proforma_invoices", "sale_returns", "payments_in", "credit_notes", "delivery_challans", "po_tracking"]},
     "purchase":   {"label": "Purchase (POs, Vendor Bills, Purchase Returns, Payments-Out, Expenses, Debit Notes)",
                    "cols": ["purchase_orders", "vendor_bills", "purchase_returns", "payments_out", "expenses", "debit_notes"]},
     "production": {"label": "Production (Work Orders, Operations, Job Cards, BOMs, Part Master, QC, NCR, CAPA, Job-Work-Out)",
@@ -9053,7 +9058,9 @@ async def portal_track(request: Request, ref: str = Query(..., min_length=2)):
     payload closes most of the exposure in the meantime."""
     await enforce_rate_limit("portal_track", _client_ip(request))
     ref_u = ref.strip()
-    wo = await db.work_orders.find_one({"$or": [{"code": ref_u}, {"po_ref": ref_u}]}, {"_id": 0})
+    # By our own code only. A PO number is checked at /portal/po-status, which answers with the
+    # status and dates and not with the product, job cards and QC this returns.
+    wo = await db.work_orders.find_one({"code": ref_u}, {"_id": 0})
     if not wo:
         raise HTTPException(404, "Reference not found")
     jcs = await db.job_cards.find({"work_order_id": wo["id"]}, {"_id": 0}).to_list(200)
@@ -15550,6 +15557,222 @@ async def _pd_startup():
         await db.people_jobs.create_index("id", unique=True)
     except Exception as e:
         logging.warning("people index: %s", type(e).__name__)
+
+
+# ================ PO tracker: what a customer sees on the website (Jan 2027) ================
+# The Order Management page on denplex.co asks for a PO number and shows where the order stands.
+# The rules are in po_tracking.py; this part gathers what the ERP holds on each PO. POs come from
+# POs & Payments from Email (linked ones) and from sale orders with a customer PO number. Sales >
+# PO Tracker shows the same answer to staff, who can set the real stage and date there.
+import po_tracking as _pt  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+
+_PT_SETTINGS = "po_tracker"
+_PT_ROLES = ("admin", "manager", "sales", "production", "accountant")
+_PT_MAX_AGE_DAYS = 365
+
+
+def _pt_today():
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+
+
+async def _pt_cfg() -> Dict[str, Any]:
+    c = await get_setting(_PT_SETTINGS)
+    return {"enabled": c.get("enabled", True), "second_detail": c.get("second_detail") or "none",
+            "customer_kinds": c.get("customer_kinds") or {}}
+
+
+async def _pt_orders(cfg: Dict[str, Any], key: str = "") -> List[Dict[str, Any]]:
+    """Every PO of the last year with what the ERP knows about it, or only those numbered `key`."""
+    today = _pt_today()
+    docs, sos, custs = await asyncio.gather(
+        db.email_docs.find({"kind": "customer_po", "status": "linked", "po.po_number": {"$nin": ["", None]}},
+                           {"_id": 0, "id": 1, "po": 1, "customer_id": 1, "customer_name": 1, "received_at": 1}).to_list(20000),
+        db.sale_orders.find({"po_number": {"$nin": ["", None]}, "status": {"$ne": "draft"}},
+                            {"_id": 0, "code": 1, "po_number": 1, "customer_id": 1, "customer_name": 1, "date": 1, "status": 1,
+                             "delivery_date": 1, "lines": 1, "subtotal": 1, "total": 1}).to_list(20000),
+        db.customers.find({}, {"_id": 0, "id": 1, "name": 1, "gstin": 1, "phone": 1}).to_list(20000))
+    by_id = {c["id"]: c for c in custs}
+    same_gstin: Dict[str, str] = {}
+
+    def who(cid: str, name: str) -> str:
+        # One company can have two records; the same name or GSTIN is the same company.
+        c = by_id.get(cid) or {}
+        k, g = _md.name_key(c.get("name") or name or "") or cid, (c.get("gstin") or "").strip().upper()
+        return same_gstin.setdefault(g, k) if g else k
+
+    orders: Dict[tuple, Dict[str, Any]] = {}
+
+    def slot(number: str, cid: str, name: str) -> Optional[Dict[str, Any]]:
+        k = _pt.po_key(number)
+        if not k or (key and k != key):
+            return None
+        o = orders.setdefault((who(cid, name), k), {
+            "po_key": k, "po_number": str(number).strip(), "customer_id": cid, "ids": set(), "phones": [], "values": [],
+            "customer_name": (by_id.get(cid) or {}).get("name") or name or "", "ordered": None, "lines": [], "subtotal": 0,
+            "delivery_date": "", "cancelled": False, "sale_order_code": "", "from_email": False, "read_at": ""})
+        o["ids"].add(cid)
+        return o
+
+    def earliest(o: Dict[str, Any], d) -> None:
+        if d and (o["ordered"] is None or d < o["ordered"]):
+            o["ordered"] = d
+
+    for d in docs:
+        po = d.get("po") or {}
+        o = slot(po.get("po_number", ""), d.get("customer_id", ""), d.get("customer_name", ""))
+        if not o:
+            continue
+        o["from_email"] = True
+        earliest(o, _pt.to_date(po.get("po_date")) or _pt.to_date(d.get("received_at")))
+        o["values"] += [po.get("total"), po.get("subtotal")]
+        if str(d.get("received_at") or "") >= o["read_at"]:      # the newest revision is the order
+            o.update({"read_at": str(d.get("received_at") or ""), "lines": po.get("lines") or [], "subtotal": po.get("subtotal") or 0})
+    for s in sos:
+        o = slot(s.get("po_number", ""), s.get("customer_id", ""), s.get("customer_name", ""))
+        if not o:
+            continue
+        if not o["from_email"]:      # the PO's own date and lines win over what was typed from it
+            earliest(o, _pt.to_date(s.get("date")))
+            o["lines"] = o["lines"] + (s.get("lines") or [])
+            o["subtotal"] += float(s.get("subtotal") or 0)
+        o["values"] += [s.get("total"), s.get("subtotal")]
+        o["sale_order_code"] = s.get("code", "")
+        o["delivery_date"] = max(o["delivery_date"], str(s.get("delivery_date") or "")[:10])
+        o["cancelled"] = s.get("status") == "cancelled"
+
+    rows = [o for o in orders.values() if not o["ordered"] or (today - o["ordered"]).days <= _PT_MAX_AGE_DAYS]
+    if not rows:
+        return []
+    ids = sorted({i for o in rows for i in o["ids"] if i})
+    invs, wos, manual = await asyncio.gather(
+        db.invoices.find({"customer_id": {"$in": ids}, "po_number": {"$nin": ["", None]}},
+                         {"_id": 0, "customer_id": 1, "po_number": 1, "date": 1, "status": 1, "is_raised": 1, "lines": 1, "subtotal": 1}).to_list(50000),
+        db.work_orders.find({"po_ref": {"$nin": ["", None]}},
+                            {"_id": 0, "id": 1, "po_ref": 1, "customer_id": 1, "customer_name": 1, "status": 1}).to_list(20000),
+        db.po_tracking.find({"po_key": {"$in": [o["po_key"] for o in rows]}}, {"_id": 0}).to_list(20000))
+    wanted = {o["po_key"] for o in rows}
+    wos = [w for w in wos if _pt.po_key(w.get("po_ref")) in wanted]
+    if wos:
+        steps: Dict[str, List[str]] = {}
+        for op in await db.wo_operations.find({"work_order_id": {"$in": [w["id"] for w in wos]}},
+                                              {"_id": 0, "work_order_id": 1, "status": 1}).to_list(50000):
+            steps.setdefault(op["work_order_id"], []).append(op.get("status") or "")
+        for w in wos:
+            st = steps.get(w["id"]) or []
+            w["done"] = st.count("done") / len(st) if st else 0
+    by_key: Dict[str, int] = {}
+    for o in rows:
+        by_key[o["po_key"]] = by_key.get(o["po_key"], 0) + 1
+    for o in rows:
+        k, me = o["po_key"], _md.name_key(o["customer_name"])
+        o["invoices"] = [i for i in invs if i["customer_id"] in o["ids"] and _pt.po_key(i.get("po_number")) == k]
+        o["work_orders"] = [w for w in wos if _pt.po_key(w.get("po_ref")) == k
+                            and (w.get("customer_id") in o["ids"] or (me and _md.name_key(w.get("customer_name") or "") == me))]
+        o["manual"] = next((m for m in manual if m["po_key"] == k and m.get("customer_id") in o["ids"]), {})
+        o["kind_default"] = next((cfg["customer_kinds"][i] for i in sorted(o["ids"]) if i in cfg["customer_kinds"]), "")
+        o["phones"] = [by_id[i].get("phone") for i in o["ids"] if i in by_id]
+        o["shared"] = by_key[k] > 1
+        o["track"] = _pt.track(o, today)
+    return rows
+
+
+def _pt_row(o: Dict[str, Any]) -> Dict[str, Any]:
+    m = o["manual"]
+    return {
+        "po_number": o["po_number"], "customer_id": o["customer_id"], "customer_name": o["customer_name"],
+        "ordered": o["ordered"].isoformat() if o["ordered"] else "", "sale_order_code": o["sale_order_code"],
+        "items": [l.get("description", "") for l in o["lines"]][:20], "shared": o["shared"], "hidden": bool(m.get("hidden")),
+        "manual": {k: m.get(k) for k in ("kind", "stage", "percent", "expected_date", "updated_at", "updated_by")},
+        **o["track"],
+    }
+
+
+@api.post("/portal/po-status")
+async def portal_po_status(request: Request, po_number: str = Form(""), detail: str = Form("")):
+    """Where a PO stands, for the website. No login, so the answer holds the status and dates only.
+
+    An unknown PO, a hidden one, one number used by two customers and a wrong second detail all get
+    the same {"found": false}. Form-encoded on purpose: a browser sends that without a pre-flight, so
+    the website needs no entry in CORS_ORIGINS. Any origin may read it, as anyone may call it."""
+    headers = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+    ip, key = _client_ip(request), _pt.po_key(po_number[:60])
+    try:
+        await enforce_rate_limit("po_status", ip)
+        await enforce_rate_limit("po_status_miss", ip, increment=False)
+        await enforce_rate_limit("po_status_po", key, increment=False)
+    except HTTPException as e:
+        return JSONResponse({"found": False, "wait": True}, status_code=e.status_code, headers=headers)
+    cfg = await _pt_cfg()
+    if not cfg["enabled"]:
+        return JSONResponse({"found": False, "off": True}, headers=headers)
+    second = cfg["second_detail"]
+    if second != "none" and not detail.strip():
+        return JSONResponse({"found": False, "need": second}, headers=headers)   # asked whether or not the PO exists
+    rows = [o for o in (await _pt_orders(cfg, key) if len(key) >= 3 else []) if not o["manual"].get("hidden")]
+    rows = [o for o in rows if _pt.second_detail_ok(second, detail[:80], o)]
+    if len(rows) != 1:
+        await bump_rate_limit("po_status_miss", ip)
+        if second != "none":
+            await bump_rate_limit("po_status_po", key)
+        return JSONResponse({"found": False}, headers=headers)
+    return JSONResponse(_pt.public_view(rows[0]["po_number"], rows[0]["track"]), headers=headers)
+
+
+@api.get("/po-tracker")
+async def list_po_tracker(user=Depends(require_roles(*_PT_ROLES))):
+    cfg = await _pt_cfg()
+    rows = [_pt_row(o) for o in await _pt_orders(cfg)]
+    rows.sort(key=lambda r: r["ordered"], reverse=True)
+    return {"rows": rows, "settings": {"enabled": cfg["enabled"], "second_detail": cfg["second_detail"]},
+            "kinds": [{"key": k, "label": v["label"], "days": v["days"][1]} for k, v in _pt.KINDS.items()],
+            "stages": [{"key": k, "label": v["label"], "percent": v["percent"]} for k, v in _pt.STAGES.items()]}
+
+
+class PoTrackIn(BaseModel):
+    """What a person sets on one PO. A blank stage, kind or date goes back to automatic."""
+    model_config = ConfigDict(extra="ignore")
+    po_number: str
+    customer_id: str
+    kind: Literal["", "material", "machining", "fixture"] = ""
+    kind_for_customer: bool = False      # use this kind for all of this customer's POs
+    stage: Literal["", "received", "material", "production", "qc", "ready", "part_dispatched",
+                   "dispatched", "delivered", "on_hold", "cancelled"] = ""
+    percent: Optional[int] = Field(default=None, ge=0, le=100)
+    expected_date: str = ""
+    hidden: bool = False
+
+
+@api.put("/po-tracker")
+async def save_po_track(t: PoTrackIn, user=Depends(require_roles(*_PT_ROLES))):
+    if t.expected_date and not _pt.to_date(t.expected_date):
+        raise HTTPException(400, "That date can't be read.")
+    key = _pt.po_key(t.po_number)
+    row = next((o for o in await _pt_orders(await _pt_cfg(), key) if t.customer_id in o["ids"]), None) if key else None
+    if not row:
+        raise HTTPException(404, "This PO is no longer in the ERP. Reload the page.")
+    cid = row["manual"].get("customer_id") or t.customer_id
+    data = {"po_number": row["po_number"], "kind": "" if t.kind_for_customer else t.kind, "stage": t.stage,
+            "percent": t.percent if t.stage else None, "expected_date": t.expected_date[:10], "hidden": t.hidden,
+            "updated_at": now_iso(), "updated_by": user["name"]}
+    await db.po_tracking.update_one({"po_key": key, "customer_id": cid},
+                                    {"$set": data, "$setOnInsert": {"id": new_id(), "created_at": now_iso()}}, upsert=True)
+    if t.kind_for_customer and t.kind:
+        await db.settings.update_one({"_id": _PT_SETTINGS}, {"$set": {f"customer_kinds.{t.customer_id}": t.kind}}, upsert=True)
+    row = next(o for o in await _pt_orders(await _pt_cfg(), key) if t.customer_id in o["ids"])
+    return _pt_row(row)
+
+
+class PoTrackerSettingsIn(BaseModel):
+    enabled: bool = True
+    second_detail: Literal["none", "company", "phone", "value"] = "none"
+
+
+@api.put("/po-tracker/settings")
+async def save_po_tracker_settings(b: PoTrackerSettingsIn, user=Depends(require_roles("admin"))):
+    await db.settings.update_one({"_id": _PT_SETTINGS}, {"$set": b.model_dump()}, upsert=True)
+    return b.model_dump()
+# ================ End PO tracker ================
 
 
 # ================ Email Accounts (Gmail App Password — SMTP + IMAP) ================
@@ -22091,6 +22314,7 @@ _INDEX_PLAN = {
     "quotations":        [["id"], ["code"], ["customer_id"], ["date"], ["drive_file_id"], ["source"]],
     "purchase_orders":   [["id"], ["code"], ["supplier_id"], ["date"]],
     "sale_orders":       [["id"], ["code"], ["date"]],
+    "po_tracking":       [["po_key"]],
     "delivery_challans": [["id"], ["code"], ["date"]],
     "proforma_invoices": [["id"], ["code"], ["date"]],
     "work_orders":       [["id"], ["code"], ["status"]],

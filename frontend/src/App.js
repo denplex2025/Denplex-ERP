@@ -29,6 +29,7 @@ const PurchaseOrders = lazy(() => import("@/pages/PurchaseOrders"));
 const Invoices = lazy(() => import("@/pages/Invoices"));
 const Leads = lazy(() => import("@/pages/Leads"));
 const EmailDocs = lazy(() => import("@/pages/EmailDocs"));
+const POTracker = lazy(() => import("@/pages/POTracker"));
 const Tenders = lazy(() => import("@/pages/Tenders"));
 const People = lazy(() => import("@/pages/People"));
 const Customers = lazy(() => import("@/pages/Customers"));
@@ -176,6 +177,7 @@ function App() {
               <Route path="docs/:kind" element={page(DocList)} />
               <Route path="leads" element={page(Leads)} />
               <Route path="email-docs" element={page(EmailDocs)} />
+              <Route path="po-tracker" element={page(POTracker)} />
               <Route path="tenders" element={page(Tenders)} />
               <Route path="people" element={page(People)} />
               <Route path="customers" element={page(Customers)} />

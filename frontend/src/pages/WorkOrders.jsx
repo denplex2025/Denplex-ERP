@@ -29,6 +29,7 @@ const emptyForm = {
   customer_name: "",
   part_name: "",
   part_number: "",
+  po_ref: "",
   qty: 1,
   due_date: "",
   priority: "medium",
@@ -86,6 +87,7 @@ export default function WorkOrders() {
       customer_name: wo.customer_name || wo.customer || "",
       part_name: wo.product || wo.part_name || wo.item_name || "",
       part_number: wo.part_number || "",
+      po_ref: wo.po_ref || "",
       qty: wo.qty || wo.quantity || 1,
       due_date: wo.due_date || "",
       priority: wo.priority || "medium",
@@ -112,6 +114,7 @@ export default function WorkOrders() {
         customer: form.customer_name.trim(),
         part_name: form.part_name.trim(),
         part_number: form.part_number.trim(),
+        po_ref: form.po_ref.trim(),
         item_name: form.part_name.trim(),
         qty: parseInt(form.qty, 10) || 1,
         quantity: parseInt(form.qty, 10) || 1,
@@ -296,6 +299,16 @@ export default function WorkOrders() {
                   value={form.part_number}
                   onChange={(e) => change("part_number", e.target.value)}
                   placeholder="e.g. DEN-001"
+                />
+              </div>
+
+              <div>
+                <Label htmlFor="po_ref">Customer PO Number</Label>
+                <Input
+                  id="po_ref"
+                  value={form.po_ref}
+                  onChange={(e) => change("po_ref", e.target.value)}
+                  placeholder="Moves the PO on in PO Tracker"
                 />
               </div>
 

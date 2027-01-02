@@ -41,11 +41,11 @@ export default function Portal() {
       <div className="max-w-3xl mx-auto px-6 py-16">
         <div className="text-xs font-semibold uppercase tracking-[0.2em] text-red-600">Customer Portal</div>
         <h1 className="font-display text-4xl lg:text-5xl font-bold tracking-tight mt-2 text-slate-900">Track your order.</h1>
-        <p className="text-slate-600 mt-3">Enter your PO number or our work order reference (e.g. WO-26-0001) to view progress, job cards, and QC results.</p>
+        <p className="text-slate-600 mt-3">Enter our work order reference (e.g. WO-26-0001) to view progress, job cards, and QC results.</p>
 
         <form onSubmit={search} className="mt-10 flex gap-2" data-testid="portal-search-form">
           <Input
-            placeholder="WO-26-0001 or your PO number"
+            placeholder="WO-26-0001"
             value={ref}
             onChange={(e) => setRef(e.target.value)}
             className="h-12 rounded-sm border-slate-300 focus-visible:ring-red-600 text-base"
