@@ -227,6 +227,13 @@ def track(order: Dict[str, Any], today: date) -> Dict[str, Any]:
     }
 
 
+def no_news(t: Dict[str, Any]) -> bool:
+    """Past its usual time, and nothing in the ERP says what became of it. For a PO found by reading
+    older mail that most likely means it was delivered long ago, so the website leaves it out until
+    somebody sets its stage or its invoices cover it."""
+    return bool(t["late"]) and t["source"] in ("estimate", "invoice")
+
+
 def public_view(po_number: str, t: Dict[str, Any]) -> Dict[str, Any]:
     """The only fields that ever leave for the website."""
     return {

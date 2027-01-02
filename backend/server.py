@@ -13647,6 +13647,7 @@ _MD_KEY = "mail_docs"
 _MD_FIRST_LOOKBACK = timedelta(days=30)
 _MD_OVERLAP = timedelta(days=2)
 _MD_MAX_FETCH = 200
+_MD_BACKFILL_MAX = 3000
 _MD_FREE_MAIL = {"gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "outlook.com", "hotmail.com",
                  "rediffmail.com", "live.com", "icloud.com"}
 
@@ -13727,12 +13728,8 @@ def _md_wanted_header(frm: str, subject: str, read_pos: bool, read_payments: boo
     return False
 
 
-def _md_fetch_sync(host: str, port: int, login: str, password: str, since: datetime, seen: set,
-                   read_pos: bool, read_payments: bool) -> List[bytes]:
-    """Read-only: the folder is opened read-only and every fetch uses BODY.PEEK, so nothing is
-    marked as read, moved or labelled. Headers first, then full mails only for the few that can
-    be a PO or a payment."""
-    out: List[bytes] = []
+def _md_open_sync(host: str, port: int, login: str, password: str) -> imaplib.IMAP4_SSL:
+    """Signed in with the mail folder open read-only."""
     m = imaplib.IMAP4_SSL(host, int(port), timeout=60)
     try:
         m.login(login, password)
@@ -13740,45 +13737,84 @@ def _md_fetch_sync(host: str, port: int, login: str, password: str, since: datet
         typ, _ = m.select(f'"{folder}"' if " " in folder and not folder.startswith('"') else folder, readonly=True)
         if typ != "OK":
             m.select("INBOX", readonly=True)
-        typ, data = m.search(None, "SINCE", _md.imap_since(since))
-        if typ != "OK" or not data or not data[0]:
-            return out
-        ids = data[0].split()
-        wanted: List[bytes] = []
-        for i in range(0, len(ids), 300):
-            chunk = b",".join(ids[i:i + 300])
-            typ, rows = m.fetch(chunk, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE)])")
-            if typ != "OK":
+    except Exception:
+        _md_close_sync(m)
+        raise
+    return m
+
+
+def _md_close_sync(m: imaplib.IMAP4_SSL) -> None:
+    try:
+        m.logout()
+    except Exception:
+        pass
+
+
+def _md_po_pdf_ids_sync(m: imaplib.IMAP4_SSL, since: datetime) -> set:
+    """Mails whose subject doesn't say PO but that carry one. Gmail searches inside PDFs, so it is
+    asked for mails with a PDF and the words "purchase order". Other servers: none."""
+    if "X-GM-EXT-1" not in (m.capabilities or ()):
+        return set()
+    q = f'has:attachment filename:pdf {{\\"purchase order\\" filename:po filename:purchase}} after:{since:%Y/%m/%d}'
+    try:
+        typ, data = m.search(None, "X-GM-RAW", f'"{q}"')
+    except imaplib.IMAP4.error:
+        return set()
+    return set(data[0].split()) if typ == "OK" and data and data[0] else set()
+
+
+def _md_find_sync(m: imaplib.IMAP4_SSL, login: str, since: datetime, seen: set,
+                  read_pos: bool, read_payments: bool) -> List[bytes]:
+    """Numbers of the mails worth reading in full, oldest first, from their headers."""
+    typ, data = m.search(None, "SINCE", _md.imap_since(since))
+    if typ != "OK" or not data or not data[0]:
+        return []
+    ids = data[0].split()
+    with_po_pdf = _md_po_pdf_ids_sync(m, since) if read_pos else set()
+    wanted: List[bytes] = []
+    for i in range(0, len(ids), 300):
+        chunk = b",".join(ids[i:i + 300])
+        typ, rows = m.fetch(chunk, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE)])")
+        if typ != "OK":
+            continue
+        for part in rows or []:
+            if not (isinstance(part, tuple) and len(part) >= 2):
                 continue
-            for part in rows or []:
-                if not (isinstance(part, tuple) and len(part) >= 2):
-                    continue
-                num = part[0].split()[0]
-                hdr = {k.decode().lower(): v for k, v in
-                       ((mm.group(1), mm.group(2)) for mm in _MD_HDR.finditer(part[1] or b""))}
-                mid = _md.decode_str(hdr.get("message-id", b"").decode("utf-8", "replace")).strip().strip("<>")
-                if mid and mid in seen:
-                    continue
-                frm = _md.decode_str(hdr.get("from", b"").decode("utf-8", "replace"))
-                subj = _md.decode_str(re.sub(rb"\r?\n[ \t]+", b" ", hdr.get("subject", b"")).decode("utf-8", "replace"))
-                if parseaddr(frm)[1].lower() == login.lower():
-                    continue
-                if _md_wanted_header(frm, subj, read_pos, read_payments):
-                    wanted.append(num)
-        for num in wanted[-_MD_MAX_FETCH:]:
-            typ, msg_data = m.fetch(num, "(BODY.PEEK[])")
-            if typ != "OK" or not msg_data:
+            num = part[0].split()[0]
+            hdr = {k.decode().lower(): v for k, v in
+                   ((mm.group(1), mm.group(2)) for mm in _MD_HDR.finditer(part[1] or b""))}
+            mid = _md.decode_str(hdr.get("message-id", b"").decode("utf-8", "replace")).strip().strip("<>")
+            if mid and mid in seen:
                 continue
-            for part in msg_data:
-                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
-                    out.append(bytes(part[1]))
-                    break
+            frm = _md.decode_str(hdr.get("from", b"").decode("utf-8", "replace"))
+            subj = _md.decode_str(re.sub(rb"\r?\n[ \t]+", b" ", hdr.get("subject", b"")).decode("utf-8", "replace"))
+            addr = parseaddr(frm)[1].lower()
+            if addr == login.lower():
+                continue
+            if _md_wanted_header(frm, subj, read_pos, read_payments) or (num in with_po_pdf and not _md.is_bank_sender(addr)):
+                wanted.append(num)
+    return wanted
+
+
+def _md_get_sync(m: imaplib.IMAP4_SSL, num: bytes) -> Optional[bytes]:
+    typ, msg_data = m.fetch(num, "(BODY.PEEK[])")
+    for part in (msg_data or []) if typ == "OK" else []:
+        if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+            return bytes(part[1])
+    return None
+
+
+def _md_fetch_sync(host: str, port: int, login: str, password: str, since: datetime, seen: set,
+                   read_pos: bool, read_payments: bool) -> List[bytes]:
+    """Read-only: the folder is opened read-only and every fetch uses BODY.PEEK, so nothing is
+    marked as read, moved or labelled. Headers first, then full mails only for the few that can
+    be a PO or a payment."""
+    m = _md_open_sync(host, port, login, password)
+    try:
+        wanted = _md_find_sync(m, login, since, seen, read_pos, read_payments)
+        return [raw for raw in (_md_get_sync(m, num) for num in wanted[-_MD_MAX_FETCH:]) if raw]
     finally:
-        try:
-            m.logout()
-        except Exception:
-            pass
-    return out
+        _md_close_sync(m)
 
 
 async def _md_customers() -> List[Dict[str, Any]]:
@@ -13966,10 +14002,39 @@ async def _md_merge_payment(new: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-async def _md_handle(found: Dict[str, Any], cfg: Dict[str, Any], mailbox: str, act: bool) -> Optional[str]:
+def _md_po_read(po: Dict[str, Any]) -> bool:
+    return bool(po.get("lines") or po.get("total"))
+
+
+async def _md_same_po(prev: Dict[str, Any], po: Dict[str, Any], size: int) -> bool:
+    """Is this the PO we already hold, or a revision of it? By its figures, or by the PDF's size
+    when one of the two couldn't be read."""
+    pp = prev.get("po") or {}
+    if _md_po_read(pp) and _md_po_read(po):
+        return (pp.get("total") == po.get("total")
+                and [(i.get("qty"), i.get("rate")) for i in pp.get("lines") or []]
+                == [(i.get("qty"), i.get("rate")) for i in po.get("lines") or []])
+    f = await db.email_doc_files.find_one({"id": prev.get("file_id") or "-"}, {"_id": 0, "size": 1})
+    return ((f or {}).get("size") or 0) == size
+
+
+async def _md_handle(found: Dict[str, Any], cfg: Dict[str, Any], mailbox: str, act: bool,
+                     backfill: bool = False) -> Optional[str]:
     """Store one parsed mail and, where allowed, act on it. Returns the new row's status or None."""
     kind = found["kind"]
-    if await db.email_docs.find_one({"message_ids": found["message_id"]}, {"_id": 1}):
+    number = (found.get("po") or {}).get("po_number") or ""
+    # One mail can carry several POs, so a mail on file is only done with for the PO it was filed as.
+    dup: Dict[str, Any] = {"message_ids": found["message_id"]}
+    if number:
+        dup["po.po_number"] = {"$in": [number, "", None]}
+    held = await db.email_docs.find_one(dup, {"_id": 0, "id": 1, "kind": 1, "po": 1, "customer_id": 1})
+    if held:
+        if kind == "customer_po" and held["kind"] == kind and _md_po_read(found["po"]) and (
+                not _md_po_read(held.get("po") or {}) or len(found["po"]["lines"]) > len((held.get("po") or {}).get("lines") or [])):
+            # Read again with better rules than last time: fill in what was missing.
+            await db.email_docs.update_one({"id": held["id"]}, {"$set": {
+                "po": found["po"], "readable": bool(found.get("readable")), "updated_at": now_iso()}})
+            return "reread"
         return None
     now = now_iso()
     custs = await _md_customers()
@@ -14020,32 +14085,37 @@ async def _md_handle(found: Dict[str, Any], cfg: Dict[str, Any], mailbox: str, a
         return doc["status"]
 
     po = found["po"]
-    fid = await _md_store_file(found.get("pdf_name", ""), found.get("pdf_bytes") or b"")
     cust, how = await _md_match_po_customer(po, found.get("from_email", ""), custs)
     doc = {"id": new_id(), "kind": "customer_po", "status": "linked" if cust else "needs_review", **base,
            "mailbox": mailbox, "message_ids": [found["message_id"]], "po": po, "readable": bool(found.get("readable")),
-           "file_id": fid, "pdf_name": found.get("pdf_name", ""),
+           "file_id": "", "pdf_name": found.get("pdf_name", ""),
            "customer_id": cust["id"] if cust else "", "customer_name": cust.get("name", "") if cust else "",
            "match_reason": how, "done_by": "automatic" if cust else "", "found_on_first_read": not act,
-           "created_at": now, "updated_at": now}
+           "created_at": now, "updated_at": now, **({"backfilled": True} if backfill else {})}
+    newer: List[str] = []
     if cust and po.get("po_number"):
         doc.update(await _md_po_on_file(cust["id"], po["po_number"]))
     if po.get("po_number"):
         # A revised PO (rate or quantity changed after we asked) comes as a second mail: say so.
-        prev = await db.email_docs.find_one({"kind": "customer_po", "po.po_number": po["po_number"],
-                                             "customer_id": doc["customer_id"] or {"$exists": True}},
-                                            {"_id": 0, "id": 1, "po": 1}, sort=[("received_at", -1)])
-        if prev:
-            pp = prev.get("po") or {}
-            same = (pp.get("total") == po.get("total")
-                    and [(i.get("qty"), i.get("rate")) for i in pp.get("lines") or []]
-                    == [(i.get("qty"), i.get("rate")) for i in po.get("lines") or []])
-            if same:
+        before = await db.email_docs.find({"kind": "customer_po", "po.po_number": po["po_number"],
+                                           "customer_id": doc["customer_id"] or {"$exists": True}},
+                                          {"_id": 0, "id": 1, "po": 1, "file_id": 1, "received_at": 1, "revision_of": 1}
+                                          ).sort("received_at", -1).to_list(20)
+        for prev in before:
+            if await _md_same_po(prev, po, len(found.get("pdf_bytes") or b"")):
                 # The same PO reached a second of our mailboxes (sent to both, or forwarded): one row.
                 await db.email_docs.update_one({"id": prev["id"]}, {"$addToSet": {"message_ids": found["message_id"]}})
                 return None
-            doc["revision_of"] = prev["id"]
+        at = str(doc.get("received_at") or "")
+        older = [p for p in before if str(p.get("received_at") or "") <= at]
+        if older:
+            doc["revision_of"] = older[0]["id"]
+        # Older mail read later: the PO already on file is the revision.
+        newer = [p["id"] for p in before if str(p.get("received_at") or "") > at and not p.get("revision_of")]
+    doc["file_id"] = await _md_store_file(found.get("pdf_name", ""), found.get("pdf_bytes") or b"")
     await db.email_docs.insert_one(doc)
+    if newer:
+        await db.email_docs.update_many({"id": {"$in": newer}}, {"$set": {"revision_of": doc["id"]}})
     return doc["status"]
 
 
@@ -14076,21 +14146,21 @@ async def _md_run_box(box: Dict[str, Any], cfg: Dict[str, Any], own: Dict[str, A
         found = 0
         for raw in raws:
             try:
-                f = _md.classify(raw, a["email"], own["gstin"], own["names"], want)
+                fs = await asyncio.to_thread(_md.classify_all, raw, a["email"], own["gstin"], own["names"], want)
             except Exception as e:
                 logging.warning("mail_docs parse error: %s", type(e).__name__)
-                f = None
+                fs = []
             mid = None
-            if f:
+            for f in fs:
                 mid = f["message_id"]
                 rec = _ml_parse(f.get("received_at"))
                 act = not first_read and not (connected_at and rec and rec < connected_at)
                 st = await _md_handle(f, cfg, a["email"], act)
-                if st:
+                if st and st != "reread":
                     found += 1
                     result["linked"] += st == "linked"
                     result["payments"] += st == "recorded"
-            else:
+            if not fs:
                 try:
                     mid = _md.message_meta(emaillib.message_from_bytes(raw))["message_id"]
                 except Exception:
@@ -14145,6 +14215,67 @@ async def _md_run(by: str = "auto", gap: Optional[timedelta] = None, only: Optio
         await write_audit(by, "mail_docs_read", "email_docs", None, {k: result.get(k) for k in ("found", "linked", "payments", "ok")})
     result["status"] = _md_public(await _md_cfg())
     return result
+
+
+async def _md_backfill(since: datetime, by: str) -> None:
+    """Read older mail for customer POs, in the background: every connected mailbox from `since` to
+    now. Only POs: money that came in months ago is already in the books. Nothing is acted on beyond
+    linking a PO to its customer, and a PO already on file is not added twice."""
+    st: Dict[str, Any] = {"running": True, "since": since.date().isoformat(), "by": by, "started_at": now_iso(),
+                          "total": 0, "read": 0, "added": 0, "linked": 0, "reread": 0, "error": ""}
+
+    async def save() -> None:
+        st["beat"] = now_iso()
+        await db.settings.update_one({"_id": _MD_KEY}, {"$set": {"backfill": dict(st)}})
+
+    await save()
+    cfg, own, errors = await _md_cfg(), await _md_own(), []
+    for box in _md_boxes(cfg):
+        a = await db.email_accounts.find_one({"id": box["id"]})
+        if not a:
+            continue
+        pw, m = _dec(a.get("encrypted_password", "")), None
+        try:
+            m = await asyncio.to_thread(_md_open_sync, a["imap_host"], a["imap_port"], a["email"], pw)
+            nums = (await asyncio.to_thread(_md_find_sync, m, a["email"], since, set(), True, False))[-_MD_BACKFILL_MAX:]
+            st["total"] += len(nums)
+            for i, num in enumerate(nums):
+                if i % 10 == 0:
+                    await save()
+                raw = await asyncio.to_thread(_md_get_sync, m, num)
+                st["read"] += 1
+                if not raw:
+                    continue
+                try:
+                    fs = await asyncio.to_thread(_md.classify_all, raw, a["email"], own["gstin"], own["names"], ("po",), True)
+                except Exception as e:
+                    logging.warning("mail_docs parse error: %s", type(e).__name__)
+                    continue
+                for f in fs:
+                    s = await _md_handle(f, cfg, a["email"], False, backfill=True)
+                    st["reread"] += s == "reread"
+                    st["added"] += s in ("linked", "needs_review")
+                    st["linked"] += s == "linked"
+        except imaplib.IMAP4.error:
+            errors.append(f"Couldn't read {a['email']} to the end. Check its app password in Settings, Email Accounts, and read again.")
+        except Exception as e:
+            errors.append(_ml.redact(f"Couldn't read {a['email']} to the end: {type(e).__name__}. Read again to carry on.", [pw]))
+        finally:
+            if m is not None:
+                await asyncio.to_thread(_md_close_sync, m)
+    st.update({"running": False, "finished_at": now_iso(), "error": " ".join(errors)})
+    await save()
+    await write_audit(by, "mail_docs_backfill", "email_docs", None, {k: st[k] for k in ("since", "read", "added", "linked", "reread")})
+
+
+def _md_backfill_state(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    st = c.get("backfill")
+    if not st:
+        return None
+    beat = _ml_parse(st.get("beat"))
+    if st.get("running") and (not beat or _ml_now() - beat > timedelta(minutes=10)):
+        return {**st, "running": False, "error": "It stopped before the end. Read again to carry on."}   # the server restarted
+    return st
 
 
 async def _md_loop():
@@ -14264,10 +14395,36 @@ async def list_email_docs(kind: str = Query("all"), status: str = Query("all"), 
     counts: Dict[str, int] = {}
     async for r in db.email_docs.aggregate([{"$match": {"status": "needs_review"}}, {"$group": {"_id": "$kind", "n": {"$sum": 1}}}]):
         counts[r["_id"]] = r["n"]
-    cfg = _md_public(await _md_cfg())
-    return {"rows": rows, "open": counts,
+    raw_cfg = await _md_cfg()
+    cfg = _md_public(raw_cfg)
+    return {"rows": rows, "open": counts, "backfill": _md_backfill_state(raw_cfg),
             "status": {k: cfg[k] for k in ("connected", "account_email", "enabled", "last_ok_at", "last_error",
                                             "next_check_at", "auto_record_payments")}}
+
+
+class MailBackfillIn(BaseModel):
+    since: str      # YYYY-MM-DD
+
+
+_md_backfill_task: Optional[asyncio.Task] = None
+
+
+@api.post("/email-docs/backfill")
+async def backfill_email_docs(body: MailBackfillIn, user=Depends(require_roles("admin", "manager"))):
+    global _md_backfill_task
+    try:
+        since = datetime.fromisoformat(body.since[:10]).replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise HTTPException(400, "Pick the date to read from.")
+    if not _ml_now() - timedelta(days=800) < since < _ml_now():
+        raise HTTPException(400, "Pick a date in the last two years.")
+    c = await _md_cfg()
+    if not _md_boxes(c):
+        raise HTTPException(400, "Pick the mailboxes in Settings first.")
+    if (_md_backfill_state(c) or {}).get("running") or (_md_backfill_task and not _md_backfill_task.done()):
+        raise HTTPException(409, "Older mail is being read already.")
+    _md_backfill_task = asyncio.create_task(_md_backfill(since, user["name"]))
+    return {"ok": True}
 
 
 @api.post("/email-docs/check")
@@ -15587,7 +15744,8 @@ async def _pt_orders(cfg: Dict[str, Any], key: str = "") -> List[Dict[str, Any]]
     today = _pt_today()
     docs, sos, custs = await asyncio.gather(
         db.email_docs.find({"kind": "customer_po", "status": "linked", "po.po_number": {"$nin": ["", None]}},
-                           {"_id": 0, "id": 1, "po": 1, "customer_id": 1, "customer_name": 1, "received_at": 1}).to_list(20000),
+                           {"_id": 0, "id": 1, "po": 1, "customer_id": 1, "customer_name": 1, "received_at": 1,
+                            "backfilled": 1}).to_list(20000),
         db.sale_orders.find({"po_number": {"$nin": ["", None]}, "status": {"$ne": "draft"}},
                             {"_id": 0, "code": 1, "po_number": 1, "customer_id": 1, "customer_name": 1, "date": 1, "status": 1,
                              "delivery_date": 1, "lines": 1, "subtotal": 1, "total": 1}).to_list(20000),
@@ -15610,7 +15768,7 @@ async def _pt_orders(cfg: Dict[str, Any], key: str = "") -> List[Dict[str, Any]]
         o = orders.setdefault((who(cid, name), k), {
             "po_key": k, "po_number": str(number).strip(), "customer_id": cid, "ids": set(), "phones": [], "values": [],
             "customer_name": (by_id.get(cid) or {}).get("name") or name or "", "ordered": None, "lines": [], "subtotal": 0,
-            "delivery_date": "", "cancelled": False, "sale_order_code": "", "from_email": False, "read_at": ""})
+            "delivery_date": "", "cancelled": False, "sale_order_code": "", "from_email": False, "read_at": "", "backfilled": False})
         o["ids"].add(cid)
         return o
 
@@ -15623,6 +15781,7 @@ async def _pt_orders(cfg: Dict[str, Any], key: str = "") -> List[Dict[str, Any]]
         o = slot(po.get("po_number", ""), d.get("customer_id", ""), d.get("customer_name", ""))
         if not o:
             continue
+        o["backfilled"] = bool(d.get("backfilled")) and (o["backfilled"] or not o["from_email"])
         o["from_email"] = True
         earliest(o, _pt.to_date(po.get("po_date")) or _pt.to_date(d.get("received_at")))
         o["values"] += [po.get("total"), po.get("subtotal")]
@@ -15674,6 +15833,7 @@ async def _pt_orders(cfg: Dict[str, Any], key: str = "") -> List[Dict[str, Any]]
         o["phones"] = [by_id[i].get("phone") for i in o["ids"] if i in by_id]
         o["shared"] = by_key[k] > 1
         o["track"] = _pt.track(o, today)
+        o["off_site"] = o["backfilled"] and _pt.no_news(o["track"])
     return rows
 
 
@@ -15682,7 +15842,7 @@ def _pt_row(o: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "po_number": o["po_number"], "customer_id": o["customer_id"], "customer_name": o["customer_name"],
         "ordered": o["ordered"].isoformat() if o["ordered"] else "", "sale_order_code": o["sale_order_code"],
-        "items": [l.get("description", "") for l in o["lines"]][:20], "shared": o["shared"], "hidden": bool(m.get("hidden")),
+        "items": [l.get("description", "") for l in o["lines"]][:20], "shared": o["shared"], "hidden": bool(m.get("hidden")), "off_site": o["off_site"],
         "manual": {k: m.get(k) for k in ("kind", "stage", "percent", "expected_date", "updated_at", "updated_by")},
         **o["track"],
     }
@@ -15692,7 +15852,7 @@ def _pt_row(o: Dict[str, Any]) -> Dict[str, Any]:
 async def portal_po_status(request: Request, po_number: str = Form(""), detail: str = Form("")):
     """Where a PO stands, for the website. No login, so the answer holds the status and dates only.
 
-    An unknown PO, a hidden one, one number used by two customers and a wrong second detail all get
+    An unknown PO, a hidden one, an old one nobody has given a status, one number used by two customers and a wrong second detail all get
     the same {"found": false}. Form-encoded on purpose: a browser sends that without a pre-flight, so
     the website needs no entry in CORS_ORIGINS. Any origin may read it, as anyone may call it."""
     headers = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
@@ -15709,7 +15869,7 @@ async def portal_po_status(request: Request, po_number: str = Form(""), detail: 
     second = cfg["second_detail"]
     if second != "none" and not detail.strip():
         return JSONResponse({"found": False, "need": second}, headers=headers)   # asked whether or not the PO exists
-    rows = [o for o in (await _pt_orders(cfg, key) if len(key) >= 3 else []) if not o["manual"].get("hidden")]
+    rows = [o for o in (await _pt_orders(cfg, key) if len(key) >= 3 else []) if not o["manual"].get("hidden") and not o["off_site"]]
     rows = [o for o in rows if _pt.second_detail_ok(second, detail[:80], o)]
     if len(rows) != 1:
         await bump_rate_limit("po_status_miss", ip)
@@ -16416,7 +16576,8 @@ async def notification_counts(user=Depends(get_current_user)):
             if rows:
                 item["latest"] = rows[0].get("company") or rows[0].get("name") or ""
         elif sec == "email_docs":
-            rows = await db.email_docs.find({"created_at": {"$gt": since}, "status": {"$nin": ["ignored", "already_in_erp"]}},
+            rows = await db.email_docs.find({"created_at": {"$gt": since}, "status": {"$nin": ["ignored", "already_in_erp"]},
+                                             "backfilled": {"$ne": True}},
                                             {"_id": 0, "kind": 1, "customer_name": 1, "from_name": 1}) \
                 .sort("created_at", -1).to_list(200)
             for r in rows:

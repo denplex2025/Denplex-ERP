@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import api from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 import { PageHeader, Card, Th, Td, Empty, fmtDate, inr } from "@/components/erp/Primitives";
 import { Button } from "@/components/ui/button";
@@ -309,7 +310,42 @@ function UnreadNote({ onAdded }) {
   return <div className="mb-3 -mt-1"><UnreadMailboxes accounts={accounts} selected={cfg.account_ids || []} onAdd={add} busy={busy} what="POs and payments" testid="ed-unread" /></div>;
 }
 
+// Reads mail from before the mailboxes were connected, for POs only. It runs in the background on
+// the server, so leaving the page doesn't stop it.
+function OlderMail({ state, onChange }) {
+  const fyStart = () => { const d = new Date(); return `${d.getMonth() < 3 ? d.getFullYear() - 1 : d.getFullYear()}-04-01`; };
+  const [since, setSince] = useState(fyStart);
+  const [busy, setBusy] = useState(false);
+  const running = !!state?.running;
+  useEffect(() => {
+    if (!running) return undefined;
+    const t = setInterval(onChange, 8000);
+    return () => clearInterval(t);
+  }, [running]); // eslint-disable-line react-hooks/exhaustive-deps
+  const start = async () => {
+    setBusy(true);
+    try { await api.post("/email-docs/backfill", { since }); setTimeout(onChange, 1500); }
+    catch (e) { toast.error(e?.response?.data?.detail || "Could not start"); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-slate-600" data-testid="ed-older">
+      <span>Read older mail for POs from</span>
+      <Input type="date" value={since} onChange={(e) => setSince(e.target.value)} className="rounded-sm h-8 w-36 text-xs" aria-label="Read from" data-testid="ed-older-since" />
+      <Button size="sm" variant="outline" className="rounded-sm h-8" disabled={busy || running || !since} onClick={start} data-testid="ed-older-start">{running ? "Reading…" : "Read"}</Button>
+      {state ? (
+        <span className="text-xs text-slate-500" data-testid="ed-older-state">
+          {running ? `${state.read} of ${state.total} mails read, ${state.added} POs added so far.`
+            : `Last read from ${fmtDate(state.since)}: ${state.added} ${state.added === 1 ? "PO" : "POs"} added from ${state.read} mails.`}
+          {state.error ? <span className="text-red-700"> {state.error}</span> : null}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 export default function EmailDocs() {
+  const { user } = useAuth();
   const [kind, setKind] = useState("customer_po");
   const [show, setShow] = useState("all");
   const [custFilter, setCustFilter] = useState("");
@@ -371,6 +407,7 @@ export default function EmailDocs() {
         </p>
       ) : null}
       {st?.connected ? <UnreadNote onAdded={load} /> : null}
+      {st?.connected && kind === "customer_po" && ["admin", "manager"].includes(user?.role) ? <OlderMail state={data.backfill} onChange={load} /> : null}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex gap-1">{tab("customer_po", "Purchase orders")}{tab("payment", "Payments received")}</div>
         <div className="flex gap-2">

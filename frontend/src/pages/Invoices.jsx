@@ -23,11 +23,12 @@ import { useEmailDialog } from "@/components/erp/EmailDialog";
 import PdfFrame from "@/components/erp/PdfFrame";
 
 const GODOWNS = ["All", "Vatva", "Santej"];
-const DEFAULT_COL_WIDTHS = { date: 112, code: 112, party: null, amount: 108, balance: 108, dueDate: 108, status: 110 };
+const DEFAULT_COL_WIDTHS = { date: 112, code: 112, party: null, po: 130, amount: 108, balance: 108, dueDate: 108, status: 110 };
 const ACTIONS_WIDTH = 250; // seven 28 px buttons, the 4 px between them, and the cell padding
 const EMPTY_FILTERS = {
   code: { category: "contains", value: "" },
   party: { category: "contains", value: "" },
+  po: { category: "contains", value: "" },
   date: { category: "equal", value: "" },
   amount: { category: "equal", value: "" },
   balance: { category: "equal", value: "" },
@@ -53,13 +54,14 @@ export default function Invoices() {
   const [dateTo, setDateTo] = useState(currentFYRange().to);
   const [godown, setGodown] = useState("All");
   const [search, setSearch] = useState("");
+  const [noPo, setNoPo] = useState(false);   // only invoices without a customer PO number
   // A record opened from the top search can be from any year.
-  useUrlSearch(({ q }) => { setSearch(q); setFilters(EMPTY_FILTERS); setFy(ALL_DATA); setDateFrom(""); setDateTo(""); });
+  useUrlSearch(({ q }) => { setSearch(q); setNoPo(false); setFilters(EMPTY_FILTERS); setFy(ALL_DATA); setDateFrom(""); setDateTo(""); });
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewRow, setPreviewRow] = useState(null);
-  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices:4", DEFAULT_COL_WIDTHS);
+  const [colWidths, startResize] = useColumnWidths("colw:sales-invoices:5", DEFAULT_COL_WIDTHS);
 
   const load = async () => {
     setLoading(true);
@@ -97,21 +99,25 @@ export default function Invoices() {
 
   const statusOptions = useMemo(() => [...new Set(baseFiltered.map((i) => i.status))], [baseFiltered]);
   const q = search.trim().toLowerCase();
+  const hasPo = (i) => !!(i.po_number || "").trim();
+  const withoutPo = baseFiltered.filter((i) => !hasPo(i)).length;
 
   const rows = useMemo(() => baseFiltered.filter((inv) => {
-    if (q && !((inv.code || "").toLowerCase().includes(q) || (inv.customer_name || "").toLowerCase().includes(q))) return false;
+    if (q && !((inv.code || "").toLowerCase().includes(q) || (inv.customer_name || "").toLowerCase().includes(q) || (inv.po_number || "").toLowerCase().includes(q))) return false;
+    if (noPo && hasPo(inv)) return false;
     if (filters.statuses.length && !filters.statuses.includes(inv.status)) return false;
     if (!matchesText(inv.code, filters.code)) return false;
     if (!matchesText(inv.customer_name, filters.party)) return false;
+    if (!matchesText(inv.po_number || "", filters.po)) return false;
     if (!matchesDate(inv.date, filters.date)) return false;
     if (!matchesDate(inv.due_date, filters.dueDate)) return false;
     if (!matchesNum(inv.total, filters.amount)) return false;
     const bal = (Number(inv.total) || 0) - (settled[inv.id] || 0);
     if (!matchesNum(bal, filters.balance)) return false;
     return true;
-  }), [baseFiltered, q, filters, settled]);
+  }), [baseFiltered, q, filters, settled, noPo]);
 
-  const hasActiveFilters = filters.statuses.length > 0 || !!filters.code.value || !!filters.party.value
+  const hasActiveFilters = filters.statuses.length > 0 || !!filters.code.value || !!filters.party.value || !!filters.po.value
     || !!filters.date.value || !!filters.dueDate.value || filters.amount.value !== "" || filters.balance.value !== "";
 
   // Matches on customer_id, falling back to an exact name match. Vyapar-imported invoices carried
@@ -211,6 +217,12 @@ export default function Invoices() {
           {hasActiveFilters && (
             <button onClick={() => setFilters(EMPTY_FILTERS)} className="text-xs text-red-600 hover:underline">Clear column filters</button>
           )}
+          {withoutPo || noPo ? (
+            <button onClick={() => setNoPo((v) => !v)} aria-pressed={noPo} data-testid="inv-no-po"
+              className={`h-8 px-2.5 text-xs rounded-sm font-medium border ${noPo ? "bg-red-600 text-white border-red-600" : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"}`}>
+              No PO number ({withoutPo})
+            </button>
+          ) : null}
           <Button size="sm" variant="outline" className="rounded-sm h-8" onClick={exportExcel}><FileSpreadsheet className="h-3.5 w-3.5 mr-1" /> Excel</Button>
           <Button size="sm" variant="outline" className="rounded-sm h-8" onClick={() => window.print()}><Printer className="h-3.5 w-3.5 mr-1" /> Print</Button>
         </div>
@@ -247,6 +259,12 @@ export default function Invoices() {
                       onApply={(v) => setFilters((f) => ({ ...f, party: v }))} onClear={() => setFilters((f) => ({ ...f, party: { category: "contains", value: "" } }))} close={close} />
                   )} />
                 </div><ColResizeHandle onMouseDown={startResize("party")} /></Th>
+                <Th className="relative"><div className="flex items-center gap-1">PO No
+                  <ColumnFilterPopover active={!!filters.po.value} renderContent={(close) => (
+                    <CategoryFilterContent categoryOptions={TEXT_CATEGORIES} inputType="text" valueLabel="PO No" committed={filters.po}
+                      onApply={(v) => setFilters((f) => ({ ...f, po: v }))} onClear={() => setFilters((f) => ({ ...f, po: { category: "contains", value: "" } }))} close={close} />
+                  )} />
+                </div><ColResizeHandle onMouseDown={startResize("po")} /></Th>
                 <Th className="relative text-right"><div className="flex items-center justify-end gap-1">Amount
                   <ColumnFilterPopover active={filters.amount.value !== ""} renderContent={(close) => (
                     <CategoryFilterContent categoryOptions={NUM_CATEGORIES} inputType="number" valueLabel="Amount" committed={filters.amount}
@@ -281,6 +299,7 @@ export default function Invoices() {
                       <Td className="truncate">{fmtDate(row.date)}</Td>
                       <Td className="font-mono-tech text-xs truncate">{row.code}</Td>
                       <Td className="truncate"><span title={row.customer_name}>{row.customer_name}</span></Td>
+                      <Td className="text-xs truncate"><span title={row.po_number || ""}>{row.po_number || "—"}</span></Td>
                       <Td className="text-right font-mono-tech">{inr(row.total)}</Td>
                       <Td className="text-right font-mono-tech">{bal > 0.5 ? inr(bal) : "—"}</Td>
                       <Td className="truncate">{fmtDate(row.due_date)}</Td>

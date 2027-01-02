@@ -43,14 +43,20 @@ MAX_PDF_BYTES = 6 * 1024 * 1024
 _GSTIN = re.compile(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b")
 _NUM = r"\d[\d,]*(?:\.\d+)?"
 _DATE_DMY = re.compile(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\b")
-_DATE_DMONY = re.compile(r"\b(\d{1,2})[\s-]([A-Za-z]{3,9})[\s,-]+(\d{4})\b")
+_DATE_DMONY = re.compile(r"\b(\d{1,2})[\s-]([A-Za-z]{3,9})[\s,-]+(\d{4}|\d{2})\b")
 _MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 
 # A PO subject: "po---4000015853", "PO#4000014602", "Purchase order no 4500220247", "Po copy",
-# "Find Po", "P.O. 123". Replies ("Re:", "RE:", "Fwd:") count too: a revised PO comes back that way.
-_SUBJ_PO = re.compile(r"(?:\bp\.?\s?o\b|purchase\s*order)", re.I)
-_PDF_NAME_PO = re.compile(r"(?:\bp\.?\s?o\b|purchase|order|\d{6,})", re.I)
+# "Find Po", "P.O. 123", "PO_59901_Denplex". Replies ("Re:", "RE:", "Fwd:") count too: a revised PO
+# comes back that way. Not \b: an underscore counts as a letter there, and "PO_59901" was missed.
+_PO_WORD = r"(?<![A-Za-z0-9])p\.?\s?o(?![A-Za-z0-9])"
+_SUBJ_PO = re.compile(r"(?:" + _PO_WORD + r"|purchase\s*order)", re.I)
+_PDF_NAME_PO = re.compile(r"(?:" + _PO_WORD + r"|purchase|order|\d{6,})", re.I)
+# What the top of a real purchase order says, and what the top of other papers that quote a PO says.
+_PO_TITLE = re.compile(r"purchase\s+order", re.I)
+_NOT_PO_TITLE = re.compile(r"tax\s+invoice|pro\s*-?\s*forma|quotation|challan|acknowledge?ment|payment\s+advice|"
+                           r"debit\s+note|credit\s+note|goods\s+receipt", re.I)
 
 BANK_DOMAINS = (
     "indusind.com", "hdfcbank.bank.in", "hdfcbank.net", "hdfcbank.com", "icicibank.com",
@@ -189,7 +195,8 @@ def to_iso_date(s: str) -> str:
     if m:
         mo = _MONTHS.get(m.group(2)[:3].lower())
         if mo:
-            return f"{int(m.group(3)):04d}-{mo:02d}-{int(m.group(1)):02d}"
+            y = int(m.group(3))
+            return f"{y + 2000 if y < 100 else y:04d}-{mo:02d}-{int(m.group(1)):02d}"
     return ""
 
 
@@ -284,6 +291,11 @@ def _po_number(text: str) -> str:
         r"P\.?\s?O\.?\s*(?:No|Number|#)\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9/\-]{3,30})",
         r"Purchase\s+Order\s+(?:No|Number)\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9/\-]{3,30})",
         r"Order\s+(?:No|Number)\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9/\-]{3,30})",
+        # "Document number: IN10 - 6000399001", "Standard Purchase Order59901, 0", and the Tally
+        # layout, where "Voucher No. Dated" sits above "ACME PVT LTD 2699-P116 6-Jul-26".
+        r"Purchase\s+Order\s*\n\s*Document\s+number\s*:\s*(?:[A-Z0-9]{2,6}\s+-\s+)?(\d{6,})",
+        r"Purchase\s+Order\s*[:#]?\s*(\d{5,})\b",
+        r"Voucher\s+No\.?\s+Dated\s*\n[^\n]*?\s([A-Z0-9][A-Z0-9/\-]*\d[A-Z0-9/\-]*)\s+\d{1,2}-[A-Za-z]{3}-\d{2,4}",
     )
     for p in pats:
         m = re.search(p, text, re.I)
@@ -292,8 +304,18 @@ def _po_number(text: str) -> str:
     return ""
 
 
+def number_in_name(name: str) -> str:
+    """The PO number in a subject or file name: 'po---4000015853', 'PO_908_R1.pdf'. '' if none."""
+    m = re.search(_PO_WORD + r"[\s_#:.\-]*(?:no\.?|number)?[\s_#:.\-]*([A-Z]{0,3}\d{2,}(?:[/-][A-Z0-9]+)*)", name or "", re.I) or \
+        re.search(r"(\d{6,})", name or "")
+    return m.group(1) if m else ""
+
+
 def _po_date(text: str) -> str:
-    for p in (r"P\.?\s?O\.?\s*Date\s*[:\-]?\s*([0-9A-Za-z./\- ]{6,12})",
+    for p in (r"P\.?\s?O\.?\s*(?:Issue\s+)?Date\s*[:\-]?\s*([0-9A-Za-z./\- ]{6,12})",
+              r"P\.?\s?O\.?\s*No\.?\s*:\s*\S+\s+DT\s*:\s*([0-9A-Za-z./\-]{6,12})",
+              r"Date\s+of\s+Issue\s*:\s*([0-9A-Za-z./\- ]{6,12})",
+              r"Voucher\s+No\.?\s+Dated\s*\n[^\n]*?\s(\d{1,2}-[A-Za-z]{3}-\d{2,4})",
               r"Order\s+Date\s*[:\-]?\s*([0-9A-Za-z./\- ]{6,12})",
               r"P\.?\s?O\.?\s*No\.?\s*[:\-]?\s*\S+\s+Date\s*[:\-]?\s*([0-9A-Za-z./\- ]{6,12})",
               r"\bDate\s*[:\-]\s*([0-9A-Za-z./\- ]{6,12})"):
@@ -305,9 +327,23 @@ def _po_date(text: str) -> str:
     return ""
 
 
+# "43.700,00": one European buyer writes the comma for the decimals.
+_EURO = r"\d{1,3}(?:\.\d{3})*,\d{2}"
+
+
+def _euro(s: str) -> float:
+    return float(s.replace(".", "").replace(",", "."))
+
+
 def _po_total(text: str) -> Optional[float]:
+    m = re.search(r"Total\s+Order\s+Value\s*:?\s*(" + _EURO + r")(?!\d)", text, re.I)
+    if m:
+        return _euro(m.group(1))
     for p in (r"GRAND\s+TOTAL\s*[:\-]*\s*(" + _NUM + ")",
-              r"Total\s+PO\s+Value\s*[:\-]?\s*(" + _NUM + ")",
+              r"Total\s+(?:PO|Order)\s+Value\s*[:\-]?\s*(?:INR|Rs\.?)?\s*(" + _NUM + ")",
+              r"Total\s+Gross\s+Amount\s*:?\s*(" + _NUM + ")",
+              r"^Total\s+Amount\s*:?\s*(" + _NUM + r")\s*$",
+              r"^Total\s+[\d,.]+\s+[A-Za-z]{2,5}\.?\s+\S{0,3}\s?(" + _NUM + r")\s*$",
               r"(?:Net|Total)\s+(?:Order\s+)?Amount\s*[:\-]?\s*(?:INR|Rs\.?)?\s*(" + _NUM + ")",
               r"(?<!Sub )(?<!Sub)(?<!Item )\bTotal\s*:\s*(" + _NUM + ")"):
         m = re.search(p, text, re.I | re.M)
@@ -321,8 +357,11 @@ def _po_total(text: str) -> Optional[float]:
 def _po_subtotal(text: str) -> Optional[float]:
     for p in (r"Total\s+(?:Basic|Taxable)\s+PO\s+Value\s*(" + _NUM + ")",
               r"Sub\s*Total\s*:?\s*(" + _NUM + ")",
+              r"Sub\s*Total\s+Net\s+Order\s+Value\s*(" + _NUM + ")",
+              r"^Net\s+Amount\s*\(in\s+INR\)\s*(" + _NUM + ")",
+              r"^Total\s+INR\s*(" + _NUM + r")\s*$",
               r"Taxable\s+(?:Value|Amount)\s*:?\s*(" + _NUM + ")"):
-        m = re.search(p, text, re.I)
+        m = re.search(p, text, re.I | re.M)
         if m:
             v = to_float(m.group(1))
             if v:
@@ -353,17 +392,41 @@ def _charge(text: str, label: str) -> float:
 #   "ANGLE MS 50X50X5MM THK 9.000 % CGST"
 _LINE_SAP_A = re.compile(
     r"^(?P<item>\d{1,5})\s+(?P<code>[A-Z0-9][A-Z0-9-]{3,20})\s+(?P<hsn>\d{4,8})\s+(?P<qty>" + _NUM + r")\s+"
-    r"(?P<unit>[A-Za-z]{1,5})\s+(?P<deliv>\d{2}\.\d{2}\.\d{4})\s+(?P<rate>" + _NUM + r")\s+(?P<gross>" + _NUM + r")\s+"
+    r"(?P<unit>[A-Za-z][A-Za-z0-9]{0,4})\s+(?P<deliv>\d{2}\.\d{2}\.\d{4})\s+(?P<rate>" + _NUM + r")\s+(?P<gross>" + _NUM + r")\s+"
     r"(?P<disc>" + _NUM + r")\s+(?P<taxable>" + _NUM + r")\s+(?P<tax>\d{1,2}(?:\.\d+)?)\s*%\s*(?P<kind>SGST|CGST|IGST)",
     re.I)
 # Bectochem-style SAP lines:
 #   "1 BRMG0600XXX99772X1 201.01434.07.01 10.12.2026 EA 1 55,000.00 55,000.00"
 #   "Description : B-RMG0600-99772X1-CHOPPER ASSY HSN Code: 84798200 Item Total: 55,000.00"
 _LINE_SAP_B = re.compile(
-    r"^(?P<item>\d{1,4})\s+(?P<code>[A-Z0-9][A-Z0-9-]{3,30})\s+(?:(?P<project>[\d.]{6,20})\s+)?"
+    r"^(?P<item>\d{1,4})\s+(?P<code>[A-Z0-9][A-Z0-9.-]{3,30})\s+(?:(?P<project>[\d.]{6,20})\s+)?"
     r"(?P<deliv>\d{2}\.\d{2}\.\d{4})\s+(?P<unit>[A-Za-z]{1,5})\s+(?P<qty>" + _NUM + r")\s+"
     r"(?P<rate>" + _NUM + r")\s+(?P<amount>" + _NUM + r")\s*$", re.I)
 _DESC_B = re.compile(r"^Description\s*:\s*(?P<desc>.+?)(?:\s+HSN\s*Code\s*:\s*(?P<hsn>\d{4,8}))?(?:\s+Item\s+Total.*)?$", re.I)
+# Other buyers' item lines. Each is only believed when quantity times rate is the line's own amount,
+# so a line of terms can't pass for an item.
+_DMY = r"\d{1,2}[./-](?:\d{1,2}|[A-Za-z]{3})[./-]\d{2,4}"
+_U = r"[A-Za-z][A-Za-z0-9]{0,4}\.?"
+_LINE_OTHER = [re.compile(p, re.I) for p in (
+    # "1 TOOL_199 Insertion Guiding Tool 2 EA 08/12/26 5,650.00 11,300.00"
+    r"^\d{1,4}\s+(?P<code>\S+)\s+(?P<desc>.+?)\s+(?P<qty>" + _NUM + r")\s+(?P<unit>" + _U + r")\s+(?P<deliv>" + _DMY + r")\s+(?P<rate>" + _NUM + r")\s+(?P<amount>" + _NUM + r")$",
+    # "1 Checking Fixture 19.10.2026 1 LOT 1,10,000.00 CGST@9% 1,10,000.00"
+    r"^\d{1,4}\s+(?P<desc>.+?)\s+(?P<deliv>" + _DMY + r")\s+(?P<qty>" + _NUM + r")\s+(?P<unit>" + _U + r")\s+(?P<rate>" + _NUM + r")\s+[CSI]GST\s*@\s*\d+%\s+(?P<amount>" + _NUM + r")$",
+    # "1 AB0077-a Needed: 10 EA 4800 N 48,000.00", the description one or two lines down
+    r"^\d{1,4}\s+(?P<code>\S+)\s+(?:Needed:\s*)?(?P<qty>" + _NUM + r")\s+(?P<unit>" + _U + r")\s+(?P<rate>" + _NUM + r")\s+[YN]\s+(?P<amount>" + _NUM + r")$",
+    # "10 31.08.2026 6 EA Net Amount 13,000.00 /1 EA 78,000.00", the description on the next line
+    r"^\d{1,4}\s+(?P<deliv>" + _DMY + r")\s+(?P<qty>" + _NUM + r")\s+(?P<unit>" + _U + r")\s+Net\s+Amount\s+(?P<rate>" + _NUM + r")\s*/1\s+" + _U + r"\s+(?P<amount>" + _NUM + r")$",
+    # Tally: "1 INSERT 8487 2 NOS 8,700.00 NOS 17,400.00"
+    r"^\d{1,4}\s+(?P<desc>.+?)\s+(?P<hsn>\d{4,8})\s+(?P<qty>" + _NUM + r")\s+(?P<unit>" + _U + r")\s+(?P<rate>" + _NUM + r")\s+" + _U + r"\s+(?P<amount>" + _NUM + r")$",
+    # "10 369901 Profile Gauge Dr. no. 99-001 2,450.00 4.00 EA 9,800.00 INR"
+    r"^[1-9]\d{1,3}\s+(?P<code>\d{5,8})\s+(?P<desc>.+?)\s+(?P<rate>" + _NUM + r")\s+(?P<qty>" + _NUM + r")\s+(?P<unit>" + _U + r")\s+(?P<amount>" + _NUM + r")\s+INR$",
+    # "1 BASE PLATE 9988 18 Nos. 24.000 700.00 16800.00"
+    r"^\d{1,4}\s+(?P<desc>.+?)(?:\s+(?P<hsn>\d{4,8})\s+\d{1,2})?\s+(?P<unit>" + _U + r")\s+(?P<qty>" + _NUM + r")\s+(?P<rate>" + _NUM + r")\s+(?P<amount>" + _NUM + r")$",
+)]
+# "10 75 mm Thick Block 8.200,00 1,00 AU 8.200,00 INR"; the "010 ..." sub-items below it repeat it.
+_LINE_EURO = re.compile(r"^[1-9]\d{1,3}\s+(?P<desc>.+?)\s+(?P<rate>" + _EURO + r")\s+(?P<qty>" + _EURO + r")\s+(?P<unit>" + _U + r")\s+(?P<amount>" + _EURO + r")\s+INR$")
+# "10099329 FIXTURE - 84663020 30-DEC-26 4 Nos Basic Rate / Unit 22200", the description running on below
+_LINE_BASIC = re.compile(r"^(?P<code>\d{5,12})\s+(?P<desc>.+?)\s+(?P<hsn>\d{4,8})\s+(?P<deliv>" + _DMY + r")\s+(?P<qty>" + _NUM + r")\s+(?P<unit>" + _U + r")\s+Basic\s+Rate\s*/\s*Unit\s+(?P<rate>" + _NUM + r")$", re.I)
 _TRAIL_TAX = re.compile(r"\s+\d{1,2}(?:\.\d+)?\s*%\s*(?:SGST|CGST|IGST)\s*$", re.I)
 
 
@@ -407,8 +470,50 @@ def po_lines(text: str) -> List[Dict[str, Any]]:
                 "gst_rate": po_rate if po_rate is not None else 18.0,
                 "delivery_date": to_iso_date(m.group("deliv")),
             })
-    return out
+    return out or _other_lines(lines, po_rate)
 
+
+def _other_lines(lines: List[str], po_rate: Optional[float]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    gst = po_rate if po_rate is not None else 18.0
+
+    def add(g: Dict[str, Any], desc: str, qty: float, rate: float) -> None:
+        out.append({"description": re.sub(r"\s+", " ", desc).strip(" /-") or g.get("code") or "", "item_code": g.get("code") or "",
+                    "hsn": g.get("hsn") or "", "qty": qty, "unit": _unit(g["unit"]), "rate": rate, "discount_amount": 0.0,
+                    "discount_pct": 0.0, "gst_rate": gst, "delivery_date": to_iso_date(g.get("deliv") or "")})
+
+    seen = set()
+    for i, ln in enumerate(lines):
+        m = _LINE_BASIC.match(ln)
+        if m:
+            desc = m.group("desc")
+            for nxt in lines[i + 1:i + 6]:
+                if re.match(r"[SCI]GST|Note\s+to|Total\s", nxt, re.I):
+                    break
+                desc += " " + nxt
+            add(m.groupdict(), re.sub(r"^MANUFACTURING ITEM\s*-\s*", "", desc, flags=re.I), to_float(m.group("qty")) or 0.0, to_float(m.group("rate")) or 0.0)
+            continue
+        m = _LINE_EURO.match(ln)
+        if m:
+            qty, rate, amount = _euro(m.group("qty")), _euro(m.group("rate")), _euro(m.group("amount"))
+            if abs(qty * rate - amount) <= 1:
+                add(m.groupdict(), m.group("desc"), qty, rate)
+            continue
+        for k, pat in enumerate(_LINE_OTHER):
+            m = pat.match(ln)
+            if not m:
+                continue
+            g = m.groupdict()
+            qty, rate, amount = (to_float(g[x]) or 0.0 for x in ("qty", "rate", "amount"))
+            if not amount or abs(qty * rate - amount) > 1 or ln in seen:
+                continue
+            desc = g.get("desc") or ""
+            if not desc:      # needed-by date first, then the name; or the name straight away
+                desc = next((x for x in lines[i + 1:i + 4] if x and not re.match(r"\d", x)), "")
+            seen.add(ln)      # a PO's second page can repeat its items
+            add(g, desc, qty, rate)
+            break
+    return out
 
 def _buyer_name(text: str, own_names: List[str]) -> str:
     own = [name_key(n) for n in own_names if n]
@@ -417,6 +522,8 @@ def _buyer_name(text: str, own_names: List[str]) -> str:
         m = re.search(r"\b([A-Z][A-Z0-9&.,' -]{2,60}?\b(?:LIMITED|LTD\.?|PVT\.?\s*LTD\.?|PRIVATE LIMITED|LLP|INDUSTRIES|ENTERPRISES?|CORPORATION))\b", s.upper())
         if m:
             cand = m.group(1).strip(" ,.")
+            if re.match(r"(?:OPP|NR|NEAR|SHED|PLOT|SURVEY)\b", cand):
+                continue      # a landmark in our own or the buyer's address
             if not any(k and name_key(cand).startswith(k[:8]) for k in own):
                 return cand.title() if cand.isupper() else cand
     return ""
@@ -449,13 +556,13 @@ def parse_po_text(text: str, own_gstin: str = "", own_names: Optional[List[str]]
         "buyer_name": _buyer_name(text, own_names),
         "ship_to": ship_to,
         "lines": lines,
-        "subtotal": _po_subtotal(text),
+        "subtotal": _po_subtotal(text) or (round(sum(l["qty"] * l["rate"] - l["discount_amount"] for l in lines), 2) or None),
         "total": _po_total(text),
         "gst_rate": _tax_rate(text),
         "freight": freight,
         "packing_forwarding": pf,
         "payment_terms": terms[:160],
-        "is_revision": bool(re.search(r"Rev(?:ision)?\.?\s*No\.?\s*:\s*[1-9]", text, re.I)),
+        "is_revision": bool(re.search(r"Rev(?:ision)?\.?\s*No\.?\s*:\s*[1-9]|PO\s+Amdmnt\s+N\w*\s+[1-9]|PO\s+Version\s+No\s*:\s*[1-9]", text, re.I)),
     }
 
 
@@ -622,64 +729,101 @@ def parse_payment_advice(text: str, own_names: Optional[List[str]] = None) -> Op
 
 # --------------------------------------------------------------------------- one message
 
-def classify(raw: bytes, mailbox: str = "", own_gstin: str = "",
-             own_names: Optional[List[str]] = None, want: Tuple[str, ...] = ("po", "payment")) -> Optional[Dict[str, Any]]:
-    """Read one email. Returns None for mail that is neither, else a dict with
-    kind 'customer_po' or 'payment', the message meta, and what was read."""
+def titled_purchase_order(text: str) -> bool:
+    """Is the paper itself a purchase order, by what its first lines say? A supplier's invoice, a
+    challan or an acknowledgement can quote a PO number and name us without being one."""
+    head = "\n".join((text or "").splitlines()[:14])
+    return bool(_PO_TITLE.search(head)) and not _NOT_PO_TITLE.search(head)
+
+
+def _payment_in(msg: Message, meta: Dict[str, Any], own_names: List[str]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """(is this payment mail, what it says)."""
+    sender, subject = meta["from_email"], meta["subject"]
+    if is_bank_sender(sender) and re.search(r"credit", subject + " " + _body_text(msg)[:3000], re.I):
+        p = parse_bank_credit(_body_text(msg), sender)
+        if p and p.get("amount"):
+            if not p.get("date") and meta["received_at"]:
+                p["date"] = meta["received_at"][:10]
+            return True, {"kind": "payment", **meta, "payment": p}
+    if _SUBJ_ADVICE.search(subject):
+        pdfs = _pdf_parts(msg)
+        for t in [_body_text(msg)] + [pdf_text(b) for _, b in pdfs]:
+            p = parse_payment_advice(t, own_names)
+            if p:
+                if not p.get("date") and meta["received_at"]:
+                    p["date"] = meta["received_at"][:10]
+                out = {"kind": "payment", **meta, "payment": p}
+                if pdfs:
+                    out["pdf_name"], out["pdf_bytes"] = pdfs[0]
+                return True, out
+        return True, None
+    return False, None
+
+
+def classify_all(raw: bytes, mailbox: str = "", own_gstin: str = "", own_names: Optional[List[str]] = None,
+                 want: Tuple[str, ...] = ("po", "payment"), backfill: bool = False) -> List[Dict[str, Any]]:
+    """Read one email: [] for mail that is neither, else a dict per PO (one mail can carry several)
+    or one for the payment, each with kind 'customer_po' or 'payment', the message meta and what was
+    read. With backfill (reading older mail on request) a mail whose PO can't be read is listed only
+    when its PDF is a scan, so months of old "PO" chatter don't land on the list."""
     msg = emaillib.message_from_bytes(raw)
     meta = message_meta(msg)
     own_names = own_names or ["Denplex Engineering"]
-    sender = meta["from_email"]
+    sender, subject = meta["from_email"], meta["subject"]
     if mailbox and sender == mailbox.lower():
-        return None  # our own sent mail
-    subject = meta["subject"]
+        return []  # our own sent mail
 
     if "payment" in want:
-        if is_bank_sender(sender) and re.search(r"credit", subject + " " + _body_text(msg)[:3000], re.I):
-            p = parse_bank_credit(_body_text(msg), sender)
-            if p and p.get("amount"):
-                if not p.get("date") and meta["received_at"]:
-                    p["date"] = meta["received_at"][:10]
-                return {"kind": "payment", **meta, "payment": p}
-        if _SUBJ_ADVICE.search(subject):
-            body = _body_text(msg)
-            texts = [body] + [pdf_text(b) for _, b in _pdf_parts(msg)]
-            for t in texts:
-                p = parse_payment_advice(t, own_names)
-                if p:
-                    if not p.get("date") and meta["received_at"]:
-                        p["date"] = meta["received_at"][:10]
-                    pdfs = _pdf_parts(msg)
-                    out = {"kind": "payment", **meta, "payment": p}
-                    if pdfs:
-                        out["pdf_name"], out["pdf_bytes"] = pdfs[0]
-                    return out
-            return None
+        is_pay, pay = _payment_in(msg, meta, own_names)
+        if is_pay:
+            return [pay] if pay else []
 
-    if "po" in want and (_SUBJ_PO.search(subject) or any(_PDF_NAME_PO.search(fn) for fn, _ in _pdf_parts(msg))):
-        if is_bank_sender(sender):
-            return None
-        pdfs = _pdf_parts(msg)
-        for fn, data in pdfs:
-            t = pdf_text(data)
-            if t and looks_like_customer_po(t, own_gstin, own_names):
-                po = parse_po_text(t, own_gstin, own_names)
-                if not po["po_number"]:
-                    m = re.search(r"(\d{6,})", subject) or re.search(r"(\d{6,})", fn)
-                    po["po_number"] = m.group(1) if m else ""
-                return {"kind": "customer_po", **meta, "po": po, "pdf_name": fn, "pdf_bytes": data,
-                        "readable": bool(po["lines"])}
-        if _SUBJ_PO.search(subject) and not re.match(r"^\s*(?:re|fw|fwd)\s*:", subject, re.I) and \
-                not re.search(r"quot", subject, re.I):
-            # A PO mail we couldn't read (pasted as a picture, scanned): list it for a person.
-            m = re.search(r"(\d{6,})", subject)
-            return {"kind": "customer_po", **meta, "readable": False,
-                    "po": {"po_number": m.group(1) if m else "", "po_date": "", "buyer_gstin": "", "buyer_gstins": [],
-                           "buyer_name": "", "lines": [], "subtotal": None, "total": None, "ship_to": "",
-                           "payment_terms": "", "freight": 0.0, "packing_forwarding": 0.0, "gst_rate": None,
-                           "is_revision": False, "mentions_own_gstin": False},
-                    "pdf_name": pdfs[0][0] if pdfs else "", "pdf_bytes": pdfs[0][1] if pdfs else b""}
-    return None
+    if "po" not in want or is_bank_sender(sender):
+        return []
+    subj_po = bool(_SUBJ_PO.search(subject))
+    pdfs = _pdf_parts(msg)
+    out: List[Dict[str, Any]] = []
+    scan: Optional[Tuple[str, bytes]] = None
+    for fn, data in pdfs:
+        po_name = bool(_PDF_NAME_PO.search(fn))
+        if out and not po_name:
+            continue      # a drawing sent along with the PO; slow to read and never a PO itself
+        t = pdf_text(data)
+        if not t.strip():
+            scan = scan or ((fn, data) if subj_po or _SUBJ_PO.search(fn) else None)
+            continue
+        if not looks_like_customer_po(t, own_gstin, own_names):
+            continue
+        if not titled_purchase_order(t) and (backfill or out or not (subj_po or po_name)):
+            continue      # nothing else says this is a PO, so the paper itself has to
+        po = parse_po_text(t, own_gstin, own_names)
+        if not po["po_number"]:
+            po["po_number"] = number_in_name(subject) or number_in_name(fn)
+        if po["po_number"] and any(o["po"]["po_number"] == po["po_number"] for o in out):
+            continue
+        out.append({"kind": "customer_po", **meta, "po": po, "pdf_name": fn, "pdf_bytes": data,
+                    "readable": bool(po["lines"])})
+    if out:
+        return out
+    if scan is None if backfill else not subj_po or re.match(r"^\s*(?:re|fw|fwd)\s*:", subject, re.I):
+        return []
+    if re.search(r"quot", subject, re.I):
+        return []
+    # A PO mail we couldn't read (pasted as a picture, scanned): list it for a person.
+    fn, data = scan or (pdfs[0] if pdfs else ("", b""))
+    return [{"kind": "customer_po", **meta, "readable": False,
+             "po": {"po_number": number_in_name(subject) or number_in_name(fn), "po_date": "", "buyer_gstin": "", "buyer_gstins": [],
+                    "buyer_name": "", "lines": [], "subtotal": None, "total": None, "ship_to": "",
+                    "payment_terms": "", "freight": 0.0, "packing_forwarding": 0.0, "gst_rate": None,
+                    "is_revision": False, "mentions_own_gstin": False},
+             "pdf_name": fn, "pdf_bytes": data}]
+
+
+def classify(raw: bytes, mailbox: str = "", own_gstin: str = "", own_names: Optional[List[str]] = None,
+             want: Tuple[str, ...] = ("po", "payment")) -> Optional[Dict[str, Any]]:
+    """The first thing classify_all finds, or None."""
+    found = classify_all(raw, mailbox, own_gstin, own_names, want)
+    return found[0] if found else None
 
 
 def imap_since(d: datetime) -> str:
