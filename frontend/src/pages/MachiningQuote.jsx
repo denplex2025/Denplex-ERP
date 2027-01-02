@@ -6,6 +6,8 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
 import { Calculator, Loader2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
+import MachiningCheck, { MachiningCheckLine } from "@/components/erp/MachiningCheck";
+import { NOT_CHECKED, cutterSize } from "@/lib/machiningCheck";
 
 const fileToB64 = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
 const Fld = ({ label, children }) => (<div><Label className="text-[11px] uppercase tracking-wider text-slate-500">{label}</Label><div className="mt-1">{children}</div></div>);
@@ -45,6 +47,13 @@ export default function MachiningQuote() {
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
   const stepRef = useRef(null);
+  // Machining check: runs on its own as soon as a file is picked, and again when the machine,
+  // material or cutter changes. It shares nothing with the quote, so it can't hold up a price.
+  const [stepFile, setStepFile] = useState(null);
+  const [check, setCheck] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const [minTool, setMinTool] = useState(() => { try { return localStorage.getItem("mq_min_tool") || ""; } catch { return ""; } });
+  const checkRef = useRef(null);
 
   const loadMachines = () =>
     api.get("/machines").then((r) => setMachines(Array.isArray(r.data) ? r.data : [])).catch(() => {});
@@ -115,6 +124,37 @@ export default function MachiningQuote() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [machineId]);
 
+  useEffect(() => { setCheck(null); }, [stepFile]);     // never show one part's result against another
+  const cutter = cutterSize(minTool);
+  useEffect(() => {
+    if (!stepFile) { setChecking(false); return undefined; }
+    if (!/\.(step|stp)$/i.test(stepFile.name || "")) {
+      setCheck(NOT_CHECKED("Only STEP files (.step/.stp) can be checked."));
+      setChecking(false);
+      return undefined;
+    }
+    let current = true;                                  // a newer file or choice makes this answer stale
+    const stop = new AbortController();
+    setChecking(true);
+    const wait = setTimeout(async () => {
+      let res;
+      try {
+        const step_base64 = await fileToB64(stepFile);
+        const r = await api.post("/machining/check", { step_base64, machine_id: machineId, material, min_tool_mm: cutter }, { signal: stop.signal, silent: true });
+        res = r.data;
+      } catch (e) {
+        res = NOT_CHECKED(e?.response?.status === 403 ? "Your role can't run this check." : "The check couldn't run.");
+      }
+      if (current) { setCheck(res); setChecking(false); }
+    }, 500);
+    return () => { current = false; clearTimeout(wait); stop.abort(); };
+  }, [stepFile, machineId, material, cutter]);
+
+  const changeMinTool = (v) => {
+    setMinTool(v);
+    try { localStorage.setItem("mq_min_tool", cutterSize(v) ? v : ""); } catch { /* private window */ }
+  };
+
   const generate = async () => {
     const step = stepRef.current?.files?.[0];
     if (!step) { toast.error("Upload a STEP (.step/.stp) file"); return; }
@@ -166,7 +206,10 @@ export default function MachiningQuote() {
         <Card>
           <CardContent className="p-4 space-y-3">
             <Fld label="STEP file (.step / .stp)">
-              <input ref={stepRef} type="file" accept=".step,.stp" className="text-sm" />
+              <input ref={stepRef} type="file" accept=".step,.stp" className="text-sm max-w-full"
+                onChange={(e) => setStepFile(e.target.files?.[0] || null)} />
+              <MachiningCheckLine busy={checking} result={check}
+                onShow={() => checkRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })} />
             </Fld>
             <Fld label="Part name (optional)">
               <Input value={partName} onChange={(e) => setPartName(e.target.value)} placeholder="e.g. L-Header bracket" />
@@ -386,6 +429,10 @@ export default function MachiningQuote() {
           </CardContent>
         </Card>
 
+        <div className="flex flex-col gap-4 min-w-0">
+        <div ref={checkRef} className="scroll-mt-20 empty:hidden">
+          <MachiningCheck busy={checking} result={check} minTool={minTool} onMinTool={changeMinTool} />
+        </div>
         <Card>
           <CardContent className="p-4">
             {!result ? (
@@ -566,6 +613,7 @@ export default function MachiningQuote() {
             )}
           </CardContent>
         </Card>
+        </div>
       </div>
     </div>
   );

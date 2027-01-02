@@ -19056,6 +19056,55 @@ async def machining_quote(inp: MachiningQuoteIn, user=Depends(require_roles("adm
 
     return result
 
+class MachiningCheckIn(BaseModel):
+    step_base64: str
+    machine_id: str = ""                    # both optional: the check runs as soon as a file is picked
+    material: str = ""
+    min_tool_mm: Optional[float] = None     # smallest end mill in the shop; blank = the check's default
+
+
+def _machining_not_checked(reason: str) -> dict:
+    """The answer when the check could not run. The page must show this as "not checked", never as a pass."""
+    return {"ok": True, "status": "not_checked", "reason": reason, "findings": [], "rules": [],
+            "complete": False, "notes": []}
+
+
+@api.post("/machining/check")
+async def machining_check(inp: MachiningCheckIn, user=Depends(require_roles("admin", "manager", "production", "design", "trial"))):
+    """Can this STEP part be milled as drawn, and what makes it expensive? See cad-service/machinability.py.
+
+    Runs beside /machining/quote and shares nothing with it, so a slow, failed or missing check never
+    stops a price. That is why a CAD service that is down is a "not checked" answer and not an error."""
+    if not inp.step_base64:
+        raise HTTPException(400, "No STEP file provided")
+    if inp.min_tool_mm is not None and not (0.2 <= inp.min_tool_mm <= 50):
+        raise HTTPException(400, "Smallest cutter must be between 0.2 and 50 mm")
+    if not CAD_SERVICE_URL:
+        return _machining_not_checked("The CAD service isn't set up on this ERP.")
+    machine = await db.machines.find_one({"id": inp.machine_id}, {"_id": 0}) if inp.machine_id else None
+    axes = int((machine or {}).get("axes") or 3)
+    payload = {"step_base64": inp.step_base64, "material": inp.material, "min_tool_mm": inp.min_tool_mm,
+               "axes": axes, "simultaneous_axes": int((machine or {}).get("simultaneous_axes") or axes)}
+    try:
+        async with httpx.AsyncClient(timeout=150) as cx:
+            rr = await cx.post(f"{CAD_SERVICE_URL}/machinability", json=payload)
+        if rr.status_code == 404:
+            return _machining_not_checked("The CAD service hasn't been updated with this check yet.")
+        if rr.status_code >= 400:
+            logging.getLogger(__name__).warning("machining check: CAD service answered %s", rr.status_code)
+            return _machining_not_checked("The CAD service couldn't run the check.")
+        data = rr.json()
+    except httpx.TimeoutException:
+        return _machining_not_checked("The check took too long.")
+    except Exception as e:
+        logging.getLogger(__name__).warning("machining check: %s", type(e).__name__)
+        return _machining_not_checked("The CAD service couldn't be reached.")
+    if not isinstance(data, dict) or data.get("status") not in ("cannot", "hard", "clear", "not_checked"):
+        return _machining_not_checked("The CAD service gave no clear answer.")
+    data["machine_name"] = (machine or {}).get("name", "")
+    return data
+
+
 @api.get("/machining/quotes")
 async def list_machining_quotes(user=Depends(get_current_user)):
     return await list_collection(db.machining_quotes)

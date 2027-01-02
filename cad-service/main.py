@@ -395,6 +395,31 @@ def analyze(inp: AnalyzeIn):
             "mesh_base64": mesh_b64, "mesh_format": mesh_fmt}
 
 
+# ---------------- Machining check (can this part be milled as drawn?) ----------------
+class MachinabilityIn(BaseModel):
+    step_base64: str
+    min_tool_mm: Optional[float] = None      # smallest end mill the shop uses; None = the check's own default
+    material: str = ""                       # the ERP's material name; only metal or plastic matters here
+    axes: int = 3
+    simultaneous_axes: int = 3
+    picture: bool = True
+
+
+@app.post("/machinability")
+def machinability_check(inp: MachinabilityIn):
+    """Findings for the Machining Quote page. A part that can't be judged is a normal answer with
+    status "not_checked" and a reason, never an error and never a pass. Runs in its own process."""
+    import machinability as mc
+    try:
+        raw = base64.b64decode((inp.step_base64 or "").split(",")[-1])
+    except Exception:
+        raw = b""
+    if not raw:
+        raise HTTPException(400, "Empty STEP payload")
+    return mc.check_bytes(raw, {"min_tool_mm": inp.min_tool_mm, "material": inp.material, "axes": inp.axes,
+                                "simultaneous_axes": inp.simultaneous_axes}, picture=inp.picture)
+
+
 # ---------------- Drawing-to-CAD (2D drawing -> reviewed part spec -> STEP/STL) ----------------
 # The ERP's AI reads a 2D drawing into a "part spec" (base body + machining features, see
 # part_builder.py for the format and coordinate system). A person reviews and corrects that spec
